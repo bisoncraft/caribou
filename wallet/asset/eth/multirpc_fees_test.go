@@ -32,7 +32,6 @@ func (s *testMultiRPC) addFakeProvider(t *testing.T, host string, tipGwei uint64
 		host: host,
 		ec:   &combinedRPCClient{Client: ethclient.NewClient(rpcClient), rpc: rpcClient},
 		net:  util.Simnet,
-		stop: func() {},
 	}
 	s.m.providers = append(s.m.providers, p)
 	return p
