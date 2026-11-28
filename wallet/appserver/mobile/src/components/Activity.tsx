@@ -48,6 +48,10 @@ export default function Activity () {
   // clears it.
   const stalledRef = useRef(false)
 
+  // pageGenRef counts paging resets (filter and search changes). A load
+  // that started before a reset must not apply its stale, larger target.
+  const pageGenRef = useRef(0)
+
   // fetchInitial (re)loads every source. A refetch triggered by a new
   // transaction keeps the depth already scrolled into, so the list does not
   // collapse under the reader.
@@ -99,11 +103,12 @@ export default function Activity () {
     setLoadingMore(true)
     const target = shown + STEP
     const gen = fetchGenRef.current
+    const pageGen = pageGenRef.current
     try {
       for (let i = 0; i < MAX_ROUNDS && mergeFeed(sourcesRef.current, swaps, filter, query).length < target && anyMore(sourcesRef.current); i++) {
         const before = loadedCount()
         await loadMoreSources(sourcesRef.current, BATCH, () => gen === fetchGenRef.current)
-        if (gen !== fetchGenRef.current) break
+        if (gen !== fetchGenRef.current || pageGen !== pageGenRef.current) break
         if (loadedCount() === before) {
           stalledRef.current = true
           break
@@ -112,7 +117,7 @@ export default function Activity () {
     } finally {
       loadingMoreRef.current = false
       setLoadingMore(false)
-      setShown(target)
+      if (pageGen === pageGenRef.current) setShown(target)
     }
   }
 
@@ -129,7 +134,10 @@ export default function Activity () {
     return () => io.disconnect()
   }, [hasMore, loading, shown, filter, query])
 
-  const resetPaging = () => setShown(STEP)
+  const resetPaging = () => {
+    pageGenRef.current++
+    setShown(STEP)
+  }
 
   const buckets = bucketBySection(feed.slice(0, shown))
   const showActive = query.trim() === '' && (filter === 'all' || filter === 'swapped')

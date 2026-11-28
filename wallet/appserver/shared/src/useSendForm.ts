@@ -191,8 +191,12 @@ export function useSendForm ({ ticker, onSent }: UseSendFormOptions) {
     setAmount(String(Doc.conventionalCoinValue(maxAtomic, variant.ui)))
   }
 
+  // A synchronous re-entry latch alongside the `sending` render state, as in
+  // useSwapForm's execute: the state takes effect only on the next render,
+  // so a second commit landing before it would post a second send.
+  const sendingRef = useRef(false)
   const submit = async () => {
-    if (!variant || sending) return
+    if (!variant || sending || sendingRef.current) return
     setErr('')
     if (!addrValid) { setErr(t('Enter a valid address.')); return }
     if (value <= 0) { setErr(t('Enter an amount greater than zero.')); return }
@@ -203,6 +207,7 @@ export function useSendForm ({ ticker, onSent }: UseSendFormOptions) {
     // here too so no path can send at a zero rate after a failed estimate.
     if (!feeKnown) { setErr(t('A fee estimate is required.')); return }
     if (requirePW && pw === '') { setErr(t('Password required.')); return }
+    sendingRef.current = true
     setSending(true)
     const r = await postJSON('/api/send', {
       assetID: variant.assetID,
@@ -213,6 +218,7 @@ export function useSendForm ({ ticker, onSent }: UseSendFormOptions) {
       destTag: supportsDestTag && destTag !== '' ? Number(destTag) : undefined,
       pw: requirePW ? pw : undefined
     })
+    sendingRef.current = false
     setSending(false)
     setPW('')
     if (!r.ok) {

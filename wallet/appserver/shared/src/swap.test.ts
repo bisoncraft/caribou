@@ -61,6 +61,9 @@ describe('formatting helpers', () => {
     expect(plainAtoms(150000000, 8)).toBe('1.5')
     expect(plainAtoms(1234567890000, 8)).toBe('12345.6789')
     expect(plainAtoms(0, 8)).toBe('')
+    expect(plainAtoms(100000000, 8)).toBe('1')
+    // A 0-decimal asset keeps its integer zeros.
+    expect(plainAtoms(100, 0)).toBe('100')
     expect(plainUSD(12.345)).toBe('12.35')
     expect(plainUSD(0)).toBe('')
   })

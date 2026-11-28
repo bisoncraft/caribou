@@ -1101,6 +1101,30 @@ func TestAPIUserTermsAccepted(t *testing.T) {
 	}
 }
 
+// TestAPIUserAppVersion checks that /api/user reports the server's
+// user-facing version, which the mobile Settings screen displays.
+func TestAPIUserAppVersion(t *testing.T) {
+	s, _, shutdown := newTServer(t, false)
+	defer shutdown()
+	s.appVersion = "1.2.3-pre"
+	w := new(TWriter)
+	req, err := http.NewRequest("GET", "/", nil)
+	if err != nil {
+		t.Fatalf("error creating request: %v", err)
+	}
+	s.apiUser(w, req)
+
+	var resp struct {
+		AppVersion string `json:"appVersion"`
+	}
+	if err := json.Unmarshal(w.b, &resp); err != nil {
+		t.Fatalf("error decoding response: %v", err)
+	}
+	if resp.AppVersion != s.appVersion {
+		t.Fatalf("appVersion = %q, wanted %q", resp.AppVersion, s.appVersion)
+	}
+}
+
 // TestTermsGateRouting sends requests through the real mux to confirm the
 // gate is wired onto the authenticated routes while logout stays reachable.
 func TestTermsGateRouting(t *testing.T) {

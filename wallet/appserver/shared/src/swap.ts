@@ -112,7 +112,10 @@ export function balanceUSD (a: IntentsAsset): number {
 // the next keystroke.
 export function plainAtoms (atoms: number, decimals: number): string {
   if (atoms <= 0) return ''
-  return (atoms / Math.pow(10, decimals)).toFixed(decimals).replace(/\.?0+$/, '')
+  const s = (atoms / Math.pow(10, decimals)).toFixed(decimals)
+  // Only fractional zeros are trimmed; a 0-decimal asset has none, and its
+  // integer zeros are significant.
+  return decimals > 0 ? s.replace(/\.?0+$/, '') : s
 }
 
 // plainUSD renders a dollar value as a plain input string.

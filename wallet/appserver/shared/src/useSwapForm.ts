@@ -299,10 +299,9 @@ export function useSwapForm ({ liveView, ticker, onExecuted }: UseSwapFormOption
   const setMax = () => {
     // A native asset's Max is net of the deposit fee, so it waits for one.
     if (!sellAsset || !depositFeeReady || sellSpendable === 0) return
-    const conv = sellSpendable / Math.pow(10, sellAsset.atomDecimals)
     setEditSide('sell')
     setEditUnit('asset')
-    setAmount(conv.toFixed(sellAsset.atomDecimals).replace(/\.?0+$/, ''))
+    setAmount(plainAtoms(sellSpendable, sellAsset.atomDecimals))
   }
 
   // amountChanged builds the change handler for one of the four amount
