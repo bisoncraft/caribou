@@ -802,19 +802,15 @@ func (n *Network) getNode() (*Node, error) {
 // returned error.
 func (n *Network) syncHeaders(ctx context.Context, node *Node) error {
 	budget := maxReorgAttempts
-	fetch := nodeFetcher(ctx, node)
+	fetch := n.nodeFetcher(ctx, node)
 	for {
 		nextHeight := max(n.headers.Tip()+1, n.cfg.Chain.StartHeight)
-		batch, err := node.BlockHeaders(ctx, nextHeight, n.cfg.HeaderBatchSize)
+		raw, count, err := n.blockHeaders(ctx, node, nextHeight, n.cfg.HeaderBatchSize)
 		if err != nil {
 			return err
 		}
-		if batch.Count == 0 {
+		if count == 0 {
 			break
-		}
-		raw, err := hex.DecodeString(batch.HexConcat)
-		if err != nil {
-			return fmt.Errorf("electrum: decode header batch: %w", err)
 		}
 		if _, err := n.headers.AppendBatch(nextHeight, raw); err != nil {
 			if !errors.Is(err, errHeaderDoesNotConnect) {
@@ -836,8 +832,8 @@ func (n *Network) syncHeaders(ctx context.Context, node *Node) error {
 			continue
 		}
 		log.Debugf("electrum: appended %d headers at height %d (tip now %d)",
-			batch.Count, nextHeight, n.headers.Tip())
-		if batch.Count < n.cfg.HeaderBatchSize {
+			count, nextHeight, n.headers.Tip())
+		if count < n.cfg.HeaderBatchSize {
 			break
 		}
 		// Brief breather between back-to-back batches. We're a polite
@@ -1084,7 +1080,7 @@ func (n *Network) catchUp(targetHeight int32, reorgFirst bool) ([]DisconnectedBl
 	if err != nil {
 		return nil, err
 	}
-	fetch := nodeFetcher(n.ctx, node)
+	fetch := n.nodeFetcher(n.ctx, node)
 	budget := maxReorgAttempts
 	var disconnected []DisconnectedBlock
 	if reorgFirst {
@@ -1103,21 +1099,44 @@ func (n *Network) catchUp(targetHeight int32, reorgFirst bool) ([]DisconnectedBl
 // no more). It's the seam catchUpFrom is tested through.
 type headerFetcher func(startHeight, count int32) (raw []byte, n int, err error)
 
-// nodeFetcher adapts a node's blockchain.block.headers call to headerFetcher.
-func nodeFetcher(ctx context.Context, node *Node) headerFetcher {
+// errMalformedHeaders is wrapped in the RuleError returned for a
+// blockchain.block.headers response that breaks the protocol's shape: more
+// headers than requested, or a hex payload whose length is not count headers.
+// No honest server produces either, and an oversized response would otherwise
+// be parsed, hashed and validated in full.
+var errMalformedHeaders = errors.New("malformed blockchain.block.headers response")
+
+// blockHeaders fetches up to count raw headers from node starting at
+// startHeight and returns them with the number returned. A response whose
+// count exceeds the request, or whose payload length disagrees with its
+// count, is a *RuleError wrapping errMalformedHeaders, checked before the
+// payload is decoded.
+func (n *Network) blockHeaders(ctx context.Context, node *Node, startHeight int32, count int) ([]byte, int, error) {
+	batch, err := node.BlockHeaders(ctx, startHeight, count)
+	if err != nil {
+		return nil, 0, err
+	}
+	if batch.Count < 0 || batch.Count > count ||
+		len(batch.HexConcat) != batch.Count*n.cfg.Chain.HeaderSize*2 {
+		return nil, 0, &RuleError{Height: startHeight, Err: fmt.Errorf(
+			"%w: requested %d headers, got count %d with %d hex characters",
+			errMalformedHeaders, count, batch.Count, len(batch.HexConcat))}
+	}
+	if batch.Count == 0 {
+		return nil, 0, nil
+	}
+	raw, err := hex.DecodeString(batch.HexConcat)
+	if err != nil {
+		return nil, 0, fmt.Errorf("electrum: decode header batch: %w", err)
+	}
+	return raw, batch.Count, nil
+}
+
+// nodeFetcher adapts node's blockchain.block.headers call to headerFetcher
+// (see blockHeaders).
+func (n *Network) nodeFetcher(ctx context.Context, node *Node) headerFetcher {
 	return func(startHeight, count int32) ([]byte, int, error) {
-		batch, err := node.BlockHeaders(ctx, startHeight, int(count))
-		if err != nil {
-			return nil, 0, err
-		}
-		if batch.Count == 0 {
-			return nil, 0, nil
-		}
-		raw, err := hex.DecodeString(batch.HexConcat)
-		if err != nil {
-			return nil, 0, err
-		}
-		return raw, batch.Count, nil
+		return n.blockHeaders(ctx, node, startHeight, int(count))
 	}
 }
 
@@ -1125,6 +1144,10 @@ func nodeFetcher(ctx context.Context, node *Node) headerFetcher {
 // tip header yet its next header does not link to it. That is not a reorg,
 // and callers treat it as a server fault rather than swapping anything.
 var errForkNotFound = errors.New("electrum: server agrees at the tip but its chain does not link")
+
+// errNoSharedHeader is returned by locateFork when the server's chain shares
+// no header with the store's within the search range.
+var errNoSharedHeader = errors.New("electrum: no header shared with the server's chain")
 
 // errBranchSeam is returned when a branch fetched in several responses does
 // not link across a response boundary: the first header of one response does
@@ -1149,7 +1172,11 @@ const maxReorgAttempts = 4
 // server's reported tip, used only as a point to stop fetching. Attempts
 // come out of budget; retryable failures try again while it lasts.
 //
-// It returns the disconnected blocks (newest-first) of a successful swap.
+// It returns the disconnected blocks (newest-first) of a successful swap. While
+// the store does not hold the newest checkpoint, a server chain sharing no
+// header with the store within the fork search discards the stored span
+// above the highest held checkpoint instead (see reorgOnce), and returns
+// those disconnects with no error so the caller's catch-up resyncs.
 // When SwapBranch's append fails after its rewind, those disconnects come
 // back with the error, and the caller must publish them: the store no longer
 // holds the blocks.
@@ -1180,6 +1207,27 @@ func (n *Network) reorg(fetch headerFetcher, target int32, budget *int) ([]Disco
 func (n *Network) reorgOnce(fetch headerFetcher, target int32) ([]DisconnectedBlock, error) {
 	tip, tipHash := n.headers.tipSnapshot()
 	fork, err := n.locateFork(fetch, tip)
+	if errors.Is(err, errNoSharedHeader) {
+		// While the store does not hold the newest checkpoint, its
+		// headers above the highest held checkpoint are not known to
+		// have been hashed, so a server can have supplied a forged span
+		// there at no cost.
+		// Deeper than the search reaches, that span would refuse every
+		// honest server on every start. The checkpoint is the authority
+		// for it: the span is discarded, and the caller's catch-up
+		// resyncs from the held checkpoint.
+		disc, derr := n.headers.discardUnauthenticated()
+		if lowest, ok := lowestDisconnected(disc); ok {
+			log.Warnf("electrum: server chain shares no recent header with the unauthenticated "+
+				"stored span; discarded %d headers back to height %d", len(disc), lowest-1)
+		}
+		if derr != nil {
+			return disc, errors.Join(err, fmt.Errorf("electrum: discard unauthenticated span: %w", derr))
+		}
+		if len(disc) > 0 {
+			return disc, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1232,15 +1280,15 @@ func (n *Network) locateFork(fetch headerFetcher, tip int32) (int32, error) {
 		}
 		hi = lo - 1
 	}
-	return 0, fmt.Errorf("electrum: no header shared with the server's chain from %d to %d "+
-		"(the search stops %d below the tip and at the newest held checkpoint)",
-		floor, tip, maxReorgDepth)
+	return 0, fmt.Errorf("%w from %d to %d (the search stops %d below the tip and at "+
+		"the newest held checkpoint)", errNoSharedHeader, floor, tip, maxReorgDepth)
 }
 
 // fetchBranch fetches the server's headers above fork, in responses of at
 // most HeaderBatchSize, until the branch reaches target, carries at least the
 // stored span's work over (fork, tip], or the server has no more. It fetches
-// at most (tip - fork) + HeaderBatchSize headers. A response whose first
+// at most (tip - fork) + HeaderBatchSize headers; a response longer than its
+// request fails in blockHeaders before it is parsed. A response whose first
 // header does not extend the previous response's last returns errBranchSeam.
 // Everything else about the branch is SwapBranch's to validate.
 func (n *Network) fetchBranch(fetch headerFetcher, fork, tip, target int32) ([]*wire.BlockHeader, error) {

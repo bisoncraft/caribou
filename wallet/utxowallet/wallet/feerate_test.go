@@ -98,6 +98,36 @@ func TestFeeRateFallbackDialsThroughProxy(t *testing.T) {
 	}
 }
 
+// TestFeeRateFallbackSkipsUnauthenticated: on mainnet the short-lived
+// connections skip servers they cannot authenticate (plain tcp, and
+// SkipVerify without a shipped pin), so nothing is dialed when those are the
+// only servers.
+func TestFeeRateFallbackSkipsUnauthenticated(t *testing.T) {
+	w, proxy, direct := feeTestWallet(t, nil)
+	w.chainParams.Name = "mainnet"
+	w.chainParams.ElectrumServers = []*netparams.ServerAddr{
+		{Proto: "tcp", Addr: direct.Addr},
+		{Proto: "ssl", Addr: direct.Addr, SkipVerify: true},
+	}
+	if _, err := w.FeeRate(t.Context()); err == nil {
+		t.Fatal("FeeRate succeeded with only unauthenticated servers")
+	}
+	if n := proxy.Accepted() + direct.Accepted(); n != 0 {
+		t.Fatalf("%d connection(s) opened to unauthenticated servers", n)
+	}
+
+	// A CA-verified server among them is still dialed, through the proxy.
+	w.chainParams.ElectrumServers = append(w.chainParams.ElectrumServers,
+		&netparams.ServerAddr{Proto: "ssl", Addr: direct.Addr})
+	if _, err := w.FeeRate(t.Context()); err == nil {
+		t.Fatal("FeeRate succeeded through a proxy that closes every connection")
+	}
+	if proxy.Accepted() != 1 {
+		t.Fatalf("%d proxied connection(s), want 1 to the CA-verified server", proxy.Accepted())
+	}
+	proxycanary.AssertViaProxy(t, proxy, direct)
+}
+
 // TestFeeRatePublishRace runs fee estimates while another goroutine builds,
 // publishes and clears the backend the way Synchronize and Stop do. Under the
 // race detector it fails if FeeRate reads the backend outside the published

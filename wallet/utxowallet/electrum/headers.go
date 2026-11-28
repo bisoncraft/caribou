@@ -36,10 +36,11 @@ const reorgRewindDepth = 8
 // maxOrphans bounds the headers retained after a rewind. A consumer rolling
 // back a reorg resolves each disconnected block's parent by hash, and for
 // every orphan but the deepest that parent is itself an orphan the store no
-// longer serves; retaining them keeps the rollback resolvable. Reorgs on BTC
-// and LTC are a few blocks deep, so the bound is generous, and the memory is
-// a few KiB.
-const maxOrphans = 64
+// longer serves; retaining them keeps the rollback resolvable. Retention is
+// tip-first, so the newest orphans are evicted first. The bound covers every
+// swap one catch-up can make (maxReorgAttempts swaps of up to maxReorgDepth
+// blocks each); the memory is under 100 KiB.
+const maxOrphans = maxReorgAttempts * maxReorgDepth
 
 // maxReorgDepth bounds how far below the tip one fork search looks during
 // reorg recovery (Network.locateFork). It's far deeper than any reorg seen on
@@ -79,7 +80,8 @@ var errInsufficientWork = errors.New("electrum: branch carries less work than th
 
 // RuleError reports a header that breaks a rule the store enforces: a
 // checkpoint hash, the target range, the consensus difficulty bits, the PoW
-// hash, or linkage inside a batch or branch. Only the server that produced
+// hash, or linkage inside a batch or branch. A header response of the wrong
+// shape (errMalformedHeaders) is one as well. Only the server that produced
 // the header can cause one, so it is evidence against that server. Errors
 // that a local condition or an honest reorg can produce as well (a first
 // header that does not link to the store, a timestamp past the local clock's
@@ -550,15 +552,18 @@ func (h *Headers) AppendOne(hdr *wire.BlockHeader) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	tip := h.tip.Load()
+	// AppendOne is the tip-update path, which follows initial sync, so the
+	// new header normally lies above the newest checkpoint. The PoW check
+	// runs regardless of height: it costs one hash. It runs before the
+	// contextual checks, as in AppendBatch and SwapBranch, so an unmined
+	// header is a RuleError even when it would also fail a check that
+	// costs the server nothing, such as the future-timestamp bound.
+	if err := h.checkPoW(hdr); err != nil {
+		return &RuleError{Height: tip + 1, Err: err}
+	}
 	branch := []*wire.BlockHeader{hdr}
 	if _, err := h.validateBranchLocked(tip, branch, h.clock()); err != nil {
 		return err
-	}
-	// AppendOne is the tip-update path, which follows initial sync, so the
-	// new header normally lies above the newest checkpoint. The PoW check
-	// runs regardless of height: it costs one hash.
-	if err := h.checkPoW(hdr); err != nil {
-		return &RuleError{Height: tip + 1, Err: err}
 	}
 	return h.appendLocked(tip+1, branch)
 }
@@ -706,6 +711,19 @@ func (h *Headers) rewindLocked(depth int32) ([]DisconnectedBlock, error) {
 		return nil, fmt.Errorf("electrum: cannot rewind %d from tip %d below checkpoint %d",
 			depth, tip, cp.Height)
 	}
+	return h.truncateLocked(depth)
+}
+
+// truncateLocked is rewindLocked without the checkpoint floor. Only
+// truncateToHeldCheckpoint calls it directly, for a loaded store whose
+// claim on the newest checkpoint is contradicted by a lower one it fails to
+// hold. The caller must hold h.mu.
+func (h *Headers) truncateLocked(depth int32) ([]DisconnectedBlock, error) {
+	tip := h.tip.Load()
+	if tip-depth < h.cfg.StartHeight {
+		return nil, fmt.Errorf("electrum: cannot rewind %d below start %d (tip %d)",
+			depth, h.cfg.StartHeight, tip)
+	}
 	// Snapshot disconnected metadata before mutating anything.
 	disc := make([]DisconnectedBlock, 0, depth)
 	for i := range int(depth) {
@@ -749,6 +767,30 @@ func (h *Headers) rewindLocked(depth int32) ([]DisconnectedBlock, error) {
 func (h *Headers) discardToHeldCheckpoint() ([]DisconnectedBlock, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.discardToHeldCheckpointLocked()
+}
+
+// discardUnauthenticated discards the stored headers above the highest
+// checkpoint the store holds, as discardToHeldCheckpoint does, but only while
+// the store does not hold the newest checkpoint. In that state no stored
+// header above the highest held checkpoint is known to have been hashed for
+// PoW (a store synced under an earlier release may have hashed some, but
+// nothing records that), so the span is disposable: any server can have
+// supplied it at no cost. The check and
+// the discard happen under one lock. It returns the disconnected blocks
+// (newest-first), none when the newest checkpoint is held.
+func (h *Headers) discardUnauthenticated() ([]DisconnectedBlock, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.holdsCheckpointLocked(h.newestCheckpoint()) {
+		return nil, nil
+	}
+	return h.discardToHeldCheckpointLocked()
+}
+
+// discardToHeldCheckpointLocked is discardToHeldCheckpoint for a caller
+// holding h.mu.
+func (h *Headers) discardToHeldCheckpointLocked() ([]DisconnectedBlock, error) {
 	tip := h.tip.Load()
 	floor := h.cfg.StartHeight
 	if h.cfg.Params != nil {
@@ -1049,8 +1091,9 @@ func (h *Headers) loadFromDisk() error {
 // store is truncated to the highest checkpoint it holds below the lowest
 // mismatch, and resyncs from there. An anchored store always holds its anchor
 // (loadFromDisk checks it first); a genesis-rooted store holding none below
-// the mismatch is discarded whole. The comparison is a map lookup per checkpoint; nothing is hashed for
-// PoW. The caller is NewHeaders, before the store is shared.
+// the mismatch is discarded whole. The comparison is a map lookup per
+// checkpoint; nothing is hashed for PoW. The caller is NewHeaders, before the
+// store is shared.
 func (h *Headers) truncateToHeldCheckpoint() error {
 	if h.cfg.Params == nil {
 		return nil
@@ -1095,7 +1138,13 @@ func (h *Headers) truncateToHeldCheckpoint() error {
 	log.Warnf("electrum: stored %s headers disagree with the checkpoint at height %d; "+
 		"discarding %d headers above the checkpoint at %d and resyncing",
 		h.cfg.Chain, mismatch, tip-floor, floor)
-	_, err := h.rewindLocked(tip - floor)
+	// The load does not check linkage, so a damaged file can hold the newest
+	// checkpoint above a mismatched lower one. rewindLocked would refuse to
+	// go below the newest checkpoint and fail every load until the file was
+	// deleted by hand. A lower mismatch already shows the span below the
+	// newest checkpoint is not the checkpointed chain, so the floor's
+	// premise does not hold and the truncation bypasses it.
+	_, err := h.truncateLocked(tip - floor)
 	return err
 }
 

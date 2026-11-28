@@ -19,9 +19,21 @@ const (
 	// feeEstimateConfTarget is the confirmation target for the electrum fee
 	// estimate. A target of 1 tends to produce volatile estimatesmartfee values.
 	feeEstimateConfTarget int32 = 2
-	// feeEstimateTimeout bounds the whole fee-estimate attempt, shared across
-	// server tries, so a slow or unreachable server can't stall the caller.
-	feeEstimateTimeout = 8 * time.Second
+	// feeEstimateTimeout bounds the whole fee-estimate attempt, so slow or
+	// unreachable servers cannot stall the caller. proxiedFeeEstimateTimeout
+	// replaces it when the short-lived connections go through a proxy.
+	feeEstimateTimeout        = 15 * time.Second
+	proxiedFeeEstimateTimeout = 25 * time.Second
+	// walletServerFeeTimeout bounds the request over the wallet's existing
+	// server connection, so a slow wallet server leaves time for the
+	// short-lived connections.
+	walletServerFeeTimeout = 3 * time.Second
+	// fallbackServerFeeTimeout bounds each short-lived connection, dial
+	// included, so one hanging server leaves time for the next. A proxied
+	// connection builds an isolated Tor circuit first and gets
+	// proxiedFallbackServerFeeTimeout.
+	fallbackServerFeeTimeout        = 6 * time.Second
+	proxiedFallbackServerFeeTimeout = 10 * time.Second
 )
 
 // FeeRate returns a fee-rate estimate in atoms per byte (e.g. sats/vByte)
@@ -34,8 +46,14 @@ const (
 // backend not yet connected, or one whose server gave no estimate), FeeRate
 // opens a short-lived connection to each of the wallet's configured servers
 // in turn, through the configured proxy. Those connections enforce shipped
-// certificate pins but are outside the server pool, so a self-signed server
-// without a shipped pin is not authenticated there.
+// certificate pins but are outside the server pool, so learned pins do not
+// apply there. On mainnet, servers those connections cannot authenticate
+// (plain tcp other than onion, or SkipVerify without a shipped pin) are
+// skipped.
+//
+// The wallet-server request and each short-lived connection have their own
+// time limits within the overall one, so no single slow server uses up the
+// whole attempt.
 //
 // The estimate is electrum's blockchain.estimatefee (the backing daemon's
 // estimatesmartfee), which is of variable quality, so it is intended as a
@@ -43,7 +61,11 @@ const (
 // can provide an estimate, in which case the caller has no rate and
 // fee-dependent operations must error rather than substitute a default.
 func (w *Wallet) FeeRate(ctx context.Context) (uint64, error) {
-	ctx, cancel := context.WithTimeout(ctx, feeEstimateTimeout)
+	total, perServer := feeEstimateTimeout, fallbackServerFeeTimeout
+	if w.torProxy != "" {
+		total, perServer = proxiedFeeEstimateTimeout, proxiedFallbackServerFeeTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, total)
 	defer cancel()
 
 	// One snapshot of the published chain client; Synchronize and Stop set
@@ -52,7 +74,9 @@ func (w *Wallet) FeeRate(ctx context.Context) (uint64, error) {
 	eb, isElectrum := client.(chain.ElectrumBackend)
 	cb, canReport := client.(connectionReporter)
 	if isElectrum && canReport && cb.Connected() {
-		rate, err := feeRateFrom(ctx, eb.Network())
+		wctx, wcancel := context.WithTimeout(ctx, walletServerFeeTimeout)
+		rate, err := feeRateFrom(wctx, eb.Network())
+		wcancel()
 		if err == nil {
 			return rate, nil
 		}
@@ -71,12 +95,18 @@ func (w *Wallet) FeeRate(ctx context.Context) (uint64, error) {
 		genesis = w.chainParams.GenesisHash.String()
 	}
 
+	mainnet := w.chainParams.Name == "mainnet"
 	var lastErr error
 	for _, srv := range servers {
 		if ctx.Err() != nil {
 			break
 		}
-		rate, err := electrumFeeRate(ctx, srv, w.torProxy, genesis, bisonwire.Chain(w.chainParams.Chain))
+		if mainnet && !dialAuthenticates(srv) {
+			continue
+		}
+		sctx, scancel := context.WithTimeout(ctx, perServer)
+		rate, err := electrumFeeRate(sctx, srv, w.torProxy, genesis, bisonwire.Chain(w.chainParams.Chain))
+		scancel()
 		if err != nil {
 			lastErr = err
 			continue
@@ -87,6 +117,20 @@ func (w *Wallet) FeeRate(ctx context.Context) (uint64, error) {
 		lastErr = errors.New("no estimate returned")
 	}
 	return 0, fmt.Errorf("wallet: electrum fee estimate failed: %w", lastErr)
+}
+
+// dialAuthenticates reports whether a short-lived connection to srv, outside
+// the server pool, authenticates the server: an onion address, a shipped
+// certificate pin, or CA verification.
+func dialAuthenticates(srv *electrum.ServerAddr) bool {
+	switch {
+	case srv.Onion:
+		return true
+	case srv.Proto != "ssl":
+		return false
+	default:
+		return len(srv.Cert) > 0 || !srv.SkipVerify
+	}
 }
 
 // connectionReporter is implemented by chain clients that report whether they

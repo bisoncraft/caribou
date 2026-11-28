@@ -282,7 +282,8 @@ func (n *Network) observerTick(st *observerLoopState) {
 // observerConflictsAt reports whether the observer serves a different header
 // than the store at height. Used for observers ahead of the local tip, whose
 // own tip cannot be compared directly. A probe that fails, including on the
-// caller's deadline, is no conflict: the observer is re-probed next tick.
+// caller's deadline, is no conflict: the observer is re-probed next tick. A
+// malformed response (a RuleError) quarantines the observer and drops it.
 func (n *Network) observerConflictsAt(ctx context.Context, o *observer, height int32) bool {
 	ours := n.headers.ByHeight(height)
 	if ours == nil {
@@ -290,7 +291,13 @@ func (n *Network) observerConflictsAt(ctx context.Context, o *observer, height i
 	}
 	theirs, err := n.fetchHeaderAt(ctx, o.node, height)
 	if err != nil {
-		log.Debugf("electrum: observer %s: %v", o.node.Addr().Addr, err)
+		addr := o.node.Addr().Addr
+		if n.penalize(addr, err, penaltyNone) == penaltyQuarantine {
+			log.Warnf("electrum: observer %s broke a header rule; quarantined: %v", addr, err)
+			o.node.Close()
+			return false
+		}
+		log.Debugf("electrum: observer %s: %v", addr, err)
 		return false
 	}
 	return theirs != nil && n.headers.headerHash(theirs) != n.headers.headerHash(ours)
@@ -601,20 +608,10 @@ func (n *Network) handleDivergence(o *observer, conflictHeight int32) *divergenc
 // at from.
 func (n *Network) fetchObserverHeaders(o *observer, from, count int32) ([]*wire.BlockHeader, error) {
 	ctx, cancel := n.rpcCtx()
-	res, err := o.node.BlockHeaders(ctx, from, int(count))
+	raw, got, err := n.blockHeaders(ctx, o.node, from, int(count))
 	cancel()
-	if err != nil {
+	if err != nil || got == 0 {
 		return nil, err
-	}
-	if res.Count == 0 {
-		return nil, nil
-	}
-	raw, err := hex.DecodeString(res.HexConcat)
-	if err != nil {
-		return nil, fmt.Errorf("undecodable header batch: %w", err)
-	}
-	if len(raw)%n.cfg.Chain.HeaderSize != 0 {
-		return nil, fmt.Errorf("header batch length %d not a multiple of %d", len(raw), n.cfg.Chain.HeaderSize)
 	}
 	return n.headers.parseBatch(raw)
 }

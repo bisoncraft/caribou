@@ -27,14 +27,16 @@ const (
 // is evidence the server misbehaved and quarantines it. errInsufficientWork
 // (a branch lighter than the stored chain) records a failure: the server is
 // behind or on a losing fork, which is not misbehavior. errTimeTooNew costs
-// nothing, since local clock skew produces it as well; errForkNotFound costs
-// nothing, since an honest server that reorgs back to the store's tip between
-// two requests produces it; and no error costs anything while the network is
-// shutting down. Anything else gets fallback: penaltyNone on the live tip
-// path, where fetch and persistence errors prove nothing about the server,
-// and penaltyFailure for a failed initial sync or attach, which has always
-// recorded one. Availability failures (timeouts, dropped connections) never
-// quarantine.
+// nothing, since local clock skew produces it as well, and no error costs
+// anything while the network is shutting down. Anything else gets fallback:
+// penaltyNone on the live tip path, where fetch and persistence errors prove
+// nothing about the server, and penaltyFailure for a failed initial sync or
+// attach, which has always recorded one. errForkNotFound takes the fallback
+// as well: an honest server that reorgs back to the store's tip between two
+// requests produces it, so it never quarantines, but it costs nothing to
+// produce, and a free error during initial sync would leave the server first
+// in line at every reconnect. Availability failures (timeouts, dropped
+// connections) never quarantine.
 func (n *Network) headerErrorPenalty(err error, fallback serverPenalty) serverPenalty {
 	var ruleErr *RuleError
 	switch {
@@ -44,7 +46,7 @@ func (n *Network) headerErrorPenalty(err error, fallback serverPenalty) serverPe
 		return penaltyQuarantine
 	case errors.Is(err, errInsufficientWork):
 		return penaltyFailure
-	case errors.Is(err, errTimeTooNew), errors.Is(err, errForkNotFound):
+	case errors.Is(err, errTimeTooNew):
 		return penaltyNone
 	default:
 		return fallback

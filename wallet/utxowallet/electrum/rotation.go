@@ -197,7 +197,9 @@ func (n *Network) tryElect(exclude string, hint *electionHint) bool {
 			if err != nil {
 				log.Debugf("electrum: election: %s: %v", sv.Addr, err)
 				node.Close()
-				n.scoreFailure(sv.Addr)
+				// A malformed header response quarantines; anything
+				// else records a failure.
+				n.penalize(sv.Addr, err, penaltyFailure)
 				continue
 			}
 			if !agrees {
@@ -289,16 +291,12 @@ func (n *Network) rpcCtx() (context.Context, context.CancelFunc) {
 // fetchHeaderAt fetches the single header node serves at height, or nil when
 // the server has none there.
 func (n *Network) fetchHeaderAt(ctx context.Context, node *Node, height int32) (*wire.BlockHeader, error) {
-	res, err := node.BlockHeaders(ctx, height, 1)
+	raw, count, err := n.blockHeaders(ctx, node, height, 1)
 	if err != nil {
 		return nil, fmt.Errorf("header at %d: %w", height, err)
 	}
-	if res.Count == 0 {
+	if count == 0 {
 		return nil, nil
-	}
-	raw, err := hex.DecodeString(res.HexConcat)
-	if err != nil {
-		return nil, fmt.Errorf("header at %d: %w", height, err)
 	}
 	hdrs, err := n.headers.parseBatch(raw)
 	if err != nil || len(hdrs) == 0 {
@@ -416,7 +414,7 @@ func (n *Network) attachNode(node *Node, tip *HeadersTip) error {
 		return fmt.Errorf("electrum: successor tip header: %w", err)
 	}
 	claimed := n.headers.headerHash(&tipHdr)
-	fetch := nodeFetcher(n.ctx, node)
+	fetch := n.nodeFetcher(n.ctx, node)
 	budget := maxReorgAttempts
 	for round := 0; n.ctx.Err() == nil && tip.Height == n.headers.Tip() &&
 		n.headers.TipHash() != claimed; round++ {
@@ -449,7 +447,8 @@ func (n *Network) attachNode(node *Node, tip *HeadersTip) error {
 			more, err = n.catchUpWithin(tip.Height, fetch, &budget)
 			disc = append(disc, more...)
 		}
-		// Disconnects here come only from swaps, and are delivered before
+		// Disconnects here come only from swaps and from discards of an
+		// unauthenticated span (see reorgOnce), and are delivered before
 		// any error return: a swap that succeeded stays applied when a later
 		// step fails, and a swap whose append failed after its rewind
 		// returns its disconnects with the error. An undelivered rollback

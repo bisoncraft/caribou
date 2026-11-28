@@ -27,9 +27,10 @@ type ServerAddr struct {
 	// self-signed certificates that cannot be validated against a public CA.
 	// Mutually exclusive with SkipVerify.
 	Cert []byte
-	// SkipVerify disables CA verification for a server with a self-signed
-	// certificate that is not pinned. On mainnet the electrum network layer
-	// pins such a server's key on first use; on testnets and loopback
+	// SkipVerify marks a server whose certificate may be self-signed and is
+	// not pinned. On mainnet the electrum network layer accepts a
+	// certificate that verifies against the system CA roots and otherwise
+	// pins the server's key on first use; on testnets and loopback
 	// endpoints the connection is unauthenticated. When neither Cert nor
 	// SkipVerify is set, an ssl server's certificate is verified against the
 	// system CA roots.

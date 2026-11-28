@@ -508,6 +508,32 @@ func TestHeadersFutureTimestamp(t *testing.T) {
 	}
 }
 
+// TestAppendOneUnminedFutureHeader: an unmined header that also fails the
+// future-timestamp bound is a RuleError from AppendOne, as from AppendBatch,
+// so the server that sent it is quarantined rather than excused as clock skew.
+func TestAppendOneUnminedFutureHeader(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	h, _ := newTestHeaders(t)
+	h.now = func() time.Time { return now }
+	g := &wire.BlockHeader{Version: 1, Bits: 0x207fffff, Timestamp: now}
+	mineHeader(g)
+	if _, err := h.AppendBatch(0, serializeBatch(t, []*wire.BlockHeader{g})); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	unmined := &wire.BlockHeader{Version: 1, PrevBlock: g.BlockHash(), Bits: 0x207fffff,
+		Timestamp: now.Add(3 * time.Hour)}
+	for h.checkPoW(unmined) == nil {
+		unmined.Nonce++
+	}
+	var ruleErr *RuleError
+	if err := h.AppendOne(unmined); !errors.As(err, &ruleErr) {
+		t.Fatalf("AppendOne of an unmined future header: got %v, want a RuleError", err)
+	}
+	if h.Tip() != 0 {
+		t.Fatalf("refused header moved the tip to %d", h.Tip())
+	}
+}
+
 // TestHeadersRewindFloor: once the store holds the newest checkpoint it never
 // rewinds below it; below the checkpoint, rewinds proceed.
 func TestHeadersRewindFloor(t *testing.T) {

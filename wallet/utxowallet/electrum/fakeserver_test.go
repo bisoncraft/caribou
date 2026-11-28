@@ -59,6 +59,13 @@ type fakeServer struct {
 	// reply with mtx held, and may replace chain.
 	onBlockHeaders func(call, start, count int)
 	headerCalls    int
+	// overserve, when non-zero, extends every blockchain.block.headers
+	// reply with up to that many of the chain's headers past the requested
+	// count.
+	overserve int
+	// countSkew is added to the count every blockchain.block.headers reply
+	// reports, leaving the payload as served.
+	countSkew int
 	// tls marks a fake behind TLS (newFakeTLSServer).
 	tls bool
 }
@@ -439,8 +446,12 @@ func (f *fakeServer) handle(cs *fakeConnState, method string, params []json.RawM
 			f.chain[h].Serialize(&buf) //nolint:errcheck
 			n++
 		}
+		for i := 0; i < f.overserve && start+n < len(f.chain); i++ {
+			f.chain[start+n].Serialize(&buf) //nolint:errcheck
+			n++
+		}
 		return map[string]interface{}{
-			"count": n, "hex": hex.EncodeToString(buf.Bytes()), "max": 2016,
+			"count": n + f.countSkew, "hex": hex.EncodeToString(buf.Bytes()), "max": 2016,
 		}, ""
 	case "blockchain.scripthash.subscribe":
 		sh := str(0)
@@ -1656,6 +1667,48 @@ func TestSyncRequiresNewestCheckpoint(t *testing.T) {
 	}
 }
 
+// TestSyncDiscardsForgedSpanBelowCheckpoint: a server forks from just above
+// the anchor and stops short of the newest checkpoint, leaving a forged span
+// deeper than the fork search reaches. Those headers lie below the newest
+// checkpoint and were never hashed. An honest server's sync then shares no
+// header with the store within the search, discards the span back to the
+// highest held checkpoint, and syncs through the newest checkpoint.
+func TestSyncDiscardsForgedSpanBelowCheckpoint(t *testing.T) {
+	resetServerHealth()
+	const cpHeight, forkAt, badTip = 350, 5, 255
+	honest, params := newFakeServer(t, 400)
+	bad, _ := newFakeServer(t, 400)
+	params.Checkpoints = []netparams.Checkpoint{
+		{Height: 0, Hash: ptrHash(honest.chain[0].BlockHash())},
+		{Height: cpHeight, Hash: ptrHash(honest.chain[cpHeight].BlockHash())},
+	}
+	bad.Fork(forkAt, badTip-forkAt)
+
+	net_ := newUnstartedNetwork(t, honest, params)
+	go func() {
+		for range net_.TipChangeChan() { //nolint:revive
+		}
+	}()
+	syncWith := func(f *fakeServer) error {
+		node, err := NewNode(net_.ctx, f.addr(), "", params.GenesisHash.String(), bisonwire.ChainBTC)
+		if err != nil {
+			t.Fatalf("NewNode: %v", err)
+		}
+		defer node.Close()
+		return net_.syncHeaders(net_.ctx, node)
+	}
+	if err := syncWith(bad); err == nil || net_.Tip() != badTip || net_.Synced() {
+		t.Fatalf("forged sync: err %v, tip %d, synced %v; want an error at tip %d unsynced",
+			err, net_.Tip(), net_.Synced(), badTip)
+	}
+	if err := syncWith(honest); err != nil {
+		t.Fatalf("honest sync after the forged span: %v", err)
+	}
+	if !net_.Synced() || net_.Tip() != 399 || net_.TipHash() != honest.chain[399].BlockHash() {
+		t.Fatalf("synced %v at tip %d, want synced on the honest chain at 399", net_.Synced(), net_.Tip())
+	}
+}
+
 // TestSyncPoWIgnoresClaimedTip: a server claiming a tip of 2^31-1 gets no
 // headers past the PoW check. A tip-relative PoW window would place every
 // synced header far below the claimed tip and skip the hash check entirely.
@@ -2250,8 +2303,22 @@ func startPair(t *testing.T, fA, fB *fakeServer, params *netparams.ChainParams, 
 
 // TestLiveRuleErrorQuarantines: a tip header from the wallet server that
 // fails its PoW hash quarantines the server and rotates away from it, and the
-// quarantine keeps it out of the next election.
+// quarantine keeps it out of the next election. An unmined header dated past
+// the future-timestamp bound quarantines as well: the PoW failure decides, not
+// the timestamp, which on its own costs the server nothing.
 func TestLiveRuleErrorQuarantines(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ts   func() time.Time
+	}{
+		{"past timestamp", func() time.Time { return time.Unix(1_600_000_000, 0) }},
+		{"future timestamp", func() time.Time { return time.Now().Add(maxFutureBlockTime + time.Hour) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testLiveRuleErrorQuarantines(t, tc.ts()) })
+	}
+}
+
+func testLiveRuleErrorQuarantines(t *testing.T, ts time.Time) {
 	tightenObserverLoop(t)
 	resetServerHealth()
 	fA, params := newFakeServer(t, 15)
@@ -2259,7 +2326,7 @@ func TestLiveRuleErrorQuarantines(t *testing.T) {
 	net_ := startPair(t, fA, fB, params, 14)
 	tipHash := net_.TipHash()
 
-	fA.notifyHeader(15, unminedHeader(tipHash, time.Unix(1_600_000_000, 0)))
+	fA.notifyHeader(15, unminedHeader(tipHash, ts))
 	waitFor(t, "rotation away from the rule breaker", func() bool {
 		return net_.currentWalletAddr() == fB.addr().Addr
 	})
@@ -2399,6 +2466,108 @@ func TestInitialSyncRuleErrorQuarantines(t *testing.T) {
 		t.Fatalf("elected %s, want the unquarantined server", got)
 	}
 	waitFor(t, "sync on the good server", func() bool { return second.Synced() && second.Tip() == 14 })
+}
+
+// TestOversizedHeaderResponseQuarantines: a server answering
+// blockchain.block.headers with more headers than requested, or with a count
+// one below its payload, is quarantined before the response is parsed, and
+// the store takes none of it, even though every header served is valid.
+func TestOversizedHeaderResponseQuarantines(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		overserve, countSkew int
+	}{
+		{"more than requested", 1, 0},
+		{"count below payload", 0, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testMalformedHeaderResponse(t, tc.overserve, tc.countSkew) })
+	}
+}
+
+func testMalformedHeaderResponse(t *testing.T, overserve, countSkew int) {
+	resetServerHealth()
+	f, params := newFakeServer(t, 15)
+	f.mtx.Lock()
+	f.overserve, f.countSkew = overserve, countSkew
+	f.mtx.Unlock()
+	chainCfg, err := NewChainConfig(bisonwire.ChainBTC, params)
+	if err != nil {
+		t.Fatalf("NewChainConfig: %v", err)
+	}
+	net_, err := NewNetwork(&Config{Chain: chainCfg, Servers: []*ServerAddr{f.addr()},
+		DataDir: t.TempDir(), HeaderBatchSize: 4})
+	if err != nil {
+		t.Fatalf("NewNetwork: %v", err)
+	}
+	if err := net_.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer stopAndWait(net_)
+	select {
+	case <-net_.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("network did not stop after the malformed response")
+	}
+	if !isQuarantined(f.addr().Addr) {
+		t.Fatal("server returning a malformed header response not quarantined")
+	}
+	if tip := net_.Tip(); tip >= 0 {
+		t.Fatalf("store took headers from the malformed response (tip %d)", tip)
+	}
+}
+
+// TestInitialSyncForkNotFoundRecordsFailure: a server that agrees with a
+// restarted store at its tip but serves a next header that does not link
+// (errForkNotFound, free to produce) fails Start's initial sync with a
+// recorded failure, not a quarantine, so the next election, with the bad
+// server listed first, elects a server with a clean record.
+func TestInitialSyncForkNotFoundRecordsFailure(t *testing.T) {
+	resetServerHealth()
+	good, params := newFakeServer(t, 15)
+	bad, _ := newFakeServer(t, 15)
+	dataDir := t.TempDir()
+	start := func(servers ...*ServerAddr) *Network {
+		chainCfg, err := NewChainConfig(bisonwire.ChainBTC, params)
+		if err != nil {
+			t.Fatalf("NewChainConfig: %v", err)
+		}
+		net_, err := NewNetwork(&Config{Chain: chainCfg, Servers: servers, DataDir: dataDir})
+		if err != nil {
+			t.Fatalf("NewNetwork: %v", err)
+		}
+		if err := net_.Start(t.Context()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		go func() {
+			for range net_.TipChangeChan() { //nolint:revive
+			}
+		}()
+		return net_
+	}
+	first := start(good.addr())
+	waitFor(t, "initial sync", func() bool { return first.Synced() && first.Tip() == 14 })
+	stopAndWait(first)
+
+	orphan := mineTestHeader(t, chainhash.Hash{0x0f}, easyBits, 123)
+	bad.mtx.Lock()
+	bad.chain = append(bad.chain, orphan)
+	bad.mtx.Unlock()
+	second := start(bad.addr())
+	select {
+	case <-second.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("network did not stop after the failed sync")
+	}
+	if !demoted(bad.addr().Addr) || isQuarantined(bad.addr().Addr) {
+		t.Fatal("errForkNotFound during initial sync must record a failure, not quarantine")
+	}
+
+	third := start(bad.addr(), good.addr())
+	defer stopAndWait(third)
+	if got := third.currentWalletAddr(); got != good.addr().Addr {
+		t.Fatalf("elected %s, want the server with a clean record", got)
+	}
+	waitFor(t, "sync on the good server", func() bool { return third.Synced() && third.Tip() == 14 })
 }
 
 // TestAttachRuleErrorQuarantines: a successor whose catch-up breaks a header

@@ -178,6 +178,11 @@ type poolEntry struct {
 	CertSPKISHA256 string    `json:"certSpkiSha256,omitempty"`
 	CertNotAfter   time.Time `json:"certNotAfter,omitempty"`
 	CertPinnedAt   time.Time `json:"certPinnedAt,omitempty"`
+
+	// CertCAUntil is the server's CA mark: until then, a connection where
+	// learned pins apply must present a CA-verified certificate (see
+	// certpin.go). Zero when the server has never been CA-verified there.
+	CertCAUntil time.Time `json:"certCaUntil,omitempty"`
 }
 
 // pin returns the entry's learned certificate pin. Records are validated at
@@ -260,6 +265,11 @@ type serverPool struct {
 	writeFile func(path string, data []byte) error
 	now       func() time.Time
 
+	// readOnly is set when the database exists but could not be loaded
+	// (see newServerPool). The pool then runs in memory and never writes,
+	// so the file on disk, which may be intact, keeps its learned pins.
+	readOnly bool
+
 	// learnable reports whether learned pins apply to an endpoint, for
 	// ranking observers by the policy a dial would apply (see
 	// tofuEndpoint). Nil treats every endpoint as learnable.
@@ -277,14 +287,19 @@ type serverPool struct {
 // normalization are merged.
 //
 // A missing database starts a fresh pool. A database that exists but cannot
-// be read (permissions, I/O) is an error: it may be intact, and starting
-// fresh would overwrite its learned certificate pins on the next save. A
-// database whose content does not parse is moved aside to
+// be read (permissions, I/O, a directory at the path) starts an in-memory
+// pool of the shipped servers that never writes (readOnly), logged at error
+// level: the file may be intact, and a save would overwrite its learned
+// certificate pins. A first-use pin must be written before its connection
+// is accepted (see recordPin), so in that state only servers with an
+// unexpired shipped pin or CA verification connect, and the wallet still
+// starts. A database whose content does not parse is moved aside to
 // servers.json.corrupt-<unix time> and the pool starts fresh, logged at error
 // level: that is a deliberate trust reset, since every learned pin it held is
-// lost and those servers re-enroll on first use. A record that does not parse,
-// or whose pin fields are malformed, loses only that record (or that pin),
-// also logged at error level.
+// lost and those servers re-enroll on first use. If it cannot be moved
+// aside, the pool runs read-only as for an unreadable file. A record that
+// does not parse, or whose pin fields are malformed, loses only that record
+// (or that pin), also logged at error level.
 func newServerPool(dir string, shipped []*ServerAddr) (*serverPool, error) {
 	p := &serverPool{
 		path:      filepath.Join(dir, serverDBName),
@@ -296,13 +311,20 @@ func newServerPool(dir string, shipped []*ServerAddr) (*serverPool, error) {
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 	case err != nil:
-		return nil, fmt.Errorf("electrum: read server database %s: %w", p.path, err)
+		p.readOnly = true
+		log.Errorf("electrum: read server database %s: %v. Running with the shipped servers "+
+			"in memory and saving nothing; servers that need a first-use certificate pin "+
+			"are refused until the file is readable", p.path, err)
 	default:
 		var records []json.RawMessage
 		if err := json.Unmarshal(raw, &records); err != nil {
 			aside := p.path + ".corrupt-" + strconv.FormatInt(now.Unix(), 10)
 			if rerr := os.Rename(p.path, aside); rerr != nil {
-				return nil, fmt.Errorf("electrum: move corrupt server database %s aside: %w", p.path, rerr)
+				p.readOnly = true
+				log.Errorf("electrum: server database %s does not parse (%v) and cannot be "+
+					"moved aside (%v). Running with the shipped servers in memory and saving "+
+					"nothing", p.path, err, rerr)
+				break
 			}
 			log.Errorf("electrum: server database %s does not parse (%v); moved to %s. "+
 				"Learned certificate pins and server reputation are lost, and servers "+
@@ -397,6 +419,9 @@ func newServerPool(dir string, shipped []*ServerAddr) (*serverPool, error) {
 // counters add, and the time bounds widen.
 func mergeEntries(a, b *poolEntry) *poolEntry {
 	out := *a
+	if b.CertCAUntil.After(out.CertCAUntil) {
+		out.CertCAUntil = b.CertCAUntil
+	}
 	pa, pb := a.pin(), b.pin()
 	switch {
 	case pa.isZero():
@@ -457,12 +482,20 @@ func (p *serverPool) clock() time.Time {
 	return time.Now()
 }
 
+// errServerDBReadOnly is returned by saveLocked for a pool whose database
+// could not be loaded (see newServerPool).
+var errServerDBReadOnly = errors.New("electrum: server database could not be loaded; not saving")
+
 // saveLocked persists the pool immediately and atomically (see
 // atomicWriteFile), returning any error. Must be called with mtx held.
 // Routine reputation updates should go through scheduleSaveLocked instead;
 // only writes that must survive a crash (quarantines, certificate pins)
 // belong here.
 func (p *serverPool) saveLocked() error {
+	if p.readOnly {
+		p.dirty = false
+		return errServerDBReadOnly
+	}
 	p.dirty = false
 	p.saveCount++
 	entries := make([]*poolEntry, 0, len(p.entries))
@@ -485,6 +518,9 @@ func (p *serverPool) saveLocked() error {
 // is not already armed; the pending flush picks up whatever is dirty when it
 // fires. Must be called with mtx held.
 func (p *serverPool) scheduleSaveLocked() {
+	if p.readOnly {
+		return
+	}
 	p.dirty = true
 	if p.saveTimer == nil {
 		p.saveTimer = time.AfterFunc(saveDelay, p.flush)
@@ -518,6 +554,10 @@ func (p *serverPool) flushLocked() {
 // at load, but a long-lived process never reloads, so expiry must also run
 // at runtime; addDiscovered calls this before admitting new peers, which
 // keeps the discovered set's turnover paced by real discovery traffic.
+// An entry's learned pin goes with it, so a server that returns after
+// expiring is pinned on first use again. Keeping the pin would mean keeping
+// a record for every server ever pinned, outside the bounds discovery puts
+// on the discovered set.
 // Returns whether anything was pruned. Must be called with mtx held.
 func (p *serverPool) pruneExpiredLocked(now time.Time) bool {
 	changed := false
@@ -619,24 +659,27 @@ func (p *serverPool) tlsPolicyLocked(sv *ServerAddr, learnable bool, now time.Ti
 		return &tlsPolicy{mode: pinNone}
 	}
 	var learned certPin
+	var caUntil time.Time
 	if e := p.entries[sv.Addr]; e != nil {
-		learned = e.pin()
+		learned, caUntil = e.pin(), e.CertCAUntil
 	}
-	pol := &tlsPolicy{snapshot: learned, now: now, learnable: learnable}
+	pol := &tlsPolicy{snapshot: learned, now: now}
 	switch {
 	case len(sv.Cert) > 0:
 		shipped := shippedPolicy(sv)
 		if !learnable || !now.After(shipped.wantNotAfter) {
-			shipped.snapshot, shipped.now, shipped.learnable = learned, now, learnable
 			return shipped
 		}
 	case !sv.SkipVerify || !learnable:
 		pol.mode = pinNone
 		return pol
 	}
-	if learned.activeAt(now) {
+	switch {
+	case !caUntil.IsZero() && !now.After(caUntil):
+		pol.mode, pol.wantNotAfter = pinCA, caUntil
+	case learned.activeAt(now):
 		pol.mode, pol.want, pol.wantNotAfter = pinLearned, learned.spki, learned.notAfter
-	} else {
+	default:
 		pol.mode = pinEnroll
 	}
 	return pol
@@ -645,19 +688,20 @@ func (p *serverPool) tlsPolicyLocked(sv *ServerAddr, learnable bool, now time.Ti
 // recordPin commits what a dial under pol learned from leaf, the certificate
 // the server presented, after the server passed the genesis check.
 //
-// Under a shipped pin on a learnable endpoint, the shipped key is recorded as
-// the server's learned pin, replacing a stale pin for any other key, so that
-// a certificate renewed for the shipped key extends the server's identity
-// past the shipped certificate's own expiry. The commit is checked against
-// the state at commit time, since the shipped pin can expire during the
-// handshake: a pin for the shipped key is extended as a continuation; a pin
-// for another key is replaced only if it is unchanged since the dial began
-// and, once the shipped pin has expired, no longer active. Otherwise the
-// learned rules now in force bind another key and the dial gets
-// errCertPinMismatch.
+// A shipped pin records nothing: the release is its only source, so a release
+// that drops or replaces it leaves no older key behind. Once a shipped pin
+// expires on a learnable endpoint, the next connection is first use.
 //
-// Otherwise it is a compare-and-set against the pin state the dial started
-// from (pol.snapshot):
+// A CA-verified certificate under pinEnroll or pinCA records or extends the
+// server's CA mark to the later of its own expiry and the certificate's, and
+// clears any learned pin: CA verification wins over a first-use pin a
+// concurrent dial committed (see certpin.go). The connection is already
+// authenticated, so a failed write keeps it, holds the mark in memory and
+// retries on the next connection.
+//
+// Otherwise a first-use pin is refused while a CA mark is active at commit
+// time, and the commit is a compare-and-set against the pin state the dial
+// started from (pol.snapshot):
 //
 //   - the pinned key, whether the state is unchanged or a concurrent
 //     connection pinned the same key meanwhile: a continuation. The pin's
@@ -674,10 +718,7 @@ func (p *serverPool) tlsPolicyLocked(sv *ServerAddr, learnable bool, now time.Ti
 // the write on the next connection. The caller closes the connection on any
 // error and hands out no node before recordPin returns nil.
 func (p *serverPool) recordPin(addr string, pol *tlsPolicy, leaf *x509.Certificate) error {
-	switch {
-	case pol.mode == pinShipped && pol.learnable:
-	case pol.mode == pinLearned, pol.mode == pinEnroll:
-	default:
+	if pol.mode != pinLearned && pol.mode != pinEnroll && pol.mode != pinCA {
 		return nil
 	}
 	if leaf == nil {
@@ -692,22 +733,16 @@ func (p *serverPool) recordPin(addr string, pol *tlsPolicy, leaf *x509.Certifica
 		e = &poolEntry{Server: &ServerAddr{Proto: "ssl", Addr: addr}, FirstSeen: now}
 		p.entries[addr] = e
 	}
+	if pol.caVerified.Load() {
+		return p.recordCAMarkLocked(addr, e, leaf, now)
+	}
+	if !e.CertCAUntil.IsZero() && !now.After(e.CertCAUntil) {
+		return fmt.Errorf("%w: %s presented a certificate that does not verify against "+
+			"the CA roots, and a concurrent connection marked it CA-verified until %s",
+			errCertPinMismatch, addr, e.CertCAUntil.UTC().Format(time.RFC3339))
+	}
 	cur := e.pin()
 	switch {
-	case pol.mode == pinShipped:
-		if !cur.isZero() && cur.spki == got {
-			break // the shipped key's continuation
-		}
-		lapsed := now.After(pol.wantNotAfter)
-		if !cur.equal(pol.snapshot) || (lapsed && cur.activeAt(now)) {
-			return fmt.Errorf("%w: %s presented shipped key %x, but its shipped pin expired "+
-				"%s and key %x is pinned until %s", errCertPinMismatch, addr, got,
-				pol.wantNotAfter.UTC().Format(time.RFC3339), cur.spki,
-				cur.notAfter.UTC().Format(time.RFC3339))
-		}
-		e.setPin(certPin{spki: got, notAfter: leaf.NotAfter, pinnedAt: now})
-		p.pinsDirty = true
-		return p.persistContinuation(addr, leaf.NotAfter)
 	case !cur.equal(pol.snapshot) && !(cur.activeAt(now) && cur.spki == got):
 		return fmt.Errorf("%w: %s presented key %x, but a concurrent connection pinned %x",
 			errCertPinMismatch, addr, got, cur.spki)
@@ -737,6 +772,28 @@ func (p *serverPool) recordPin(addr string, pol *tlsPolicy, leaf *x509.Certifica
 	return p.persistContinuation(addr, cur.notAfter)
 }
 
+// recordCAMarkLocked records or extends e's CA mark after a CA-verified
+// connection whose certificate is leaf, and clears any learned pin. A failed
+// write keeps the connection (see recordPin). Must be called with mtx held.
+func (p *serverPool) recordCAMarkLocked(addr string, e *poolEntry, leaf *x509.Certificate, now time.Time) error {
+	first := e.CertCAUntil.IsZero() || now.After(e.CertCAUntil)
+	if leaf.NotAfter.After(e.CertCAUntil) {
+		e.CertCAUntil = leaf.NotAfter
+		p.pinsDirty = true
+	}
+	if cur := e.pin(); !cur.isZero() {
+		log.Warnf("electrum: %s presented a CA-verified certificate; replacing its "+
+			"learned pin for key %x", addr, cur.spki)
+		e.setPin(certPin{})
+		p.pinsDirty = true
+	}
+	if first {
+		log.Infof("electrum: %s is CA-verified; requiring CA verification until %s",
+			addr, e.CertCAUntil.UTC().Format(time.RFC3339))
+	}
+	return p.persistContinuation(addr, e.CertCAUntil)
+}
+
 // persistContinuation writes the pool when a pin's expiry is held only in
 // memory. A failure is logged and retried on the next connection; the
 // connection that extended the pin stands. Must be called with mtx held.
@@ -745,8 +802,8 @@ func (p *serverPool) persistContinuation(addr string, notAfter time.Time) error 
 		return nil
 	}
 	if err := p.saveLocked(); err != nil {
-		log.Warnf("electrum: %s presented its pinned key on a certificate valid until %s; "+
-			"recording the expiry failed and is retried on the next connection: %v",
+		log.Warnf("electrum: recording the certificate identity of %s (valid until %s) "+
+			"failed and is retried on the next connection: %v",
 			addr, notAfter.UTC().Format(time.RFC3339), err)
 	}
 	return nil
@@ -754,12 +811,12 @@ func (p *serverPool) persistContinuation(addr string, notAfter time.Time) error 
 
 // authenticatedLocked reports whether a dial to sv now authenticates the
 // server, by the same policy the dial would use: an unexpired shipped pin
-// (or a shipped pin where learned pins do not apply), CA verification, or an
-// active learned pin. An endpoint that would accept a first-use certificate
+// (or a shipped pin where learned pins do not apply), CA verification
+// (configured, or an active CA mark), or an active learned pin. An endpoint that would accept a first-use certificate
 // is not authenticated. Must be called with mtx held.
 func (p *serverPool) authenticatedLocked(sv *ServerAddr, now time.Time) bool {
 	switch p.tlsPolicyLocked(sv, p.isLearnable(sv.Addr), now).mode {
-	case pinShipped, pinLearned:
+	case pinShipped, pinLearned, pinCA:
 		return true
 	case pinNone:
 		return sv.Proto == "ssl" && !sv.SkipVerify && len(sv.Cert) == 0
@@ -949,11 +1006,22 @@ func (p *serverPool) observerCandidates() []*ServerAddr {
 	// single observer is an authenticated one whenever one is available. A
 	// learned pin only authenticates continuity with its first connection,
 	// so this does not defend against sybils present at first use.
-	for _, part := range [][]*ServerAddr{shippedHealthy, discHealthy, shippedBacked, discBacked} {
-		sort.SliceStable(part, func(i, j int) bool {
-			return p.authenticatedLocked(part[i], now) && !p.authenticatedLocked(part[j], now)
-		})
+	// Each server's policy is resolved once, since resolving it can parse a
+	// shipped certificate.
+	authFirst := func(part []*ServerAddr) []*ServerAddr {
+		authed := make([]*ServerAddr, 0, len(part))
+		var rest []*ServerAddr
+		for _, sv := range part {
+			if p.authenticatedLocked(sv, now) {
+				authed = append(authed, sv)
+			} else {
+				rest = append(rest, sv)
+			}
+		}
+		return append(authed, rest...)
 	}
+	shippedHealthy, discHealthy = authFirst(shippedHealthy), authFirst(discHealthy)
+	shippedBacked, discBacked = authFirst(shippedBacked), authFirst(discBacked)
 	out := make([]*ServerAddr, 0,
 		len(shippedHealthy)+len(discHealthy)+len(shippedBacked)+len(discBacked))
 	out = append(out, shippedHealthy...)

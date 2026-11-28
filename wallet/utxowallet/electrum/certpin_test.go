@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -428,173 +429,55 @@ func TestShippedPinUpgrade(t *testing.T) {
 	}
 }
 
-// TestShippedKeyContinuity: a connection presenting the shipped key records it
-// as the server's learned pin, replacing a stale pin for an older key, so a
-// certificate renewed for the shipped key carries the server's identity past
-// the shipped certificate's expiry and across a restart. Neither a new key nor
-// the replaced old key is accepted until the renewal expires, and recording
-// the renewal survives a failed write.
-func TestShippedKeyContinuity(t *testing.T) {
+// TestShippedPinRecordsNothing: a connection under a shipped pin records no
+// learned pin. A later release that drops the shipped certificate and marks
+// the server SkipVerify leaves no older key behind, so a server that changed
+// keys is pinned on first use; and once a shipped pin expires, the next
+// connection is first use.
+func TestShippedPinRecordsNothing(t *testing.T) {
 	enableLoopbackTOFU(t)
 	resetServerHealth()
 	now := time.Now()
 	clock := now
-	oldKey, shippedKey := newTestKey(t), newTestKey(t)
-	stale := newTestCert(t, oldKey, now.Add(-time.Hour), now.Add(240*time.Hour))
-	shipped := newTestCert(t, shippedKey, now.Add(-time.Hour), now.Add(24*time.Hour))
-	renewed := newTestCert(t, shippedKey, now.Add(-time.Hour), now.Add(72*time.Hour))
-	pres := &presenter{cert: renewed}
+	shipped := newTestCert(t, newTestKey(t), now.Add(-time.Hour), now.Add(24*time.Hour))
+	rotated := newTestCert(t, newTestKey(t), now.Add(-time.Hour), now.Add(240*time.Hour))
+	pres := &presenter{cert: shipped}
 	f, params := newFakeTLSServer(t, 3, pres.get)
-	dataDir := t.TempDir()
-	poolDir := filepath.Join(dataDir, "electrum", "btc")
-	if err := os.MkdirAll(poolDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	addr := normalizeAddr(f.addr().Addr)
-	old, err := newServerPool(poolDir, []*ServerAddr{{Proto: "ssl", Addr: addr, SkipVerify: true}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	old.mtx.Lock()
-	old.entries[addr].setPin(certPin{spki: spkiHash(stale.leaf), notAfter: stale.leaf.NotAfter, pinnedAt: now})
-	if err := old.saveLocked(); err != nil {
-		t.Fatal(err)
-	}
-	old.mtx.Unlock()
+	dataDir := t.TempDir()
 
-	sv := &ServerAddr{Proto: "ssl", Addr: addr, Cert: shipped.tls.Certificate[0]}
-	n := pinnedNetwork(t, params, sv, dataDir, &clock)
-	// The renewal arrives while the shipped certificate is still valid,
-	// with persistence failing: the connection stands and the pin is held
-	// in memory.
-	n.pool.mtx.Lock()
-	n.pool.writeFile = func(string, []byte) error { return errors.New("injected write failure") }
-	n.pool.mtx.Unlock()
-	if err := dialOnce(t, n, sv); err != nil {
-		t.Fatalf("renewed shipped key with a failing write: %v", err)
+	pinnedSV := &ServerAddr{Proto: "ssl", Addr: addr, Cert: shipped.tls.Certificate[0]}
+	n := pinnedNetwork(t, params, pinnedSV, dataDir, &clock)
+	if err := dialOnce(t, n, pinnedSV); err != nil {
+		t.Fatalf("shipped key: %v", err)
 	}
-	if got := n.pinFor(addr); got.spki != spkiHash(renewed.leaf) || !got.notAfter.Equal(renewed.leaf.NotAfter) {
-		t.Fatal("shipped key continuity not recorded")
-	}
-	n.pool.mtx.Lock()
-	n.pool.writeFile = atomicWriteFile
-	n.pool.mtx.Unlock()
-	if err := dialOnce(t, n, sv); err != nil {
-		t.Fatalf("renewed shipped key: %v", err)
+	if got := n.pinFor(addr); !got.isZero() {
+		t.Fatal("a shipped pin recorded a learned pin")
 	}
 
-	clock = shipped.leaf.NotAfter.Add(time.Hour) // shipped expired, renewal valid
-	restarted := pinnedNetwork(t, params, sv, dataDir, &clock)
-	if got := restarted.pinFor(addr); got.spki != spkiHash(renewed.leaf) {
-		t.Fatal("shipped key continuity did not survive a restart")
+	// The next release drops the certificate; the server has rotated keys.
+	pres.set(rotated)
+	skipSV := &ServerAddr{Proto: "ssl", Addr: addr, SkipVerify: true}
+	next := pinnedNetwork(t, params, skipSV, dataDir, &clock)
+	if err := dialOnce(t, next, skipSV); err != nil {
+		t.Fatalf("rotated key after the release dropped the shipped pin: %v", err)
 	}
-	if err := dialOnce(t, restarted, sv); err != nil {
-		t.Fatalf("renewed shipped key after the shipped expiry: %v", err)
-	}
-	pres.set(stale)
-	if err := dialOnce(t, restarted, sv); !errors.Is(err, errCertPinMismatch) {
-		t.Fatalf("replaced old key after the shipped expiry: got %v, want errCertPinMismatch", err)
-	}
-	pres.set(newTestCert(t, newTestKey(t), now, now.Add(240*time.Hour)))
-	if err := dialOnce(t, restarted, sv); !errors.Is(err, errCertPinMismatch) {
-		t.Fatalf("new key within the renewal: got %v, want errCertPinMismatch", err)
-	}
-}
-
-// TestShippedCommitAtExpiry: a dial that began under a shipped pin and
-// commits after the pin expired is judged by the state at commit time. A key
-// another dial pinned meanwhile, or a still-active learned pin for another
-// key, binds the server and the late dial is refused; a concurrent pin for
-// the shipped key merges to the later expiry; an unchanged, inactive pin is
-// replaced by the shipped key.
-func TestShippedCommitAtExpiry(t *testing.T) {
-	start := time.Now().UTC().Truncate(time.Second)
-	shippedKey := newTestKey(t)
-	shipped := newTestCert(t, shippedKey, start.Add(-time.Hour), start.Add(time.Minute))
-	renewed := newTestCert(t, shippedKey, start.Add(-time.Hour), start.Add(24*time.Hour))
-	other := newTestCert(t, newTestKey(t), start.Add(-time.Hour), start.Add(24*time.Hour))
-	sv := &ServerAddr{Proto: "ssl", Addr: "a:1", Cert: shipped.tls.Certificate[0]}
-	setup := func(learned certPin) (*serverPool, *time.Time, *tlsPolicy) {
-		now := start
-		p := mustServerPool(t, t.TempDir(), []*ServerAddr{sv})
-		p.now = func() time.Time { return now }
-		p.entries["a:1"].setPin(learned)
-		slow := p.tlsPolicy(sv, true)
-		if slow.mode != pinShipped {
-			t.Fatalf("fixture: mode %d before the shipped expiry", slow.mode)
-		}
-		now = start.Add(2 * time.Minute) // the shipped pin expires mid-handshake
-		return p, &now, slow
+	if got := next.pinFor(addr); got.spki != spkiHash(rotated.leaf) {
+		t.Fatal("rotated key not pinned on first use")
 	}
 
-	// Another dial enrolls a different key after the expiry; the late
-	// shipped dial loses.
-	p, _, slow := setup(certPin{})
-	if err := p.recordPin("a:1", p.tlsPolicy(sv, true), other.leaf); err != nil {
-		t.Fatalf("post-expiry enrollment: %v", err)
+	// A shipped pin past its expiry falls to first use.
+	other := newTestCert(t, newTestKey(t), now.Add(-time.Hour), now.Add(240*time.Hour))
+	f2, params2 := newFakeTLSServer(t, 3, (&presenter{cert: other}).get)
+	addr2 := normalizeAddr(f2.addr().Addr)
+	expiredSV := &ServerAddr{Proto: "ssl", Addr: addr2, Cert: shipped.tls.Certificate[0]}
+	clock = shipped.leaf.NotAfter.Add(time.Hour)
+	n2 := pinnedNetwork(t, params2, expiredSV, t.TempDir(), &clock)
+	if err := dialOnce(t, n2, expiredSV); err != nil {
+		t.Fatalf("new key after the shipped pin expired: %v", err)
 	}
-	if err := p.recordPin("a:1", slow, shipped.leaf); !errors.Is(err, errCertPinMismatch) {
-		t.Fatalf("late shipped commit over a concurrent pin: got %v, want errCertPinMismatch", err)
-	}
-	if got := p.entries["a:1"].pin(); got.spki != spkiHash(other.leaf) {
-		t.Fatal("late shipped commit replaced the concurrent winner")
-	}
-
-	// The same, with the wall clock stepped back before the shipped expiry
-	// by the time the late dial commits: the changed state still refuses
-	// it.
-	p, now, slow := setup(certPin{})
-	if err := p.recordPin("a:1", p.tlsPolicy(sv, true), other.leaf); err != nil {
-		t.Fatalf("post-expiry enrollment: %v", err)
-	}
-	*now = start
-	if err := p.recordPin("a:1", slow, shipped.leaf); !errors.Is(err, errCertPinMismatch) {
-		t.Fatalf("late shipped commit after a clock step: got %v, want errCertPinMismatch", err)
-	}
-
-	// An unchanged learned pin for another key, still active once the
-	// shipped pin has expired, binds the server.
-	learned := certPin{spki: spkiHash(other.leaf), notAfter: other.leaf.NotAfter, pinnedAt: start.Add(-time.Hour)}
-	p, _, slow = setup(learned)
-	if err := p.recordPin("a:1", slow, renewed.leaf); !errors.Is(err, errCertPinMismatch) {
-		t.Fatalf("late shipped commit over an active learned pin: got %v, want errCertPinMismatch", err)
-	}
-	if got := p.entries["a:1"].pin(); !got.equal(learned) {
-		t.Fatal("active learned pin changed")
-	}
-
-	// A concurrent dial pinned the shipped key with a later expiry.
-	p, _, slow = setup(certPin{})
-	if err := p.recordPin("a:1", p.tlsPolicy(sv, true), renewed.leaf); err != nil {
-		t.Fatalf("post-expiry enrollment of the shipped key: %v", err)
-	}
-	if err := p.recordPin("a:1", slow, shipped.leaf); err != nil {
-		t.Fatalf("late shipped commit of the same key: %v", err)
-	}
-	if got := p.entries["a:1"].pin(); !got.notAfter.Equal(renewed.leaf.NotAfter) {
-		t.Fatal("same-key merge lost the later expiry")
-	}
-
-	// An unchanged pin no longer active is replaced by the shipped key.
-	stale := certPin{spki: [32]byte{3}, notAfter: start.Add(time.Second), pinnedAt: start.Add(-time.Hour)}
-	p, now, slow = setup(stale)
-	if err := p.recordPin("a:1", slow, renewed.leaf); err != nil {
-		t.Fatalf("late shipped commit over an expired pin: %v", err)
-	}
-	if got := p.entries["a:1"].pin(); got.spki != spkiHash(renewed.leaf) || !got.activeAt(*now) {
-		t.Fatal("shipped key not recorded over an expired pin")
-	}
-
-	// Before the expiry, an active learned pin for another key is
-	// replaced (the shipped key's continuity).
-	p = mustServerPool(t, t.TempDir(), []*ServerAddr{sv})
-	p.now = func() time.Time { return start }
-	p.entries["a:1"].setPin(learned)
-	if err := p.recordPin("a:1", p.tlsPolicy(sv, true), shipped.leaf); err != nil {
-		t.Fatalf("shipped commit before the expiry: %v", err)
-	}
-	if got := p.entries["a:1"].pin(); got.spki != spkiHash(shipped.leaf) {
-		t.Fatal("shipped key did not replace the learned pin before the expiry")
+	if got := n2.pinFor(addr2); got.spki != spkiHash(other.leaf) {
+		t.Fatal("key after the shipped expiry not pinned on first use")
 	}
 }
 
@@ -679,8 +562,9 @@ func TestRecordPinCompareAndSet(t *testing.T) {
 }
 
 // TestServerPoolLoadErrors: a database that does not parse is moved aside
-// and the pool starts fresh; one that cannot be read is an error and is left
-// in place.
+// and the pool starts fresh; one that cannot be read is left in place, and
+// the pool runs in memory with the shipped servers, writes nothing, and
+// refuses a first-use pin.
 func TestServerPoolLoadErrors(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, serverDBName)
@@ -709,8 +593,20 @@ func TestServerPoolLoadErrors(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(unreadable, serverDBName), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := newServerPool(unreadable, nil); err == nil {
-		t.Fatal("an unreadable database loaded as a fresh pool")
+	ro, err := newServerPool(unreadable, []*ServerAddr{{Proto: "ssl", Addr: "ship:1"}})
+	if err != nil {
+		t.Fatalf("unreadable database: %v", err)
+	}
+	if !ro.readOnly || len(ro.entries) != 1 {
+		t.Fatalf("read-only %v with %d entries, want a read-only pool of the shipped server",
+			ro.readOnly, len(ro.entries))
+	}
+	ro.recordFailure("ship:1")
+	ro.flush()
+	leaf := newTestCert(t, newTestKey(t), time.Now().Add(-time.Hour), time.Now().Add(time.Hour)).leaf
+	enroll := ro.tlsPolicy(&ServerAddr{Proto: "ssl", Addr: "tofu:1", SkipVerify: true}, true)
+	if err := ro.recordPin("tofu:1", enroll, leaf); err == nil {
+		t.Fatal("first-use pin accepted with nothing persisted")
 	}
 	if fi, err := os.Stat(filepath.Join(unreadable, serverDBName)); err != nil || !fi.IsDir() {
 		t.Fatal("an unreadable database was moved or replaced")
@@ -850,5 +746,170 @@ func TestAtomicWriteFile(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
 		t.Fatalf("%d files in the directory, want 1", len(entries))
+	}
+}
+
+// newCASignedCert returns a certificate for 127.0.0.1 under a fresh key,
+// signed by caCert.
+func newCASignedCert(t *testing.T, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, from, until time.Time) testCert {
+	t.Helper()
+	key := newTestKey(t)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(certSerial.Add(1)),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+		NotBefore:    from,
+		NotAfter:     until,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	return testCert{tls: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, leaf: leaf}
+}
+
+// TestSkipVerifyCAVerifiedFirst: a SkipVerify server whose certificate
+// verifies against the CA roots for its host is accepted ahead of first use
+// and gets a CA mark, extended by a renewal under a new key even when the
+// write fails. While the mark is active, across a restart, a self-signed
+// certificate is refused instead of pinned. Once it lapses, a self-signed
+// certificate is pinned on first use, and that active pin then refuses a CA
+// certificate for another key.
+func TestSkipVerifyCAVerifiedFirst(t *testing.T) {
+	enableLoopbackTOFU(t)
+	resetServerHealth()
+	now := time.Now()
+	clock := now
+	caKey := newTestKey(t)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(certSerial.Add(1)),
+		Subject:               pkix.Name{CommonName: "electrum test CA"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(240 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	old := caRoots
+	caRoots = roots
+	t.Cleanup(func() { caRoots = old })
+
+	first := newCASignedCert(t, caCert, caKey, now.Add(-time.Hour), now.Add(12*time.Hour))
+	pres := &presenter{cert: first}
+	f, params := newFakeTLSServer(t, 3, pres.get)
+	sv := f.addr()
+	addr := normalizeAddr(sv.Addr)
+	dataDir := t.TempDir()
+	caUntil := func(n *Network) time.Time {
+		n.pool.mtx.Lock()
+		defer n.pool.mtx.Unlock()
+		return n.pool.entries[addr].CertCAUntil
+	}
+
+	n := pinnedNetwork(t, params, sv, dataDir, &clock)
+	if err := dialOnce(t, n, sv); err != nil {
+		t.Fatalf("CA-verified certificate: %v", err)
+	}
+	if !n.pinFor(addr).isZero() || !caUntil(n).Equal(first.leaf.NotAfter) {
+		t.Fatal("CA-verified certificate did not record a CA mark at its expiry without a pin")
+	}
+	n.pool.mtx.Lock()
+	authed := n.pool.authenticatedLocked(&ServerAddr{Proto: "ssl", Addr: addr, SkipVerify: true}, clock)
+	n.pool.writeFile = func(string, []byte) error { return errors.New("injected write failure") }
+	n.pool.mtx.Unlock()
+	if !authed {
+		t.Fatal("server with an active CA mark not ranked as authenticated")
+	}
+	renewed := newCASignedCert(t, caCert, caKey, now.Add(-time.Hour), now.Add(48*time.Hour))
+	pres.set(renewed)
+	if err := dialOnce(t, n, sv); err != nil {
+		t.Fatalf("CA-verified renewal under a new key with a failing write: %v", err)
+	}
+	if !caUntil(n).Equal(renewed.leaf.NotAfter) {
+		t.Fatal("renewal did not extend the CA mark")
+	}
+	n.pool.mtx.Lock()
+	n.pool.writeFile = atomicWriteFile
+	n.pool.mtx.Unlock()
+
+	impostor := newTestCert(t, newTestKey(t), now.Add(-time.Hour), now.Add(240*time.Hour))
+	pres.set(impostor)
+	if err := dialOnce(t, n, sv); !errors.Is(err, errCertPinMismatch) {
+		t.Fatalf("self-signed certificate under an active CA mark: got %v, want errCertPinMismatch", err)
+	}
+	restarted := pinnedNetwork(t, params, sv, dataDir, &clock)
+	if err := dialOnce(t, restarted, sv); !errors.Is(err, errCertPinMismatch) {
+		t.Fatalf("self-signed certificate under a CA mark after a restart: got %v, want errCertPinMismatch", err)
+	}
+	if !restarted.pinFor(addr).isZero() {
+		t.Fatal("self-signed certificate pinned under an active CA mark")
+	}
+
+	clock = now.Add(49 * time.Hour) // the CA mark has lapsed
+	if err := dialOnce(t, restarted, sv); err != nil {
+		t.Fatalf("self-signed certificate after the CA mark lapsed: %v", err)
+	}
+	if got := restarted.pinFor(addr); got.spki != spkiHash(impostor.leaf) {
+		t.Fatal("self-signed certificate not pinned on first use after the CA mark lapsed")
+	}
+	pres.set(newCASignedCert(t, caCert, caKey, clock.Add(-time.Hour), clock.Add(48*time.Hour)))
+	if err := dialOnce(t, restarted, sv); !errors.Is(err, errCertPinMismatch) {
+		t.Fatalf("CA certificate under an active learned pin: got %v, want errCertPinMismatch", err)
+	}
+}
+
+// TestCAMarkWinsConcurrentEnroll: of two first-use dials committing at once,
+// one CA-verified and one self-signed, the CA mark wins in either order.
+func TestCAMarkWinsConcurrentEnroll(t *testing.T) {
+	now := time.Now()
+	ca := newTestCert(t, newTestKey(t), now.Add(-time.Hour), now.Add(24*time.Hour))
+	self := newTestCert(t, newTestKey(t), now.Add(-time.Hour), now.Add(240*time.Hour))
+	sv := &ServerAddr{Proto: "ssl", Addr: "a:1", SkipVerify: true}
+	setup := func() (*serverPool, *tlsPolicy, *tlsPolicy) {
+		p := mustServerPool(t, t.TempDir(), []*ServerAddr{sv})
+		p.now = func() time.Time { return now }
+		caPol, selfPol := p.tlsPolicy(sv, true), p.tlsPolicy(sv, true)
+		if caPol.mode != pinEnroll {
+			t.Fatalf("fixture: mode %d, want pinEnroll", caPol.mode)
+		}
+		caPol.caVerified.Store(true)
+		return p, caPol, selfPol
+	}
+
+	p, caPol, selfPol := setup()
+	if err := p.recordPin("a:1", selfPol, self.leaf); err != nil {
+		t.Fatalf("self-signed first: %v", err)
+	}
+	if err := p.recordPin("a:1", caPol, ca.leaf); err != nil {
+		t.Fatalf("CA-verified second: %v", err)
+	}
+	if e := p.entries["a:1"]; !e.pin().isZero() || !e.CertCAUntil.Equal(ca.leaf.NotAfter) {
+		t.Fatal("CA-verified commit did not replace the concurrent first-use pin")
+	}
+
+	p, caPol, selfPol = setup()
+	if err := p.recordPin("a:1", caPol, ca.leaf); err != nil {
+		t.Fatalf("CA-verified first: %v", err)
+	}
+	if err := p.recordPin("a:1", selfPol, self.leaf); !errors.Is(err, errCertPinMismatch) {
+		t.Fatalf("self-signed after a CA mark: got %v, want errCertPinMismatch", err)
+	}
+	if !p.entries["a:1"].pin().isZero() {
+		t.Fatal("self-signed key pinned over a CA mark")
 	}
 }

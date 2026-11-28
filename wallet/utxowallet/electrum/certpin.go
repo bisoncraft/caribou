@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,6 +33,21 @@ import (
 //     and for shipped pins past their expiry: the first certificate a server
 //     presents is pinned by its key once the server passes the genesis
 //     check, and later connections must present the same key.
+//
+// Where a learned pin would apply and none is active, a certificate that
+// verifies against the system CA roots for the server's hostname is accepted
+// ahead of first use. Instead of a key, the server then gets a CA mark that
+// lasts until the certificate's expiry and is extended by each later
+// CA-verified connection, as a learned pin is. While the mark is active the
+// server must present a CA-verified certificate, with no first-use
+// fallback, so an on-path party with a self-signed certificate cannot be
+// pinned in its place. Peer discovery marks every discovered server
+// SkipVerify, and many of them carry CA certificates whose key changes on
+// each renewal (the certbot default); pinning those by key would refuse each
+// server from its renewal until the old certificate expired. A CA mark wins
+// over a first-use pin committed concurrently, since CA verification is the
+// stronger evidence. An active learned pin is not overridden by a CA
+// certificate: the server must present its pinned key until the pin lapses.
 //
 // Pins compare the SHA-256 of the leaf's SubjectPublicKeyInfo, so a server
 // that renews its certificate with the same key keeps its identity. A
@@ -136,9 +152,13 @@ const (
 	pinShipped
 	// pinLearned requires the key of the server's active learned pin.
 	pinLearned
-	// pinEnroll accepts any currently valid certificate and pins its key
-	// once the server passes the genesis check.
+	// pinEnroll accepts a CA-verified certificate, or else any currently
+	// valid certificate, and records a CA mark or pins its key once the
+	// server passes the genesis check.
 	pinEnroll
+	// pinCA requires a CA-verified certificate: the server holds an active
+	// CA mark.
+	pinCA
 )
 
 // tlsPolicy is the certificate check for one dial, with the learned pin
@@ -150,9 +170,30 @@ type tlsPolicy struct {
 	wantNotAfter time.Time
 	snapshot     certPin
 	now          time.Time
-	// learnable records whether learned pins apply to the endpoint, so
-	// recordPin knows to record a shipped key's continuity.
-	learnable bool
+	// caVerified is set by the verify hook when the dial presented a
+	// CA-verified certificate under pinEnroll or pinCA, so recordPin
+	// records or extends a CA mark instead of a key.
+	caVerified atomic.Bool
+}
+
+// caRoots is the root pool CA verification uses ahead of a learned pin; nil
+// selects the system roots. Tests replace it.
+var caRoots *x509.CertPool
+
+// caVerifies reports whether the presented chain verifies against caRoots
+// for host at now.
+func caVerifies(certs []*x509.Certificate, host string, now time.Time) bool {
+	inter := x509.NewCertPool()
+	for _, c := range certs[1:] {
+		inter.AddCert(c)
+	}
+	_, err := certs[0].Verify(x509.VerifyOptions{
+		Roots:         caRoots,
+		Intermediates: inter,
+		DNSName:       host,
+		CurrentTime:   now,
+	})
+	return err == nil
 }
 
 // shippedPolicy is the check for a shipped pin with no learned state to fall
@@ -180,6 +221,21 @@ func (p *tlsPolicy) verify(addr string) func(tls.ConnectionState) error {
 			return fmt.Errorf("electrum: %s presented no certificate", addr)
 		}
 		leaf := cs.PeerCertificates[0]
+		if p.mode == pinEnroll || p.mode == pinCA {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				host = addr
+			}
+			if caVerifies(cs.PeerCertificates, host, p.now) {
+				p.caVerified.Store(true)
+				return nil
+			}
+			if p.mode == pinCA {
+				return fmt.Errorf("%w: %s presented a certificate that does not verify "+
+					"against the CA roots, and is CA-verified until %s",
+					errCertPinMismatch, addr, p.wantNotAfter.UTC().Format(time.RFC3339))
+			}
+		}
 		got := spkiHash(leaf)
 		switch p.mode {
 		case pinShipped, pinLearned:

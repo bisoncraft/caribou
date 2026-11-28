@@ -153,7 +153,9 @@ func newNodePinned(ctx context.Context, addr *ServerAddr, torProxy string, expec
 // check (shipped or learned key, or a first-use enrollment) disables the
 // default chain and hostname verification and runs in VerifyConnection
 // instead; the pinned key is the server's identity, so the hostname is not
-// separately checked. A SkipVerify server with no pin check is not verified
+// separately checked. Where a learned pin applies, a certificate that
+// verifies against the system roots for the hostname is accepted ahead of it
+// (see certpin.go). A SkipVerify server with no pin check is not verified
 // at all (testnets and loopback). Otherwise the certificate is verified
 // against the system roots.
 //

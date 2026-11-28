@@ -7,6 +7,8 @@ package electrum
 import (
 	"errors"
 	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -529,6 +531,27 @@ func TestLoadCheckpointUpgrade(t *testing.T) {
 		}
 		if !h.HoldsNewestCheckpoint() {
 			t.Fatal("store does not hold the checkpoint it synced through")
+		}
+	})
+
+	t.Run("damaged file holding the newest checkpoint", func(t *testing.T) {
+		dir := seed(t)
+		// Corrupt the stored header at height 6 in place. The file still
+		// holds the newest checkpoint (10) above the mismatched one (6),
+		// a state only damage produces; the load truncates below the
+		// mismatch instead of refusing to rewind under the newest.
+		path := filepath.Join(dir, "electrum", string(bisonwire.ChainBTC), headerFileName)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read header file: %v", err)
+		}
+		raw[(6-anchor)*80+76] ^= 0xff // nonce byte
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatalf("write header file: %v", err)
+		}
+		h := open(t, dir, cp(anchor, stored[anchor]), cp(4, stored[4]), cp(6, stored[6]), cp(10, stored[10]))
+		if h.Tip() != 4 || h.HoldsNewestCheckpoint() {
+			t.Fatalf("loaded tip %d (holds newest %v), want 4 not holding it", h.Tip(), h.HoldsNewestCheckpoint())
 		}
 	})
 

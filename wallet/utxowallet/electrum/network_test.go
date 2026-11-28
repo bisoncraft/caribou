@@ -735,8 +735,8 @@ func TestHeaderErrorPenalty(t *testing.T) {
 		{"insufficient work", fmt.Errorf("x: %w", errInsufficientWork), penaltyNone, penaltyFailure},
 		{"timestamp too new", fmt.Errorf("x: %w", errTimeTooNew), penaltyFailure, penaltyNone},
 		{"fork not found, live path", errForkNotFound, penaltyNone, penaltyNone},
-		{"fork not found, attach", errForkNotFound, penaltyFailure, penaltyNone},
-		{"wrapped fork not found", fmt.Errorf("electrum: reorg: %w", errForkNotFound), penaltyFailure, penaltyNone},
+		{"fork not found, initial sync or attach", errForkNotFound, penaltyFailure, penaltyFailure},
+		{"wrapped fork not found", fmt.Errorf("electrum: reorg: %w", errForkNotFound), penaltyFailure, penaltyFailure},
 		{"timeout", fmt.Errorf("fetch: %w", context.DeadlineExceeded), penaltyFailure, penaltyFailure},
 	} {
 		if got := n.headerErrorPenalty(tc.err, tc.fallback); got != tc.want {

@@ -375,33 +375,10 @@ qA76H6aDGkq5K0HjZ48jYmP+TKzoBqKTZ8m0UYtm1oq/TEPiADPCZjsUonTCkMJ5
 72GhUWxzWKr1jz3zvd2yRc8BJadNAfa6XIe8kI4=
 -----END CERTIFICATE-----`
 
-// ltcFemCertPEM is the TLS leaf certificate of l.fem.sh:50002, self-signed
-// and valid until 2030-05-04.
-const ltcFemCertPEM = `-----BEGIN CERTIFICATE-----
-MIIDETCCAfkCFEd+bJx3g8jCpUmUep9YYl5My+vEMA0GCSqGSIb3DQEBCwUAMEUx
-CzAJBgNVBAYTAkFVMRMwEQYDVQQIDApTb21lLVN0YXRlMSEwHwYDVQQKDBhJbnRl
-cm5ldCBXaWRnaXRzIFB0eSBMdGQwHhcNMjUwNTA1MTIzNDExWhcNMzAwNTA0MTIz
-NDExWjBFMQswCQYDVQQGEwJBVTETMBEGA1UECAwKU29tZS1TdGF0ZTEhMB8GA1UE
-CgwYSW50ZXJuZXQgV2lkZ2l0cyBQdHkgTHRkMIIBIjANBgkqhkiG9w0BAQEFAAOC
-AQ8AMIIBCgKCAQEAxdnFUfBKX+s9M3pCksohbQxsbIpF5izw+R738OesAGXpT7qF
-hW+wE2JejnkDmXRxe7ttQccOeaSi1RPwRJ4mP6X/Sp8DU+LaujjgrO9R1YcJwH5H
-grPktaQ+L7f+2vWnt010Vd6Un/S7KqlIB5z5ibpzS8+Oa3CsjKjnax6OMDUppUOm
-v10I/17hly1c54kSb+88THzz+S5WwarEZw5gq0LZB5r0tKBg7PseDKRYoNWd0as1
-5lNlOE1hDLMd2wzn4RDgd/mLTa/olp9IoCpgnXUKSWHNash9JPDJoy2eDD+KRNEJ
-pMCuSJb2O1HjC40LIazyy9iUnk6QPbkWMxPkawIDAQABMA0GCSqGSIb3DQEBCwUA
-A4IBAQBn3Ca6fiy5okzxyFnwZZHkw2Bjr6SqvAJpIAERSIZZTzHMbbz9oIKfOWaO
-1r1+x87ck73H4LcOby9jFfiSBmPBvOXkD3roHA5svw+fQgy8ujcpryP0fPrU7kfv
-GULJzXyB261kMqlZ2voE2V2gJAnqVF+pMQOiAxVHdD0MECHKqsNz4Zz6KnPKCsJy
-ilwSlsGA6w9UyDbjY2/cHJjZFt9Q7/0WmRjr8+Fs9Sa7sFgoAWWAEzskIeEJDo9I
-KpdlzyeQKKmVctkRtog7NPN3v8cY2ydQM8Fr+WDZbexeRxqyURekyd51dHK26j6o
-GDB1+VaQx6DTc17MrdcpAxot23qy
------END CERTIFICATE-----`
-
 // DER forms of the shipped LTC pins, decoded at init.
 var (
 	ltcBackupElectrumCert = netparams.MustParseCertPEM(ltcBackupElectrumCertPEM)
 	ltcXuriousCert        = netparams.MustParseCertPEM(ltcXuriousCertPEM)
-	ltcFemCert            = netparams.MustParseCertPEM(ltcFemCertPEM)
 )
 
 // ltcMainnetElectrumServers are the built-in electrum servers for LTC
@@ -413,8 +390,12 @@ var (
 // Verified 2026-11-17 in three probe passes between 21:59 and 22:15 UTC: TLS
 // reachable, protocol 1.4 or later, LTC genesis, tip agreeing with the other
 // servers, and blockchain.block.headers serving 2016 linked headers from each
-// checkpoint, starting at the checkpoint's hash. ltc.rentonisk.com refused
-// connections in every pass and is kept last among the CA servers.
+// checkpoint, starting at the checkpoint's hash. ltc.rentonisk.com, shipped
+// before, refused connections in every pass and again on 2026-11-26, and is
+// no longer listed. l.fem.sh, verified in those passes, timed out on
+// 2026-11-26 and refused connections on 2026-11-28, and is not listed.
+// electrum-ltc.bysh.me was unreachable on both dates (no route to host), so
+// it follows backup.electrum-ltc.org within its group.
 //
 // The order spreads the leading entries across inferred operator groups and
 // AS networks; the groups rest on shared operator signals, not proof of
@@ -427,16 +408,14 @@ var (
 // under one donation address is left out, so that one group does not gain
 // weight in the election.
 var ltcMainnetElectrumServers = []*netparams.ServerAddr{
-	{Proto: "ssl", Addr: "electrum-ltc.bysh.me:50002", Cert: ltcMainnetCert},
 	{Proto: "ssl", Addr: "electrum.jhoenicke.de:50091"},
 	{Proto: "ssl", Addr: "electrum.petrkr.net:60002"},
 	{Proto: "ssl", Addr: "fallacy.fiatfaucet.com:50002"},
 	{Proto: "ssl", Addr: "cryptod.bruijn.nu:50002"},
-	{Proto: "ssl", Addr: "l.fem.sh:50002", Cert: ltcFemCert},
 	{Proto: "ssl", Addr: "ltc.electrum1.cipig.net:20063"},
-	{Proto: "ssl", Addr: "backup.electrum-ltc.org:443", Cert: ltcBackupElectrumCert}, // grouped with bysh.me
-	{Proto: "ssl", Addr: "ltc.rentonisk.com:50002"},
-	{Proto: "ssl", Addr: "electrum.ltc.xurious.com:50002", Cert: ltcXuriousCert}, // grouped with bysh.me
+	{Proto: "ssl", Addr: "backup.electrum-ltc.org:443", Cert: ltcBackupElectrumCert},
+	{Proto: "ssl", Addr: "electrum-ltc.bysh.me:50002", Cert: ltcMainnetCert},     // grouped with backup.electrum-ltc.org
+	{Proto: "ssl", Addr: "electrum.ltc.xurious.com:50002", Cert: ltcXuriousCert}, // grouped with backup.electrum-ltc.org
 	{Proto: "ssl", Addr: "ltc.aftrek.org:50002", SkipVerify: true},
 }
 
