@@ -1008,12 +1008,15 @@ func (ffiObject *FfiObject) freeRustArcPtr() {
 
 // A Zcash light wallet database for the Ironwood shielded pool.
 //
-// The wallet holds funds in the Ironwood pool and in transparent outputs.
-// It does not support the earlier shielded pools: an account cannot begin
-// before NU6.3, its addresses have no Sapling receiver, and from NU6.3 on
-// the Orchard pool accepts no payments. The viewing keys of an account
-// still include a Sapling key, because librustzcash derives every key of an
-// account, but no address exposes it.
+// The wallet spends funds in the Ironwood pool and in transparent outputs:
+// an account cannot begin before NU6.3, its addresses have no Sapling
+// receiver, and from NU6.3 on the Orchard pool accepts no payments. It pays
+// Sapling receivers. It hands out no Sapling address, makes no Sapling
+// change and spends no Sapling note. A Sapling note paid to an address of
+// the same seed made elsewhere is stored, counted only in the account
+// balance's `total`, and not spendable: the viewing keys of an account
+// include a Sapling key, because librustzcash derives every key of an
+// account.
 //
 // A `Wallet` holds viewing keys, notes, transparent outputs, note commitment
 // trees and scan progress. It holds no spending keys and no seed: account
@@ -1411,12 +1414,15 @@ type WalletInterface interface {
 
 // A Zcash light wallet database for the Ironwood shielded pool.
 //
-// The wallet holds funds in the Ironwood pool and in transparent outputs.
-// It does not support the earlier shielded pools: an account cannot begin
-// before NU6.3, its addresses have no Sapling receiver, and from NU6.3 on
-// the Orchard pool accepts no payments. The viewing keys of an account
-// still include a Sapling key, because librustzcash derives every key of an
-// account, but no address exposes it.
+// The wallet spends funds in the Ironwood pool and in transparent outputs:
+// an account cannot begin before NU6.3, its addresses have no Sapling
+// receiver, and from NU6.3 on the Orchard pool accepts no payments. It pays
+// Sapling receivers. It hands out no Sapling address, makes no Sapling
+// change and spends no Sapling note. A Sapling note paid to an address of
+// the same seed made elsewhere is stored, counted only in the account
+// balance's `total`, and not spendable: the viewing keys of an account
+// include a Sapling key, because librustzcash derives every key of an
+// account.
 //
 // A `Wallet` holds viewing keys, notes, transparent outputs, note commitment
 // trees and scan progress. It holds no spending keys and no seed: account
@@ -2507,7 +2513,10 @@ func (_ FfiDestroyerAccount) Destroy(value Account) {
 //
 // There are no Sapling or Orchard balances. An account's addresses have no
 // Sapling receiver, its birthday is at or after NU6.3, and from NU6.3 on a
-// payment to an Orchard receiver lands in the Ironwood pool.
+// payment to an Orchard receiver lands in the Ironwood pool. The wallet
+// hands out no Sapling address, makes no Sapling change and spends no
+// Sapling note. A Sapling note paid to an address of the same seed made
+// elsewhere is stored, counted only in `total`, and not spendable.
 type AccountBalance struct {
 	AccountUuid string
 	Ironwood    PoolBalance
@@ -2517,9 +2526,10 @@ type AccountBalance struct {
 	// The transparent outputs of coinbase transactions. A payment never
 	// spends them.
 	Coinbase PoolBalance
-	// The sum of the totals of the Ironwood pool, the regular transparent
-	// outputs and the coinbase outputs: everything the account holds,
-	// immature coinbase included.
+	// Everything the account holds, immature coinbase included: the totals
+	// of the Ironwood pool, the regular transparent outputs and the coinbase
+	// outputs, and any Sapling notes (see above), which can make it exceed
+	// the sum of the three.
 	Total uint64
 }
 
@@ -2721,7 +2731,9 @@ type LeftBehind struct {
 	TransparentCount uint64
 	TransparentValue uint64
 	// The number and value of the spendable Ironwood notes beyond what the
-	// wallet's limit of Ironwood actions allows. The smallest ones are left.
+	// wallet's limit of shielded actions allows, with the two Sapling
+	// outputs of a payment to a Sapling receiver counted. The smallest ones
+	// are left.
 	NoteCount uint64
 	NoteValue uint64
 }
@@ -2968,12 +2980,10 @@ func (_ FfiDestroyerRatio) Destroy(value Ratio) {
 // A receiver of a unified address.
 type Receiver struct {
 	Kind ReceiverKind
-	// An address a sender can pay this receiver at on its own, as the
-	// wallet itself names it when paying that receiver alone: the unified
+	// An address a sender can pay this receiver at on its own: the unified
 	// address reduced to the receiver and the address's expiry, or for a
-	// transparent receiver of an address without an expiry, the bare
-	// transparent address. Absent for a Sapling receiver, which the wallet
-	// does not pay.
+	// Sapling or transparent receiver of an address without an expiry, the
+	// bare Sapling or transparent address.
 	Address *string
 }
 
@@ -4207,8 +4217,12 @@ type PaidPool uint
 const (
 	// An Orchard receiver, paid in the Ironwood pool from NU6.3 on.
 	PaidPoolIronwood PaidPool = 1
+	// A Sapling receiver, paid in the Sapling pool. The wallet makes Sapling
+	// outputs for such a payment. It hands out no Sapling address, makes no
+	// Sapling change and spends no Sapling note.
+	PaidPoolSapling PaidPool = 2
 	// A transparent receiver.
-	PaidPoolTransparent PaidPool = 2
+	PaidPoolTransparent PaidPool = 3
 )
 
 type FfiConverterPaidPool struct{}
@@ -5104,10 +5118,9 @@ func (self WalletErrorFeeTooHigh) Is(target error) bool {
 }
 
 // The recipient cannot be paid by this wallet: an address of another
-// network, a Sapling address, a TEX address, or a unified address whose
-// shielded receivers the wallet cannot pay (a Sapling receiver, or a
-// receiver of a kind the wallet does not know, without an Orchard one)
-// or that has no receiver the wallet pays. For a
+// network, a TEX address, or a unified address with a receiver of a
+// kind the wallet does not know and no Orchard or Sapling one, or with
+// no receiver the wallet pays. For a
 // unified address with a transparent receiver, the message names the
 // address that pays that receiver alone.
 type WalletErrorUnsupportedRecipient struct {
@@ -5115,10 +5128,9 @@ type WalletErrorUnsupportedRecipient struct {
 }
 
 // The recipient cannot be paid by this wallet: an address of another
-// network, a Sapling address, a TEX address, or a unified address whose
-// shielded receivers the wallet cannot pay (a Sapling receiver, or a
-// receiver of a kind the wallet does not know, without an Orchard one)
-// or that has no receiver the wallet pays. For a
+// network, a TEX address, or a unified address with a receiver of a
+// kind the wallet does not know and no Orchard or Sapling one, or with
+// no receiver the wallet pays. For a
 // unified address with a transparent receiver, the message names the
 // address that pays that receiver alone.
 func NewWalletErrorUnsupportedRecipient(

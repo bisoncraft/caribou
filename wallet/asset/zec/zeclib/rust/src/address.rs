@@ -60,12 +60,10 @@ pub enum ReceiverKind {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Receiver {
     pub kind: ReceiverKind,
-    /// An address a sender can pay this receiver at on its own, as the
-    /// wallet itself names it when paying that receiver alone: the unified
+    /// An address a sender can pay this receiver at on its own: the unified
     /// address reduced to the receiver and the address's expiry, or for a
-    /// transparent receiver of an address without an expiry, the bare
-    /// transparent address. Absent for a Sapling receiver, which the wallet
-    /// does not pay.
+    /// Sapling or transparent receiver of an address without an expiry, the
+    /// bare Sapling or transparent address.
     pub address: Option<String>,
 }
 
@@ -130,10 +128,10 @@ pub fn parse_address(network: Network, address: String) -> Result<ParsedAddress,
                         address: Some(orchard),
                     });
                 }
-                if ua.sapling().is_some() {
+                if let Some(sapling) = sapling_only(&params, ua)? {
                     parsed.receivers.push(Receiver {
                         kind: ReceiverKind::Sapling,
-                        address: None,
+                        address: Some(sapling),
                     });
                 }
                 if let Some(t) = ua.transparent() {
@@ -155,6 +153,28 @@ pub fn parse_address(network: Network, address: String) -> Result<ParsedAddress,
         }
         Ok(parsed)
     })
+}
+
+/// The Sapling receiver of a unified address as an address a sender can pay
+/// on its own: the bare Sapling address for an address without expiry
+/// metadata, else the address pruned to its Sapling receiver with its expiry
+/// metadata kept. None for an address without a Sapling receiver.
+fn sapling_only(params: &Params, ua: &UnifiedAddress) -> Result<Option<String>, WalletError> {
+    let Some(sapling) = ua.sapling() else {
+        return Ok(None);
+    };
+    if ua.expiry_height().is_none() && ua.expiry_time().is_none() {
+        return Ok(Some(Address::Sapling(Box::new(*sapling)).encode(params)));
+    }
+    let pruned = ua
+        .prune_retaining(&[
+            Typecode::SAPLING,
+            Typecode::Metadata(MetadataTypecode::ExpiryHeight),
+            Typecode::Metadata(MetadataTypecode::ExpiryTime),
+        ])
+        .map_err(|e| WalletError::invalid(format!("the Sapling receiver: {e}")))?
+        .expect("the address has a Sapling receiver");
+    Ok(Some(pruned.encode(params)))
 }
 
 /// The Orchard receiver of a unified address as an address a sender can pay
@@ -218,7 +238,7 @@ mod tests {
             &params,
             p.receivers[0].address.as_ref().unwrap()
         ));
-        assert_eq!(p.receivers[1].address, None);
+        assert_eq!(p.receivers[1].address.as_deref(), Some(ALPHA_SAPLING));
         assert_eq!(p.receivers[2].address.as_deref(), Some(ALPHA_TRANSPARENT));
         assert_eq!((p.expiry_height, p.expiry_time), (None, None));
         assert!(p.payable);
@@ -234,13 +254,9 @@ mod tests {
         assert_eq!(p.paid_address.as_deref(), Some(ALPHA_TRANSPARENT));
 
         let p = parse_address(regtest(), ALPHA_SAPLING.into()).unwrap();
-        assert_eq!((p.kind, p.payable), (AddressKind::Sapling, false));
-        assert!(
-            p.unpayable
-                .as_deref()
-                .is_some_and(|m| m.contains("Sapling"))
-        );
-        assert_eq!((p.paid_pool, p.paid_address), (None, None));
+        assert_eq!((p.kind, p.payable), (AddressKind::Sapling, true));
+        assert_eq!(p.paid_pool, Some(PaidPool::Sapling));
+        assert_eq!(p.paid_address.as_deref(), Some(ALPHA_SAPLING));
 
         let Some(Address::Transparent(transparent::address::TransparentAddress::PublicKeyHash(
             hash,
@@ -343,10 +359,10 @@ mod tests {
         );
     }
 
-    /// A unified address with a Sapling receiver and no Orchard one is not
-    /// payable. Its transparent receiver is listed, and the reason names it.
+    /// A unified address with a Sapling receiver and no Orchard one is paid
+    /// at the Sapling receiver and named as it is.
     #[test]
-    fn a_sapling_receiver_without_an_orchard_one_is_not_payable() {
+    fn a_sapling_receiver_without_an_orchard_one_is_paid_there() {
         let params = regtest().params().unwrap();
         let Some(Address::Unified(alpha)) = Address::decode(&params, ALPHA_UA) else {
             panic!("ALPHA_UA is not a unified address");
@@ -360,25 +376,46 @@ mod tests {
         )
         .unwrap()
         .encode(&params);
-        let p = parse_address(regtest(), ua).unwrap();
-        assert!(!p.payable);
-        assert_eq!((p.paid_pool, p.paid_address), (None, None));
+        let p = parse_address(regtest(), ua.clone()).unwrap();
+        assert!(p.payable, "{:?}", p.unpayable);
+        assert_eq!(
+            (p.paid_pool, p.paid_address),
+            (Some(PaidPool::Sapling), Some(ua))
+        );
         assert_eq!(
             p.receivers
                 .iter()
                 .map(|r| (r.kind, r.address.as_deref()))
                 .collect::<Vec<_>>(),
             [
-                (ReceiverKind::Sapling, None),
+                (ReceiverKind::Sapling, Some(ALPHA_SAPLING)),
                 (ReceiverKind::Transparent, Some(ALPHA_TRANSPARENT)),
             ]
         );
+        // With an expiry, the Sapling receiver is named as a unified address
+        // of that receiver and the expiry, which is paid at Sapling.
+        let expiring = UnifiedAddress::from_receivers(
+            None,
+            alpha.sapling().copied(),
+            alpha.transparent().copied(),
+            Some(zcash_protocol::consensus::BlockHeight::from_u32(500)),
+            None,
+        )
+        .unwrap()
+        .encode(&params);
+        let p = parse_address(regtest(), expiring).unwrap();
+        let receiver = p.receivers[0].address.clone().unwrap();
+        let Some(Address::Unified(only)) = Address::decode(&params, &receiver) else {
+            panic!("the Sapling receiver of an expiring address is not a unified address");
+        };
         assert!(
-            p.unpayable
-                .as_deref()
-                .is_some_and(|m| m.ends_with(ALPHA_TRANSPARENT)),
-            "{:?}",
-            p.unpayable
+            only.sapling().is_some() && only.transparent().is_none() && only.orchard().is_none()
+        );
+        assert_eq!(only.expiry_height().map(u32::from), Some(500));
+        let q = parse_address(regtest(), receiver.clone()).unwrap();
+        assert_eq!(
+            (q.payable, q.paid_pool, q.paid_address),
+            (true, Some(PaidPool::Sapling), Some(receiver))
         );
     }
 

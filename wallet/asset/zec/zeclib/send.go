@@ -26,6 +26,11 @@ const (
 	PaidIronwood PaidPool = iota + 1
 	// PaidTransparent is a payment to a transparent receiver.
 	PaidTransparent
+	// PaidSapling is a payment to a Sapling receiver, which lands in the
+	// Sapling pool. The wallet makes Sapling outputs for such a payment. It
+	// hands out no Sapling address, makes no Sapling change and spends no
+	// Sapling note.
+	PaidSapling
 )
 
 func (p PaidPool) String() string {
@@ -34,6 +39,8 @@ func (p PaidPool) String() string {
 		return "Ironwood"
 	case PaidTransparent:
 		return "transparent"
+	case PaidSapling:
+		return "Sapling"
 	default:
 		return "unknown"
 	}
@@ -127,8 +134,9 @@ type LeftBehind struct {
 	// transaction spends. The smallest ones are left.
 	TransparentCount, TransparentValue uint64
 	// NoteCount and NoteValue are the number and value of the spendable
-	// Ironwood notes beyond the wallet's limit of Ironwood actions in one
-	// transaction. The smallest ones are left.
+	// Ironwood notes beyond the wallet's limit of shielded actions in one
+	// transaction, with the two Sapling outputs of a payment to a Sapling
+	// receiver counted. The smallest ones are left.
 	//
 	// The funds stay spendable by a later transaction, although on their own
 	// they may not cover its fee.
@@ -178,11 +186,14 @@ func (w *Wallet) EstimateTransfer(accountID, address string, amount uint64, memo
 // payment to the server the wallet syncs with.
 //
 // A unified address is paid at its Orchard receiver, in the Ironwood pool, if
-// it has one. One without an Orchard receiver is paid at its transparent
-// receiver only if it has no other receiver: one that offers a Sapling
-// receiver, which the wallet does not pay, or a receiver of a kind the
-// wallet does not know fails with ErrUnsupportedRecipient, whose message
-// names the address of its transparent receiver alone. ParseAddress tells the cases apart. The payment spends
+// it has one, else at its Sapling receiver, in the Sapling pool, and a
+// Sapling address is paid there too. A payment into the Sapling pool makes
+// its amount public in the transaction's Sapling value balance; its two
+// Sapling outputs hide only which one is the payment. A unified address with
+// neither is paid at its transparent receiver only if it has no other
+// receiver: one with a receiver of a kind the wallet does not know fails with
+// ErrUnsupportedRecipient, whose message names the address of its
+// transparent receiver alone. ParseAddress tells the cases apart. The payment spends
 // the account's Ironwood notes and its transparent outputs other than
 // coinbase outputs, transparent outputs first, and its change goes to the
 // Ironwood pool. Inputs need the confirmations of Config.MinConfirmations.

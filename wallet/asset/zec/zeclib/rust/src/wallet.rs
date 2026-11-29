@@ -103,12 +103,15 @@ const IRONWOOD_ONLY: UnifiedAddressRequest = UnifiedAddressRequest::ORCHARD;
 
 /// A Zcash light wallet database for the Ironwood shielded pool.
 ///
-/// The wallet holds funds in the Ironwood pool and in transparent outputs.
-/// It does not support the earlier shielded pools: an account cannot begin
-/// before NU6.3, its addresses have no Sapling receiver, and from NU6.3 on
-/// the Orchard pool accepts no payments. The viewing keys of an account
-/// still include a Sapling key, because librustzcash derives every key of an
-/// account, but no address exposes it.
+/// The wallet spends funds in the Ironwood pool and in transparent outputs:
+/// an account cannot begin before NU6.3, its addresses have no Sapling
+/// receiver, and from NU6.3 on the Orchard pool accepts no payments. It pays
+/// Sapling receivers. It hands out no Sapling address, makes no Sapling
+/// change and spends no Sapling note. A Sapling note paid to an address of
+/// the same seed made elsewhere is stored, counted only in the account
+/// balance's `total`, and not spendable: the viewing keys of an account
+/// include a Sapling key, because librustzcash derives every key of an
+/// account.
 ///
 /// A `Wallet` holds viewing keys, notes, transparent outputs, note commitment
 /// trees and scan progress. It holds no spending keys and no seed: account

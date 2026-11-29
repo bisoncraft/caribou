@@ -619,6 +619,50 @@ func TestHarnessWithdraw(t *testing.T) {
 	})
 }
 
+// TestHarnessSendAndWithdrawToSapling pays the alpha funder's Sapling address
+// from Ironwood notes, then withdraws everything to it. Both records name the
+// Sapling address, and the wallet ends empty.
+func TestHarnessSendAndWithdrawToSapling(t *testing.T) {
+	hw := createHarnessWallet(t, "sapling-payer", randomSeed(t))
+	hw.waitSynced()
+	hw.fund(60_000_000, 0)
+	if !hw.w.ValidateAddress(alphaSapling) {
+		t.Fatal("the Sapling address is not valid for a payment")
+	}
+
+	const part = 2_000_000
+	fee, _, err := hw.w.EstimateSendTxFee(alphaSapling, part, feeRate, false, false)
+	if err != nil || fee != 20_000 {
+		t.Fatalf("EstimateSendTxFee to Sapling: %d, %v", fee, err)
+	}
+	coin, err := hw.w.Send(alphaSapling, part, feeRate)
+	if err != nil {
+		t.Fatalf("Send to Sapling: %v", err)
+	}
+	checkRecord(t, "the payment to Sapling", hw.record(coin.TxID()), txdb.Send, part, fee, alphaSapling)
+	harnessMine(t, 3)
+	hw.waitAvailable(60_000_000 - part - fee)
+
+	all := hw.available()
+	fee, _, err = hw.w.EstimateSendTxFee(alphaSapling, all, feeRate, true, false)
+	if err != nil {
+		t.Fatalf("EstimateSendTxFee of everything to Sapling: %v", err)
+	}
+	coin, err = hw.w.Withdraw(alphaSapling, all, feeRate)
+	if err != nil {
+		t.Fatalf("Withdraw of everything to Sapling: %v", err)
+	}
+	if coin.Value() != all-fee {
+		t.Errorf("the recipient gets %d of %d, fee %d", coin.Value(), all, fee)
+	}
+	checkRecord(t, "the withdrawal to Sapling", hw.record(coin.TxID()), txdb.Send, all-fee, fee, alphaSapling)
+	harnessMine(t, 3)
+	hw.waitFor("an empty wallet", func() bool {
+		b, err := hw.w.Balance()
+		return err == nil && b.Available == 0 && b.Immature == 0 && b.Locked == 0
+	})
+}
+
 // TestHarnessLockAndRestart sends only while unlocked, and keeps its balance
 // and history across a restart: Close, a new instance through the Driver,
 // OpenWithPW and Connect.

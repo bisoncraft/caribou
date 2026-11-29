@@ -1564,7 +1564,7 @@ fn send_arguments_are_checked() {
         WalletError::InsufficientFunds { .. }
     ));
 
-    // Recipients that cannot be paid.
+    // A Sapling recipient passes the checks and fails on funds.
     assert!(matches!(
         send(
             uuid,
@@ -1573,8 +1573,10 @@ fn send_arguments_are_checked() {
             100_000,
             None
         ),
-        WalletError::UnsupportedRecipient { .. }
+        WalletError::InsufficientFunds { .. }
     ));
+
+    // Recipients that cannot be paid.
     assert!(matches!(
         send(
             uuid,

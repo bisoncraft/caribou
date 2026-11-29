@@ -11,8 +11,13 @@ and [Wallet.HeightForTime] finds a birthday height for a seed's creation
 time.
 
 Ironwood, the pool added by NU6.3, is the only shielded pool the wallet
-supports. An account holds funds in the Ironwood pool and in transparent
-outputs, and its addresses have no Sapling receiver.
+spends from. An account's spendable funds are in the Ironwood pool and in
+transparent outputs, and its addresses have no Sapling receiver. The wallet
+pays Sapling receivers, making Sapling outputs for such a payment. The wallet hands out no Sapling address, makes no Sapling change and spends
+no Sapling note. A Sapling note paid to an address of the same seed made
+elsewhere is stored, counted only in AccountBalance.Total, and not spendable. The amount of a payment from the
+wallet's pools into the Sapling pool is public in the transaction's Sapling
+value balance.
 
 The wallet logic is librustzcash, the Rust library behind the Zcash mobile
 wallets, reached through generated bindings. The package is organized the way

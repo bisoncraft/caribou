@@ -383,6 +383,8 @@ func fromFFIPaidPool(p ffi.PaidPool) (PaidPool, error) {
 		return PaidIronwood, nil
 	case ffi.PaidPoolTransparent:
 		return PaidTransparent, nil
+	case ffi.PaidPoolSapling:
+		return PaidSapling, nil
 	default:
 		return 0, wrapf(ErrInternal, "unknown paid pool %d", p)
 	}

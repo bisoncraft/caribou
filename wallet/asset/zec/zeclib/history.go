@@ -189,12 +189,10 @@ const (
 // Receiver is a receiver of a unified address.
 type Receiver struct {
 	Kind ReceiverKind
-	// Address is an address a sender can pay this receiver at on its own,
-	// as the wallet names it when paying that receiver alone: the unified
-	// address reduced to the receiver and the address's expiry, or for a
-	// transparent receiver of an address without an expiry, the bare
-	// transparent address. It is empty for a Sapling receiver, which the
-	// wallet does not pay.
+	// Address is an address a sender can pay this receiver at on its own:
+	// the unified address reduced to the receiver and the address's expiry,
+	// or for a Sapling or transparent receiver of an address without an
+	// expiry, the bare Sapling or transparent address.
 	Address string
 }
 

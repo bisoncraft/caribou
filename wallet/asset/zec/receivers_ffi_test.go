@@ -45,13 +45,15 @@ func TestAddressReceiversOnRealAddresses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ar.Receivers) != 2 {
+	if len(ar.Receivers) != 3 {
 		t.Fatalf("%d receivers: %+v", len(ar.Receivers), ar.Receivers)
 	}
-	orchard, transparent := ar.Receivers[0], ar.Receivers[1]
-	if orchard.Kind != asset.ReceiverShielded || !orchard.Preferred || transparent.Kind != asset.ReceiverTransparent ||
+	orchard, sapling, transparent := ar.Receivers[0], ar.Receivers[1], ar.Receivers[2]
+	if orchard.Kind != asset.ReceiverShielded || orchard.Pool != "Ironwood" || !orchard.Preferred ||
+		sapling.Kind != asset.ReceiverShielded || sapling.Pool != "Sapling" || sapling.Preferred ||
+		sapling.Address != alphaSapling || transparent.Kind != asset.ReceiverTransparent ||
 		transparent.Preferred || transparent.Address != alphaTransparent {
-		t.Errorf("receivers: %+v %+v", orchard, transparent)
+		t.Errorf("receivers: %+v %+v %+v", orchard, sapling, transparent)
 	}
 	p, err := zeclib.ParseAddress(harnessNetworkFFI, orchard.Address)
 	if err != nil || p.Kind != zeclib.AddressUnified || len(p.Receivers) != 1 || p.Receivers[0].Kind != zeclib.ReceiverOrchard {
@@ -105,8 +107,14 @@ func TestAddressReceiversOnRealAddresses(t *testing.T) {
 		t.Errorf("a transparent-only unified address: %+v, %v", ar, err)
 	}
 
-	if _, err := w.AddressReceivers(alphaSapling); err == nil {
-		t.Error("a Sapling address")
+	// A Sapling address is its own one receiver, paid in the Sapling pool.
+	ar, err = w.AddressReceivers(alphaSapling)
+	if err != nil || len(ar.Receivers) != 1 || ar.Receivers[0].Pool != "Sapling" ||
+		ar.Receivers[0].Address != alphaSapling || !ar.Receivers[0].Preferred {
+		t.Errorf("a Sapling address: %+v, %v", ar, err)
+	}
+	if !w.ValidateAddress(alphaSapling) {
+		t.Error("a Sapling address is not valid for a payment")
 	}
 	if _, err := w.AddressReceivers("tmGarbage"); err == nil {
 		t.Error("garbage")

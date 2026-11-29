@@ -1104,8 +1104,12 @@ func TestFFISend(t *testing.T) {
 	if _, err := e.w.Send(context.Background(), account.ID, other, address, 100_000, nil, 20_000); !errors.Is(err, ErrSeedMismatch) {
 		t.Errorf("send with another seed: %v", err)
 	}
-	if _, err := e.w.Send(context.Background(), account.ID, testSeed, "zregtestsapling1uwt3xqagtnemsucergl4f5lcjj0qsh4hu2avqs6gp3fq62yke38dcyxg5ddewwx5pnjrkfmrr6w", 1, nil, 20_000); !errors.Is(err, ErrUnsupportedRecipient) {
+	// A Sapling address is paid, and an empty wallet cannot.
+	if _, err := e.w.Send(context.Background(), account.ID, testSeed, alphaSaplingAddress, 1, nil, 20_000); !errors.Is(err, ErrInsufficientFunds) {
 		t.Errorf("send to a Sapling address: %v", err)
+	}
+	if est, err := e.w.EstimateTransfer(account.ID, alphaSaplingAddress, 1, []byte("memo")); !errors.Is(err, ErrInsufficientFunds) {
+		t.Errorf("estimate of a payment with a memo to a Sapling address: %+v, %v", est, err)
 	}
 	if v, err := e.w.Spendable(account.ID); err != nil || v != (SpendableValue{}) {
 		t.Errorf("spendable: %+v, %v", v, err)

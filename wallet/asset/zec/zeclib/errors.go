@@ -70,11 +70,10 @@ var (
 	// Nothing is created. A smaller payment can succeed.
 	ErrTooLarge = errors.New("zeclib: the transaction would be too large")
 	// ErrUnsupportedRecipient is returned for a recipient the wallet cannot
-	// pay: an address of another network, a Sapling address, a TEX address,
-	// a unified address with a Sapling receiver, or a receiver of a kind the
-	// wallet does not know, and no Orchard one, whose message names the
-	// address of its transparent receiver alone, or a unified address with
-	// no receiver the wallet pays.
+	// pay: an address of another network, a TEX address, a unified address with a receiver of a kind the wallet does not know
+	// and no Orchard or Sapling one, whose message names the address of its
+	// transparent receiver alone, or a unified address with no receiver the
+	// wallet pays.
 	ErrUnsupportedRecipient = errors.New("zeclib: unsupported recipient")
 	// ErrAddressExpired is returned for a payment to a unified address that
 	// has expired, or that expires before the transaction would (ZIP 316).

@@ -12,9 +12,13 @@ or expire. It reads an account's transaction history. The `asset.Wallet`
 implementation in `wallet/asset/zec` builds on it.
 
 Ironwood, the pool that NU6.3 adds, is the only shielded pool the wallet
-supports. An account holds funds in the Ironwood pool and in transparent
-outputs. The Sapling and Orchard pools are not supported: no account begins
-before NU6.3, and there is no migration of funds out of the older pools.
+spends from. An account's spendable funds are in the Ironwood pool and in
+transparent outputs. No account begins before NU6.3, and there is no
+migration of funds out of the older pools. The wallet pays Sapling
+receivers; it hands out no Sapling address, makes no Sapling change and
+spends no Sapling note. A Sapling note paid to an address of the same seed
+made elsewhere is stored, counted only in `AccountBalance.Total`, and not
+spendable.
 
 ## Usage
 
@@ -227,16 +231,33 @@ Limits:
 ### Sending
 
 `EstimateTransfer` and `Send` pay one recipient. A unified address is paid at
-its Orchard receiver, which lands in the Ironwood pool. A unified address
-without one is paid at its transparent receiver only if it has no other
-receiver: the wallet makes no Sapling outputs, a receiver of a kind it does
-not know can be a shielded one, and paying the transparent receiver of an
-address that offers a shielded one would make public what the recipient
-asked to keep shielded. Such an address is refused
-with an error that names the address of its transparent receiver alone,
-which can be paid knowingly. A Sapling address, a TEX address and a unified
-address with no receiver the wallet pays are refused too. The expiry of a
-unified address is honored whichever receiver is paid. A payment spends the
+its Orchard receiver, which lands in the Ironwood pool, and without one at
+its Sapling receiver, which lands in the Sapling pool; a Sapling address is
+paid there too. A unified address with neither is paid at its transparent
+receiver only if it has no other receiver: a receiver of a kind the wallet
+does not know can be a shielded one, and paying the transparent receiver of
+an address that offers a shielded one would make public what the recipient
+asked to keep shielded. Such an address is refused with an error that names
+the address of its transparent receiver alone, which can be paid knowingly.
+A TEX address and a unified address with no receiver the wallet pays are
+refused too. The expiry of a unified address is honored whichever receiver
+is paid.
+
+The wallet hands out no Sapling address, makes no Sapling change and spends
+no Sapling note. A payment to a Sapling receiver has two Sapling outputs (the bundle is padded to two), and
+the amount moving into the Sapling pool is public in the transaction's
+Sapling value balance; the padding hides only which output is the payment.
+It is not as private as a payment within the Ironwood pool. Its fee counts
+the two outputs: at least 20,000 zatoshis from notes, 25,000 from one
+transparent output with change. The outputs are proven with the Sapling
+output parameters, 3,592,860 bytes compiled in from the
+wagyu-zcash-parameters-6 crate, checked against their BLAKE2b-512 hash and
+loaded at the first such payment; the spend parameters are not needed. The
+account's viewing key still has a Sapling key, so a Sapling note paid to an
+address of the same seed made elsewhere is stored, counted only in
+`AccountBalance.Total`, and not spendable.
+
+A payment spends the
 account's transparent outputs first, other than coinbase outputs, and
 Ironwood notes for the rest, and its change goes to the Ironwood pool.
 Change below the marginal fee of 5,000 zatoshis is refused with
@@ -244,10 +265,12 @@ Change below the marginal fee of 5,000 zatoshis is refused with
 transaction can take, with no change.
 
 Each send is checked before it is built: one transaction, nothing in the
-Sapling or Orchard pool, no more than 165 Ironwood actions (half of what
-ZIP 218 lets a block hold), a size a block can hold, and the caller's fee
-limit. A transparent payment below 54 zatoshis, the smallest output nodes
-relay, is refused. The Sapling proving parameters are not linked.
+Orchard pool, nothing in the Sapling pool but a payment to a Sapling
+recipient, no more than 165 shielded actions, Ironwood actions and Sapling
+outputs together (half of what ZIP 218 lets a block hold, a policy of the
+wallet's), a size a block can hold, and the caller's fee limit. A
+transparent payment below 54 zatoshis, the smallest output nodes relay, is
+refused.
 
 Once `Send` has created a transaction it is pending, whatever the broadcast
 returns: its inputs count as spent until it is mined or expires. A
@@ -367,7 +390,8 @@ The lists are brought up to date before each release, which
 
 ### Behavior worth knowing
 
-- **Ironwood is the only shielded pool.** This affects four things.
+- **Ironwood is the only shielded pool the wallet spends from.** This
+  affects four things.
   - Addresses: a unified address has an Orchard receiver, which receives into
     the Ironwood pool from NU6.3 on, and optionally a transparent receiver. No
     address has a Sapling receiver. An account's viewing key still contains a
@@ -376,7 +400,9 @@ The lists are brought up to date before each release, which
     3,428,143 on mainnet and 4,134,000 on testnet. `CreateAccount` raises an
     earlier birthday to that height, and fails on a chain that has not reached
     it. A regtest network has to activate NU6.3.
-  - Balances: `AccountBalance` has an Ironwood and a transparent balance only.
+  - Balances: `AccountBalance` has an Ironwood and a transparent balance
+    only. A Sapling note paid to an address of the same seed made elsewhere
+    is stored, counted only in `AccountBalance.Total`, and not spendable.
   - Subtree roots: only Ironwood roots are fetched. librustzcash first scans
     from the start of the oldest incomplete subtree among the trees it has
     roots for, so roots of the Sapling and Orchard trees would only make that

@@ -20,6 +20,10 @@ use crate::{error::WalletError, network::Params};
 pub enum PaidPool {
     /// An Orchard receiver, paid in the Ironwood pool from NU6.3 on.
     Ironwood,
+    /// A Sapling receiver, paid in the Sapling pool. The wallet makes Sapling
+    /// outputs for such a payment. It hands out no Sapling address, makes no
+    /// Sapling change and spends no Sapling note.
+    Sapling,
     /// A transparent receiver.
     Transparent,
 }
@@ -153,18 +157,21 @@ pub(crate) fn transparent_fallback(
 ///   address itself, and the transaction builder pays its Orchard receiver
 ///   ahead of the others.
 /// - A unified address with a Sapling receiver and no Orchard receiver is
-///   rejected, although it may have a transparent receiver. The wallet builds
-///   no Sapling outputs, and paying the transparent receiver of an address
-///   that offers a shielded one would make public what the recipient asked
-///   to keep shielded. The error names the address of the transparent
-///   receiver alone ([`transparent_fallback`]), which a sender can choose to
-///   pay knowingly.
+///   paid at the Sapling receiver, in the Sapling pool, whatever other
+///   receivers it has, unknown ones included. The payment request names the
+///   unified address itself, and the selector and the builder pay its
+///   Sapling receiver ahead of its transparent one. A Sapling address is
+///   paid as it is. A payment from the wallet's own pools to the Sapling
+///   pool makes its amount public in the transaction's Sapling value
+///   balance; the padding output hides only which output is the payment.
 /// - A unified address with a data receiver of a kind the wallet does not
 ///   know (`UnifiedAddress::unknown`, an unassigned or future typecode) and
-///   no Orchard receiver is rejected the same way: the unknown receiver can
-///   be a shielded one, and the error names the address of the transparent
-///   receiver alone. Unknown metadata items are not receivers and do not
-///   count.
+///   no Orchard or Sapling receiver is rejected: the unknown receiver can be
+///   a shielded one, and paying the transparent receiver of an address that
+///   offers a shielded one would make public what the recipient asked to
+///   keep shielded. The error names the address of the transparent receiver
+///   alone ([`transparent_fallback`]), which a sender can choose to pay
+///   knowingly. Unknown metadata items are not receivers and do not count.
 /// - A unified address whose only receiver is transparent, such as that
 ///   address of the transparent receiver alone, is paid at it. The payment
 ///   request names the transparent receiver alone: as a bare transparent
@@ -172,9 +179,8 @@ pub(crate) fn transparent_fallback(
 ///   that receiver and the expiry.
 /// - The expiry of a unified address is kept in either case, for
 ///   [`Recipient::check_expiry`].
-/// - A unified address with no receiver the wallet pays, a Sapling address
-///   and a TEX address are rejected. The wallet builds no ZIP 320
-///   transaction pairs.
+/// - A unified address with no receiver the wallet pays and a TEX address
+///   are rejected. The wallet builds no ZIP 320 transaction pairs.
 pub(crate) fn resolve_recipient(params: &Params, address: &str) -> Result<Recipient, WalletError> {
     let decoded = Address::decode(params, address)
         .ok_or_else(|| unsupported("not a valid address for this network"))?;
@@ -193,16 +199,13 @@ pub(crate) fn resolve_recipient(params: &Params, address: &str) -> Result<Recipi
             pool: PaidPool::Ironwood,
             transparent_output_size: None,
         }),
-        Address::Unified(ua) if ua.sapling().is_some() => match ua.transparent() {
-            Some(t) => Err(unsupported(&format!(
-                "a unified address with a Sapling receiver and no Orchard receiver; its \
-                 transparent receiver can be paid as {}",
-                transparent_fallback(params, &ua, t)?.encode()
-            ))),
-            None => Err(unsupported(
-                "a unified address whose only shielded receiver is a Sapling receiver",
-            )),
-        },
+        Address::Unified(ua) if ua.sapling().is_some() => Ok(Recipient {
+            expiry_height: ua.expiry_height(),
+            expiry_time: ua.expiry_time(),
+            address: Address::Unified(ua).to_zcash_address(params),
+            pool: PaidPool::Sapling,
+            transparent_output_size: None,
+        }),
         Address::Unified(ua) if !ua.unknown().is_empty() => match ua.transparent() {
             Some(t) => Err(unsupported(&format!(
                 "a unified address with a receiver of a kind this wallet does not know and no \
@@ -225,7 +228,13 @@ pub(crate) fn resolve_recipient(params: &Params, address: &str) -> Result<Recipi
                 "a unified address without a receiver this wallet pays",
             )),
         },
-        Address::Sapling(_) => Err(unsupported("a Sapling address")),
+        Address::Sapling(_) => Ok(Recipient {
+            address: decoded.to_zcash_address(params),
+            pool: PaidPool::Sapling,
+            transparent_output_size: None,
+            expiry_height: None,
+            expiry_time: None,
+        }),
         Address::Tex(_) => Err(unsupported("a TEX address")),
     }
 }
@@ -302,29 +311,23 @@ mod tests {
             assert_eq!(paid(&ua), (ua.clone(), PaidPool::Ironwood));
         }
 
-        // A Sapling receiver without an Orchard one is refused, and the
-        // error names the transparent receiver alone, which is payable.
-        let err =
-            resolve_recipient(&params, &pruned(&[Typecode::SAPLING, Typecode::P2PKH])).unwrap_err();
-        let WalletError::UnsupportedRecipient { message } = &err else {
-            panic!("want UnsupportedRecipient, got {err:?}");
-        };
-        assert!(
-            message.contains("Sapling receiver")
-                && message.ends_with(&format!("can be paid as {ALPHA_TRANSPARENT}")),
-            "{message}"
-        );
+        // Without an Orchard receiver, a unified address with a Sapling one
+        // is paid in the Sapling pool and named as it is, beside a
+        // transparent receiver too. A Sapling address is paid as it is.
+        for ua in [
+            pruned(&[Typecode::SAPLING]),
+            pruned(&[Typecode::SAPLING, Typecode::P2PKH]),
+        ] {
+            assert_eq!(paid(&ua), (ua.clone(), PaidPool::Sapling));
+        }
         assert_eq!(
-            paid(ALPHA_TRANSPARENT),
-            (ALPHA_TRANSPARENT.into(), PaidPool::Transparent)
+            paid(ALPHA_SAPLING),
+            (ALPHA_SAPLING.into(), PaidPool::Sapling)
         );
+        let r = resolve_recipient(&params, ALPHA_SAPLING).unwrap();
+        assert_eq!((r.min_amount(), r.transparent_output_size), (0, None));
 
         // Nothing payable.
-        assert_unsupported(
-            &pruned(&[Typecode::SAPLING]),
-            "only shielded receiver is a Sapling receiver",
-        );
-        assert_unsupported(ALPHA_SAPLING, "a Sapling address");
         assert_unsupported(&tex(), "a TEX address");
         assert_unsupported("not an address", "not a valid address");
     }
@@ -348,30 +351,29 @@ mod tests {
             .encode(&params)
         };
 
-        // A unified address with an expiry whose shielded receiver is a
-        // Sapling one is refused, and the error names the address of its
-        // transparent receiver alone: a unified address of that receiver and
-        // the expiry. That address is paid at the transparent receiver and
-        // named as it is, so that the builder checks the expiry too.
-        let refused = with(false, Some(500), Some(9_000));
-        let err = resolve_recipient(&params, &refused).unwrap_err();
-        let WalletError::UnsupportedRecipient { message } = &err else {
-            panic!("want UnsupportedRecipient, got {err:?}");
-        };
-        let named = message
-            .rsplit(' ')
-            .next()
-            .expect("the message names an address");
-        let Some(Address::Unified(alpha_refused)) = Address::decode(&params, &refused) else {
+        // Paid at the Sapling receiver, a unified address with an expiry is
+        // named as given and its expiry kept, so that the builder checks it.
+        let sapling = with(false, Some(500), Some(9_000));
+        let r = resolve_recipient(&params, &sapling).unwrap();
+        assert_eq!(
+            (r.pool, r.address.encode(), r.expiry_height, r.expiry_time),
+            (
+                PaidPool::Sapling,
+                sapling,
+                Some(BlockHeight::from_u32(500)),
+                Some(9_000)
+            )
+        );
+
+        // The address of the transparent receiver alone of an address with an
+        // expiry, a unified address of that receiver and the expiry, is paid
+        // at the transparent receiver and named as it is.
+        let full = with(true, Some(500), Some(9_000));
+        let Some(Address::Unified(full)) = Address::decode(&params, &full) else {
             panic!("not a unified address");
         };
-        assert_eq!(
-            named,
-            transparent_fallback(&params, &alpha_refused, &t)
-                .unwrap()
-                .encode()
-        );
-        let r = resolve_recipient(&params, named).unwrap();
+        let named = transparent_fallback(&params, &full, &t).unwrap().encode();
+        let r = resolve_recipient(&params, &named).unwrap();
         assert_eq!(r.address.encode(), named);
         assert_eq!(r.pool, PaidPool::Transparent);
         assert_eq!(r.expiry_height, Some(BlockHeight::from_u32(500)));
@@ -386,12 +388,6 @@ mod tests {
         assert!(named.orchard().is_none() && named.sapling().is_none());
         assert_eq!(named.expiry_height(), Some(BlockHeight::from_u32(500)));
         assert_eq!(named.expiry_time(), Some(9_000));
-
-        // Without an expiry the error names the bare transparent address.
-        assert_unsupported(
-            &with(false, None, None),
-            &format!("can be paid as {ALPHA_TRANSPARENT}"),
-        );
 
         // Paid at the Orchard receiver, the address is named as given and its
         // expiry kept.
@@ -478,6 +474,19 @@ mod tests {
         let r =
             resolve_recipient(&params, &from_items(vec![p2pkh(), should_understand()])).unwrap();
         assert_eq!(r.pool, PaidPool::Transparent);
+        // Sapling beside an unknown receiver and a transparent one is paid at
+        // the Sapling receiver, and the address is named as given.
+        let sapling = alpha.sapling().unwrap().to_bytes();
+        let with_sapling = from_items(vec![
+            Uitem::Data(Receiver::Sapling(sapling)),
+            unknown(),
+            p2pkh(),
+        ]);
+        let r = resolve_recipient(&params, &with_sapling).unwrap();
+        assert_eq!(
+            (r.pool, r.address.encode()),
+            (PaidPool::Sapling, with_sapling)
+        );
         // Orchard beside an unknown receiver is paid at Orchard.
         let with_orchard = from_items(vec![
             Uitem::Data(Receiver::Orchard(orchard)),

@@ -133,9 +133,13 @@ const newAccountDepth = 100
 // the chain through a lightwalletd server, and reports their addresses and
 // balances.
 //
-// Ironwood is the only shielded pool a Wallet supports. Its accounts hold
-// funds in the Ironwood pool and in transparent outputs, begin at or after
-// the activation of NU6.3, and have no address with a Sapling receiver.
+// Ironwood is the only shielded pool a Wallet spends from. Its accounts
+// spend funds in the Ironwood pool and in transparent outputs, begin at or
+// after the activation of NU6.3, and have no address with a Sapling
+// receiver. The wallet hands out no Sapling address, makes no Sapling change
+// and spends no Sapling note. A Sapling note paid to an address of the same
+// seed made elsewhere is stored, counted only in AccountBalance.Total, and
+// not spendable.
 //
 // A Wallet is safe for concurrent use.
 type Wallet struct {

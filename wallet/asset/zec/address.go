@@ -302,10 +302,10 @@ func (w *zecWallet) decodeAddress(address string) (*zeclib.ParsedAddress, error)
 	return p, err
 }
 
-// errNotPayable is the error of an address the wallet does not pay: a Sapling
-// or TEX address, a unified address with a Sapling receiver or one of a kind
-// zeclib does not know and no Orchard one (whose reason names the address of
-// its transparent receiver alone), or a unified address with no receiver the
+// errNotPayable is the error of an address the wallet does not pay: a TEX
+// address, a unified address with a receiver of a kind zeclib does not know
+// and no Orchard or Sapling one (whose reason names the address of its
+// transparent receiver alone), or a unified address with no receiver the
 // wallet pays.
 var errNotPayable = errors.New("not an address this wallet pays")
 
@@ -319,13 +319,15 @@ var errNotPayable = errors.New("not an address this wallet pays")
 // wallet handed out. The transparent receiver is the bare t-address, or for
 // a unified address with an expiry, a unified address reduced to the
 // transparent receiver and the expiry, not a bare t-address. The wallet's own
-// addresses have no expiry. A Sapling receiver is left out: the wallet
-// neither hands one out nor pays one. A transparent address is its own one
-// receiver. The receivers come shielded first, whatever the order of the
-// encoding. Preferred marks the receiver a payment from this wallet would go
-// to: Orchard when there is one, else transparent. A unified address with a
-// Sapling receiver, or one of a kind zeclib does not know, and no Orchard one
-// is refused as not payable, and the
+// addresses have no expiry. A Sapling receiver is listed in the Sapling pool,
+// in the same form as the transparent one: the bare Sapling address, or a
+// unified address of that receiver and the expiry. The wallet pays a Sapling
+// receiver but hands out none. A transparent or Sapling address is its own
+// one receiver. The receivers come shielded first, Ironwood before Sapling,
+// whatever the order of the encoding. Preferred marks the receiver a payment
+// from this wallet would go to: Orchard when there is one, else Sapling, else
+// transparent. A unified address with a receiver of a kind zeclib does not
+// know and no Orchard or Sapling one is refused as not payable, and the
 // error names the address of its transparent receiver alone, which lists as
 // that one receiver. The expiry is reported, not checked: an expired address
 // still lists its receivers.
@@ -344,6 +346,10 @@ func (w *zecWallet) AddressReceivers(address string) (_ *asset.AddressReceivers,
 		ar.Receivers = []*asset.AddressReceiver{{
 			Kind: asset.ReceiverTransparent, Pool: "Transparent", Address: address, Preferred: true,
 		}}
+	case zeclib.AddressSapling:
+		ar.Receivers = []*asset.AddressReceiver{{
+			Kind: asset.ReceiverShielded, Pool: "Sapling", Address: address, Preferred: true,
+		}}
 	case zeclib.AddressUnified:
 		for _, r := range p.Receivers {
 			switch r.Kind {
@@ -351,6 +357,11 @@ func (w *zecWallet) AddressReceivers(address string) (_ *asset.AddressReceivers,
 				ar.Receivers = append(ar.Receivers, &asset.AddressReceiver{
 					Kind: asset.ReceiverShielded, Pool: "Ironwood", Address: r.Address,
 					Preferred: p.PaidPool == zeclib.PaidIronwood,
+				})
+			case zeclib.ReceiverSapling:
+				ar.Receivers = append(ar.Receivers, &asset.AddressReceiver{
+					Kind: asset.ReceiverShielded, Pool: "Sapling", Address: r.Address,
+					Preferred: p.PaidPool == zeclib.PaidSapling,
 				})
 			case zeclib.ReceiverTransparent:
 				ar.Receivers = append(ar.Receivers, &asset.AddressReceiver{

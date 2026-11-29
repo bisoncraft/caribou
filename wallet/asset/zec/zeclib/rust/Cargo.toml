@@ -34,9 +34,14 @@ zip321 = "0.10"
 # errors. The versions librustzcash uses.
 nonempty = "0.11"
 shardtree = "0.8"
-# The Sapling prover traits, for the stand-in that builds no Sapling proofs.
-# The versions are the ones librustzcash already depends on.
+# The Sapling prover traits and the output circuit's parameters type. The
+# versions are the ones librustzcash already depends on.
 sapling = { package = "sapling-crypto", version = "0.9", default-features = false, features = ["circuit"] }
+# The Sapling output parameters (sapling-output.params, 3,592,860 bytes), the
+# only parameters a payment to a Sapling receiver needs. The file is checked
+# against its BLAKE2b-512 hash before use (see params.rs).
+wagyu-zcash-parameters-6 = "=0.2.0"
+blake2b_simd = "1"
 jubjub = { version = "0.11", default-features = false }
 bls12_381 = { version = "0.9", default-features = false }
 
@@ -50,6 +55,9 @@ uuid = "1"
 
 [dev-dependencies]
 tempfile = "3"
+# For reading the Sapling output proofs of a created transaction to verify
+# them. The version sapling-crypto uses.
+groth16 = "0.2"
 # For building a Sapling input by hand in tests. The versions librustzcash
 # uses.
 incrementalmerkletree = "0.9"

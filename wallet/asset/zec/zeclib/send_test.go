@@ -20,6 +20,10 @@ import (
 
 const testRecipient = "tmQbvCAJZfBjBztopcwVDbujsC33vFH1whm"
 
+// alphaSaplingAddress is the Sapling address of the alpha funder of the
+// simnet harness (util/testing/zec), a recipient outside the test wallets.
+const alphaSaplingAddress = "zregtestsapling1uwt3xqagtnemsucergl4f5lcjj0qsh4hu2avqs6gp3fq62yke38dcyxg5ddewwx5pnjrkfmrr6w"
+
 // newSendEnv returns an environment with the fake backend, an account, and a
 // fee of 10,000 for every send.
 func newSendEnv(t *testing.T) (*env, *fakeBackend) {

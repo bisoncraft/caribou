@@ -8,6 +8,7 @@ use std::fmt::Display;
 use std::panic::{self, AssertUnwindSafe};
 use std::time::SystemTime;
 
+use nonempty::NonEmpty;
 use rand::rand_core::Rng;
 use rusqlite::OptionalExtension;
 use sapling::{
@@ -22,7 +23,8 @@ use secrecy::{ExposeSecret, SecretVec};
 use shardtree::error::ShardTreeError;
 use zcash_client_backend::{
     data_api::{
-        Account as _, CoinbaseFilter, InputSource, MaxSpendMode, TargetValue, WalletRead,
+        Account as _, ChangeReceivers, CoinbaseFilter, InputSource, MaxSpendMode, TargetValue,
+        WalletRead,
         error::Error as DataApiError,
         locking::{LockFilter, LockedInputPolicy},
         wallet::{
@@ -34,8 +36,9 @@ use zcash_client_backend::{
         },
     },
     fees::{
-        ChangeError, ChangeValue, DustAction, DustOutputPolicy, StandardFeeRule,
-        zip317::SingleOutputChangeStrategy,
+        ChangeError, ChangeStrategy, ChangeValue, DustAction, DustOutputPolicy, EphemeralBalance,
+        MetaSource, StandardFeeRule, TransactionBalance, orchard as orchard_fees,
+        sapling as sapling_fees, zip317::SingleOutputChangeStrategy,
     },
     proposal::{Proposal, ProposalError},
     wallet::{OvkPolicy, WalletTransparentOutput},
@@ -43,8 +46,10 @@ use zcash_client_backend::{
 use zcash_client_sqlite::{AccountUuid, ReceivedNoteId, util::SystemClock};
 use zcash_keys::keys::UnifiedSpendingKey;
 use zcash_primitives::transaction::{
-    TxId, builder::default_tx_expiry_delta, components::orchard::bundle_version_for_branch,
-    fees::zip317::MARGINAL_FEE,
+    TxId,
+    builder::default_tx_expiry_delta,
+    components::orchard::bundle_version_for_branch,
+    fees::{transparent as transparent_fees, zip317::MARGINAL_FEE},
 };
 use zcash_protocol::{
     PoolType, ShieldedPool,
@@ -63,11 +68,14 @@ use crate::{
 
 /// A Sapling prover that holds no parameters and proves nothing.
 ///
-/// The wallet never spends a Sapling note and never pays a Sapling receiver,
-/// and every proposal is checked for a Sapling part before it is built (see
-/// [`check_proposal`]), so the transaction builder never calls a Sapling
-/// prover. The stand-in satisfies the type signature of
-/// `create_proposed_transactions` without linking the Sapling parameters. It
+/// The wallet never spends a Sapling note, so the builder never calls a
+/// Sapling spend prover: a Sapling bundle of outputs alone has no spends
+/// (sapling-crypto `BundleType::DEFAULT`, whose `num_spends(0)` is zero). It
+/// pays a Sapling receiver only with the output parameters as the output
+/// prover (see [`create`]); every other transaction has no Sapling output,
+/// and every proposal is checked for its Sapling part before it is built
+/// (see [`check_proposal`]). The stand-in satisfies the type signature of
+/// `create_proposed_transactions` for the provers that are never called. It
 /// is a backstop: reaching it is a bug, and it panics, which the FFI guard
 /// turns into [`WalletError::Internal`].
 pub(super) struct NoSaplingProver;
@@ -262,6 +270,88 @@ pub(crate) fn check_action_limit(actions: usize) -> Result<(), WalletError> {
     Ok(())
 }
 
+/// The number of outputs of a Sapling bundle with `payments` payment outputs
+/// and no spends: padded to two once there is one (sapling-crypto
+/// `BundleType::DEFAULT`), as the builder and the ZIP 317 fee count them.
+pub(crate) fn sapling_outputs(payments: usize) -> Result<usize, WalletError> {
+    sapling::builder::BundleType::DEFAULT
+        .num_outputs(0, payments)
+        .map_err(|e| WalletError::Send {
+            message: format!("counting the Sapling outputs: {e}"),
+        })
+}
+
+/// Fails with [`WalletError::TooLarge`] if a transaction with `ironwood`
+/// Ironwood actions and `sapling` Sapling outputs exceeds
+/// [`MAX_IRONWOOD_ACTIONS`] in all. The wallet counts the two together, a
+/// policy of its own: whether a node's shielded budget counts Sapling
+/// outputs is not assumed.
+pub(crate) fn check_shielded_limit(ironwood: usize, sapling: usize) -> Result<(), WalletError> {
+    check_action_limit(ironwood)?;
+    if ironwood + sapling > MAX_IRONWOOD_ACTIONS {
+        return Err(WalletError::TooLarge {
+            message: format!(
+                "{ironwood} Ironwood actions and {sapling} Sapling outputs, more than the \
+                 {MAX_IRONWOOD_ACTIONS} shielded actions the wallet puts into one transaction"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The pool type a payment to a receiver of `pool` lands in.
+pub(crate) fn pool_type(pool: PaidPool) -> PoolType {
+    match pool {
+        PaidPool::Ironwood => PoolType::IRONWOOD,
+        PaidPool::Sapling => PoolType::SAPLING,
+        PaidPool::Transparent => PoolType::TRANSPARENT,
+    }
+}
+
+/// Creates the transactions of a checked proposal and stores them. A
+/// proposal with a Sapling output is proven with the Sapling output
+/// parameters, loaded on the first such payment; every other proposal is
+/// built with [`NoSaplingProver`], which no part of it calls. No Sapling
+/// spend is ever proposed, so the spend prover is always the stand-in.
+pub(super) fn create(
+    db: &mut Db,
+    params: &Params,
+    usk: UnifiedSpendingKey,
+    proposal: &Proposal<StandardFeeRule, ReceivedNoteId>,
+) -> Result<NonEmpty<TxId>, WalletError> {
+    fn with<O: OutputProver>(
+        db: &mut Db,
+        params: &Params,
+        usk: UnifiedSpendingKey,
+        proposal: &Proposal<StandardFeeRule, ReceivedNoteId>,
+        output_prover: &O,
+    ) -> Result<NonEmpty<TxId>, WalletError> {
+        create_proposed_transactions::<_, _, Infallible, _, Infallible, _>(
+            db,
+            params,
+            &SystemClock,
+            &mut rand::rand_core::UnwrapErr(rand::rngs::SysRng),
+            &NoSaplingProver,
+            output_prover,
+            &SpendingKeys::from_unified_spending_key(usk),
+            OvkPolicy::Sender,
+            proposal,
+            None,
+        )
+        .map_err(send_error)
+    }
+    if proposal
+        .steps()
+        .iter()
+        .any(|step| step.output_in_pool(PoolType::SAPLING))
+    {
+        let output_params = crate::params::output_parameters()?;
+        with(db, params, usk, proposal, output_params)
+    } else {
+        with(db, params, usk, proposal, &NoSaplingProver)
+    }
+}
+
 /// The version of the Ironwood bundle a transaction at `target` carries.
 /// Fails if Ironwood is not active there.
 pub(crate) fn ironwood_bundle_version(
@@ -293,11 +383,13 @@ pub(crate) fn check_min_amount(recipient: &Recipient, amount: Zatoshis) -> Resul
 }
 
 /// Checks a proposal before it is built: one transaction, nothing in the
-/// Sapling or Orchard pool, the payment in the pool `recipient` resolved to,
-/// the expiry of the recipient's unified address, a size a block can hold, no
-/// more Ironwood actions than [`MAX_IRONWOOD_ACTIONS`], and a fee within
-/// `max_fee` if one is given. Returns the fee. An estimate runs the same
-/// checks as a send.
+/// Orchard pool, nothing in the Sapling pool but the payment to a Sapling
+/// recipient (no Sapling input, no Sapling change), the payment in the pool
+/// `recipient` resolved to, the expiry of the recipient's unified address, a
+/// size a block can hold, no more shielded actions than
+/// [`MAX_IRONWOOD_ACTIONS`] (Ironwood actions and Sapling outputs together),
+/// and a fee within `max_fee` if one is given. Returns the fee. An estimate
+/// runs the same checks as a send.
 pub(crate) fn check_proposal<N>(
     params: &Params,
     proposal: &Proposal<StandardFeeRule, N>,
@@ -313,19 +405,20 @@ pub(crate) fn check_proposal<N>(
         });
     }
     let step = proposal.steps().first();
-    for pool in [PoolType::SAPLING, PoolType::ORCHARD] {
-        if step.input_in_pool(pool) || step.output_in_pool(pool) || step.change_in_pool(pool) {
-            return Err(WalletError::Send {
-                message: format!("the proposal has a part in the {pool:?} pool"),
-            });
-        }
+    if step.involves(PoolType::ORCHARD) {
+        return Err(WalletError::Send {
+            message: "the proposal has a part in the Orchard pool".into(),
+        });
+    }
+    if step.input_in_pool(PoolType::SAPLING) || step.change_in_pool(PoolType::SAPLING) {
+        return Err(WalletError::Send {
+            message: "the proposal spends or makes change in the Sapling pool".into(),
+        });
     }
     // The selector pays the receiver that recipient resolution chose. This
-    // holds for the pinned librustzcash and is checked, not assumed.
-    let expected = match recipient.pool {
-        PaidPool::Ironwood => PoolType::IRONWOOD,
-        PaidPool::Transparent => PoolType::TRANSPARENT,
-    };
+    // holds for the pinned librustzcash and is checked, not assumed. It also
+    // keeps a Sapling output to the payment to a Sapling recipient.
+    let expected = pool_type(recipient.pool);
     if step.payment_pools().values().any(|pool| *pool != expected) {
         return Err(WalletError::Send {
             message: format!(
@@ -342,15 +435,21 @@ pub(crate) fn check_proposal<N>(
         .map_err(|e| WalletError::TooLarge {
             message: e.to_string(),
         })?;
-    if step.involves(PoolType::IRONWOOD) {
+    let ironwood = if step.involves(PoolType::IRONWOOD) {
         let version = ironwood_bundle_version(params, target)?;
-        let actions = step
-            .ironwood_action_count(step.ironwood_bundle_padding(), version)
+        step.ironwood_action_count(step.ironwood_bundle_padding(), version)
             .map_err(|e| WalletError::Send {
                 message: format!("counting the Ironwood actions: {e}"),
-            })?;
-        check_action_limit(actions)?;
-    }
+            })?
+    } else {
+        0
+    };
+    let sapling_payments = step
+        .payment_pools()
+        .values()
+        .filter(|pool| **pool == PoolType::SAPLING)
+        .count();
+    check_shielded_limit(ironwood, sapling_outputs(sapling_payments)?)?;
     let fee = step.balance().fee_required().into_u64();
     if let Some(max_fee) = max_fee
         && fee > max_fee
@@ -451,6 +550,81 @@ pub(crate) fn eligible_inputs(
         notes,
         transparent,
     }))
+}
+
+/// A change strategy that never puts change in the Sapling pool.
+///
+/// zcash_client_backend chooses the change pool among the pools the
+/// transaction has flows in, before its fallback (`select_change_pool`), and
+/// among those the account can receive in, which its viewing key decides.
+/// The account's viewing key has a Sapling key, so a payment to a Sapling
+/// receiver funded from transparent outputs alone, whose only shielded flow is
+/// the Sapling payment, would get Sapling change. The wrapper reports the
+/// account's receivers to the inner strategy with Sapling left out and the
+/// rest as the account has them, its Orchard capability and transparent
+/// kind, so that change falls to the Ironwood fallback. The viewing key
+/// itself keeps its Sapling key. [`check_proposal`] still refuses Sapling
+/// change.
+struct NoSaplingChange<S>(S);
+
+impl<S> ChangeStrategy for NoSaplingChange<S>
+where
+    S: ChangeStrategy<AccountMetaT = ChangeReceivers>,
+{
+    type FeeRule = S::FeeRule;
+    type Error = S::Error;
+    type MetaSource = S::MetaSource;
+    type AccountMetaT = ChangeReceivers;
+
+    fn fee_rule(&self) -> &Self::FeeRule {
+        self.0.fee_rule()
+    }
+
+    fn fetch_wallet_meta(
+        &self,
+        meta_source: &Self::MetaSource,
+        account: <Self::MetaSource as MetaSource>::AccountId,
+        target_height: TargetHeight,
+        exclude: &[<Self::MetaSource as MetaSource>::NoteRef],
+    ) -> Result<ChangeReceivers, <Self::MetaSource as MetaSource>::Error> {
+        let receivers = self
+            .0
+            .fetch_wallet_meta(meta_source, account, target_height, exclude)?;
+        Ok(ChangeReceivers::new(
+            false,
+            receivers.can_receive(PoolType::IRONWOOD),
+            receivers.transparent(),
+        ))
+    }
+
+    fn compute_balance<P: Parameters, NoteRefT: Clone>(
+        &self,
+        params: &P,
+        target_height: TargetHeight,
+        anchor_height: BlockHeight,
+        zip318: &zcash_client_backend::data_api::anchor_retention::PoolMigrationParams,
+        transparent_inputs: &[impl transparent_fees::InputView],
+        transparent_outputs: &[impl transparent_fees::OutputView],
+        sapling: &impl sapling_fees::BundleView<NoteRefT>,
+        orchard: &impl orchard_fees::BundleView<NoteRefT>,
+        ironwood: &impl orchard_fees::BundleView<NoteRefT>,
+        ephemeral_balance: Option<EphemeralBalance>,
+        wallet_meta: &ChangeReceivers,
+    ) -> Result<TransactionBalance, ChangeError<Self::Error, NoteRefT>> {
+        self.0.compute_balance(
+            params,
+            target_height,
+            anchor_height,
+            zip318,
+            transparent_inputs,
+            transparent_outputs,
+            sapling,
+            orchard,
+            ironwood,
+            ephemeral_balance,
+            wallet_meta,
+        )
+    }
 }
 
 /// The code of a status request in zcash_client_sqlite's `tx_retrieval_queue`
@@ -565,7 +739,7 @@ impl Wallet {
     /// with dust change allowed, and if that succeeds, dust change was the
     /// reason. The dust is not added to the fee, so that the fee limit of a
     /// send keeps its meaning.
-    fn propose(
+    pub(super) fn propose(
         &self,
         db: &mut Db,
         uuid: AccountUuid,
@@ -634,12 +808,12 @@ impl Wallet {
         })?;
         let request = TransactionRequest::new(vec![payment])
             .map_err(|e| WalletError::invalid(format!("payment request: {e}")))?;
-        let change = SingleOutputChangeStrategy::<StandardFeeRule, Db>::new(
+        let change = NoSaplingChange(SingleOutputChangeStrategy::<StandardFeeRule, Db>::new(
             StandardFeeRule::Zip317,
             None,
             ShieldedPool::Ironwood,
             dust,
-        );
+        ));
         propose_transfer::<_, _, _, _, Infallible>(
             db,
             &self.params,
@@ -834,19 +1008,7 @@ impl Wallet {
             let proposal = self.propose(&mut db, uuid, recipient, amount, memo, policy)?;
             let fee = check_proposal(&self.params, &proposal, &paid, Some(max_fee))?;
 
-            let txids = create_proposed_transactions::<_, _, Infallible, _, Infallible, _>(
-                &mut *db,
-                &self.params,
-                &SystemClock,
-                &mut rand::rand_core::UnwrapErr(rand::rngs::SysRng),
-                &NoSaplingProver,
-                &NoSaplingProver,
-                &SpendingKeys::from_unified_spending_key(usk),
-                OvkPolicy::Sender,
-                &proposal,
-                None,
-            )
-            .map_err(send_error)?;
+            let txids = create(&mut db, &self.params, usk, &proposal)?;
             Ok(self.created(&db, txids.into(), fee, &paid))
         })
     }
@@ -1032,6 +1194,13 @@ mod tests {
         resolve_recipient(&params(), address).unwrap()
     }
 
+    /// A memo goes to a Sapling receiver as to an Ironwood one.
+    #[test]
+    fn a_memo_can_be_sent_to_a_sapling_receiver() {
+        let memo = parse_memo(Some(vec![1, 2, 3]), &to(ALPHA_SAPLING)).unwrap();
+        assert!(memo.is_some());
+    }
+
     #[test]
     fn the_action_limit() {
         assert!(check_action_limit(MAX_IRONWOOD_ACTIONS).is_ok());
@@ -1040,6 +1209,20 @@ mod tests {
             Err(WalletError::TooLarge { .. })
         ));
         assert_eq!(MAX_IRONWOOD_ACTIONS, 165);
+
+        // One Sapling payment is two outputs, which count with the Ironwood
+        // actions.
+        assert_eq!(sapling_outputs(0).unwrap(), 0);
+        assert_eq!(sapling_outputs(1).unwrap(), 2);
+        assert!(check_shielded_limit(MAX_IRONWOOD_ACTIONS - 2, 2).is_ok());
+        assert!(matches!(
+            check_shielded_limit(MAX_IRONWOOD_ACTIONS - 1, 2),
+            Err(WalletError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            check_shielded_limit(MAX_IRONWOOD_ACTIONS + 1, 0),
+            Err(WalletError::TooLarge { .. })
+        ));
     }
 
     fn assert_send_error(err: WalletError, needle: &str) {
@@ -1100,11 +1283,64 @@ mod tests {
             "pays the",
         );
 
-        // A Sapling payment, a Sapling input, Sapling change.
+        // A Sapling payment is allowed to a Sapling recipient, with Ironwood
+        // change, and to no other recipient.
+        let s = to(ALPHA_SAPLING);
+        let sapling_payment = proposal(vec![step(1, ALPHA_SAPLING, PoolType::SAPLING, 20_000)]);
+        assert_eq!(
+            check_proposal(&p, &sapling_payment, &s, None).unwrap(),
+            20_000
+        );
+        let with_change = proposal(vec![step_with(
+            1,
+            ALPHA_SAPLING,
+            PoolType::SAPLING,
+            25_000,
+            vec![ChangeValue::shielded(
+                ShieldedPool::Ironwood,
+                z(40_000),
+                None,
+            )],
+            None,
+            true,
+        )]);
+        assert_eq!(check_proposal(&p, &with_change, &s, None).unwrap(), 25_000);
         let sapling_payment = proposal(vec![step(1, ALPHA_UA, PoolType::SAPLING, 10_000)]);
         assert_send_error(
             check_proposal(&p, &sapling_payment, &u, None).unwrap_err(),
             "Sapling",
+        );
+        // Sapling change and a Sapling input are refused, also beside a
+        // payment to a Sapling recipient.
+        let sapling_paid_with_sapling_change = proposal(vec![step_with(
+            1,
+            ALPHA_SAPLING,
+            PoolType::SAPLING,
+            20_000,
+            vec![ChangeValue::shielded(
+                ShieldedPool::Sapling,
+                z(40_000),
+                None,
+            )],
+            None,
+            true,
+        )]);
+        assert_send_error(
+            check_proposal(&p, &sapling_paid_with_sapling_change, &s, None).unwrap_err(),
+            "makes change in the Sapling pool",
+        );
+        let sapling_paid_from_sapling = proposal(vec![step_with(
+            1,
+            ALPHA_SAPLING,
+            PoolType::SAPLING,
+            20_000,
+            vec![],
+            Some((sapling_input(50_000), 50_000)),
+            true,
+        )]);
+        assert_send_error(
+            check_proposal(&p, &sapling_paid_from_sapling, &s, None).unwrap_err(),
+            "spends or makes change in the Sapling pool",
         );
         let sapling_in = proposal(vec![step_with(
             1,

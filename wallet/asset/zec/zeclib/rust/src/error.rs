@@ -88,10 +88,9 @@ pub enum WalletError {
     FeeTooHigh { fee: u64, max_fee: u64 },
 
     /// The recipient cannot be paid by this wallet: an address of another
-    /// network, a Sapling address, a TEX address, or a unified address whose
-    /// shielded receivers the wallet cannot pay (a Sapling receiver, or a
-    /// receiver of a kind the wallet does not know, without an Orchard one)
-    /// or that has no receiver the wallet pays. For a
+    /// network, a TEX address, or a unified address with a receiver of a
+    /// kind the wallet does not know and no Orchard or Sapling one, or with
+    /// no receiver the wallet pays. For a
     /// unified address with a transparent receiver, the message names the
     /// address that pays that receiver alone.
     #[error("unsupported recipient: {message}")]

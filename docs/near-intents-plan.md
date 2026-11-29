@@ -180,7 +180,7 @@ core-level feature rather than a NEAR-wallet feature.
 - [ ] End-to-end swaps across representative pairs (UTXO→account,
   account→UTXO, token→native, NEAR-origin).
 - [ ] Zcash, each way: the kind of deposit address the service issues (the
-  wallet pays transparent and unified addresses, not Sapling or TEX ones),
+  wallet pays transparent, Sapling and unified addresses, not TEX ones),
   and the confirmations it waits for before it acts on a deposit. Dry
   quotes (2026-11-14) accepted a unified address as recipient and as
   refund address, which says nothing about which receiver would be paid.

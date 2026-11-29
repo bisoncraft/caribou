@@ -172,9 +172,13 @@ type nodeTx struct {
 			Addresses []string `json:"addresses"`
 		} `json:"scriptPubKey"`
 	} `json:"vout"`
-	Sapling  []json.RawMessage                   `json:"vShieldedOutput"`
-	Orchard  struct{ Actions []json.RawMessage } `json:"orchard"`
-	Ironwood struct{ Actions []json.RawMessage } `json:"ironwood"`
+	Sapling []json.RawMessage `json:"vShieldedOutput"`
+	// SaplingSpends are the Sapling spends, and SaplingBalance the Sapling
+	// value balance in zatoshis, if the node reports it.
+	SaplingSpends  []json.RawMessage                   `json:"vShieldedSpend"`
+	SaplingBalance *int64                              `json:"valueBalanceZat"`
+	Orchard        struct{ Actions []json.RawMessage } `json:"orchard"`
+	Ironwood       struct{ Actions []json.RawMessage } `json:"ironwood"`
 }
 
 // harnessTx returns a transaction as the alpha node knows it, and false if
@@ -316,10 +320,10 @@ func TestHarnessSendUnifiedAndTransparent(t *testing.T) {
 	}
 }
 
-// TestHarnessSendUnifiedWithoutOrchard tries a unified address that has a
-// Sapling and a transparent receiver and no Orchard receiver. The wallet
-// refuses it and names the transparent receiver, and a payment to that
-// receiver goes there.
+// TestHarnessSendUnifiedWithoutOrchard pays a unified address that has a
+// Sapling and a transparent receiver and no Orchard receiver. The payment
+// goes to the Sapling receiver: two Sapling outputs and no transparent
+// output.
 func TestHarnessSendUnifiedWithoutOrchard(t *testing.T) {
 	sw := newSendWallet(t, "sender")
 	sw.connect()
@@ -332,32 +336,158 @@ func TestHarnessSendUnifiedWithoutOrchard(t *testing.T) {
 			ua = field
 		}
 	}
-	receiver, err := sw.w.TransparentReceiver(ua)
-	if err != nil || receiver == "" {
-		t.Fatalf("the transparent receiver of %s: %q, %v", ua, receiver, err)
+	if ua == "" {
+		t.Fatalf("no unified address in:\n%s", out)
 	}
-	_, err = sw.w.EstimateTransfer(sw.account.ID, ua, 2_000_000, nil)
-	if !errors.Is(err, ErrUnsupportedRecipient) || !strings.HasSuffix(err.Error(), receiver) {
-		t.Fatalf("the unified address without an Orchard receiver: %v", err)
-	}
-	if _, err := sw.w.Send(context.Background(), sw.account.ID, sw.seed, ua, 2_000_000, nil, 1_000_000); !errors.Is(err, ErrUnsupportedRecipient) {
-		t.Fatalf("a send to the unified address without an Orchard receiver: %v", err)
-	}
-	est, err := sw.w.EstimateTransfer(sw.account.ID, receiver, 2_000_000, nil)
-	if err != nil || est.PaidPool != PaidTransparent || est.PaidAddress != receiver {
+	est, err := sw.w.EstimateTransfer(sw.account.ID, ua, 2_000_000, nil)
+	if err != nil || est.PaidPool != PaidSapling || est.PaidAddress != ua {
 		t.Fatalf("estimate: %+v, %v", est, err)
 	}
-	if _, err := sw.w.EstimateTransfer(sw.account.ID, receiver, 2_000_000, []byte("memo")); !errors.Is(err, ErrMemoNotAllowed) {
-		t.Errorf("a memo for the transparent receiver: %v", err)
-	}
-	res := sw.send(receiver, 2_000_000)
-	if res.PaidPool != PaidTransparent || res.PaidAddress != receiver || res.BroadcastErr != nil {
+	res := sw.send(ua, 2_000_000)
+	if res.PaidPool != PaidSapling || res.PaidAddress != ua || res.BroadcastErr != nil {
 		t.Errorf("send: %+v", res)
 	}
 	harnessMine(t, 1)
 	tx := waitNodeTx(t, res.TxIDs[0], true)
-	if len(tx.Sapling) != 0 || len(tx.Vout) != 1 || tx.Vout[0].ScriptPubKey.Addresses[0] != receiver || tx.Vout[0].ValueZat != 2_000_000 {
-		t.Errorf("as mined: %+v", tx)
+	if len(tx.Sapling) != 2 || len(tx.Vout) != 0 {
+		t.Errorf("as mined: %d Sapling outputs, %d transparent outputs", len(tx.Sapling), len(tx.Vout))
+	}
+}
+
+// alphaSaplingBalance returns the alpha funder's spendable Sapling balance in
+// zatoshis, with one confirmation, after it has synced.
+func alphaSaplingBalance(t *testing.T) int64 {
+	t.Helper()
+	harnessCtl(t, "wallet-alpha", "sync")
+	out := harnessCtl(t, "wallet-alpha", "balance", "--json", "--min-confirmations", "1")
+	var balances map[string]json.Number
+	start := strings.Index(out, "{")
+	if start < 0 {
+		t.Fatalf("the alpha funder's balances are not JSON:\n%s", out)
+	}
+	dec := json.NewDecoder(strings.NewReader(out[start:]))
+	dec.UseNumber()
+	if err := dec.Decode(&balances); err != nil {
+		t.Fatalf("the alpha funder's balances: %v\n%s", err, out)
+	}
+	v, ok := balances["sapling_spendable"]
+	if !ok {
+		t.Fatalf("the alpha funder's balances have no sapling_spendable:\n%s", out)
+	}
+	zats, err := v.Int64()
+	if err != nil {
+		t.Fatalf("the alpha funder's Sapling balance %q: %v", v, err)
+	}
+	return zats
+}
+
+// TestHarnessSendSapling pays the alpha funder's Sapling address from
+// Ironwood notes. The node mines the transaction, which has two Sapling
+// outputs (one pads the bundle), no Sapling spend, no transparent input and
+// a Sapling value balance of minus the amount, and the funder's Sapling
+// balance grows by the amount.
+func TestHarnessSendSapling(t *testing.T) {
+	const amount = 2_000_000
+	sw := newSendWallet(t, "sender")
+	sw.connect()
+	sw.fund([]uint64{100_000_000}, nil)
+	before := alphaSaplingBalance(t)
+
+	est, err := sw.w.EstimateTransfer(sw.account.ID, alphaSaplingAddress, amount, nil)
+	// Two Sapling outputs and two Ironwood actions: the note spent and the
+	// change.
+	if err != nil || est.PaidPool != PaidSapling || est.PaidAddress != alphaSaplingAddress || est.Fee != 20_000 {
+		t.Fatalf("estimate: %+v, %v", est, err)
+	}
+	res := sw.send(alphaSaplingAddress, amount)
+	if res.PaidPool != PaidSapling || res.PaidAddress != alphaSaplingAddress || res.Fee != 20_000 || res.BroadcastErr != nil {
+		t.Fatalf("send: %+v", res)
+	}
+	harnessMine(t, 1)
+	tx := waitNodeTx(t, res.TxIDs[0], true)
+	if len(tx.Sapling) != 2 || len(tx.SaplingSpends) != 0 || len(tx.Vin) != 0 || len(tx.Ironwood.Actions) != 2 ||
+		len(tx.Orchard.Actions) != 0 {
+		t.Errorf("as mined: %d Sapling outputs, %d Sapling spends, %d inputs, %d Ironwood actions, %d Orchard actions",
+			len(tx.Sapling), len(tx.SaplingSpends), len(tx.Vin), len(tx.Ironwood.Actions), len(tx.Orchard.Actions))
+	}
+	if tx.SaplingBalance == nil {
+		t.Log("the node does not report the Sapling value balance")
+	} else if *tx.SaplingBalance != -amount {
+		t.Errorf("Sapling value balance %d, want %d", *tx.SaplingBalance, -amount)
+	}
+	if after := alphaSaplingBalance(t); after-before != amount {
+		t.Errorf("the alpha funder's Sapling balance went from %d to %d, want %d more", before, after, amount)
+	}
+}
+
+// TestHarnessSendSaplingFromTransparent pays the alpha funder's Sapling
+// address from a transparent output alone. The change goes to the Ironwood
+// pool, although the account can receive in the Sapling pool, and the fee
+// counts the input, the two Sapling outputs and the two Ironwood actions.
+func TestHarnessSendSaplingFromTransparent(t *testing.T) {
+	const amount = 2_000_000
+	sw := newSendWallet(t, "sender")
+	sw.connect()
+	sw.fund(nil, []uint64{50_000_000})
+	before := alphaSaplingBalance(t)
+
+	res := sw.send(alphaSaplingAddress, amount)
+	if res.PaidPool != PaidSapling || res.Fee != 5_000*(1+2+2) || res.BroadcastErr != nil {
+		t.Fatalf("send: %+v", res)
+	}
+	harnessMine(t, 1)
+	tx := waitNodeTx(t, res.TxIDs[0], true)
+	if len(tx.Vin) != 1 || len(tx.Sapling) != 2 || len(tx.SaplingSpends) != 0 || len(tx.Ironwood.Actions) != 2 ||
+		len(tx.Vout) != 0 {
+		t.Errorf("as mined: %d inputs, %d Sapling outputs, %d Sapling spends, %d Ironwood actions, %d transparent outputs",
+			len(tx.Vin), len(tx.Sapling), len(tx.SaplingSpends), len(tx.Ironwood.Actions), len(tx.Vout))
+	}
+	if after := alphaSaplingBalance(t); after-before != amount {
+		t.Errorf("the alpha funder's Sapling balance went from %d to %d, want %d more", before, after, amount)
+	}
+}
+
+// TestHarnessSendMaxToSapling sends everything from a wallet that holds one
+// transparent output to the alpha funder's Sapling address: no change, a fee
+// of the input and two Sapling outputs. The transaction has no shielded part
+// of the wallet's, so the scan cannot see it: it waits on a status request
+// until the sync loop settles it as mined.
+func TestHarnessSendMaxToSapling(t *testing.T) {
+	const funded = 30_000_000
+	sw := newSendWallet(t, "sender")
+	sw.connect()
+	sw.fund(nil, []uint64{funded})
+	before := alphaSaplingBalance(t)
+
+	res := sw.sendMax(alphaSaplingAddress)
+	if res.PaidPool != PaidSapling || res.Fee != 5_000*(1+2) || res.Amount != funded-res.Fee {
+		t.Fatalf("send max: %+v", res)
+	}
+	reqs, err := sw.w.be.transactionDataRequests()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := false
+	for _, r := range reqs {
+		if r.kind == txRequestStatus && displayTxID(r.txid) == res.TxIDs[0] {
+			pending = true
+		}
+	}
+	if !pending {
+		t.Errorf("no status request for %s: %+v", res.TxIDs[0], reqs)
+	}
+	harnessMine(t, 1)
+	tx := waitNodeTx(t, res.TxIDs[0], true)
+	if len(tx.Vin) != 1 || len(tx.Sapling) != 2 || len(tx.Ironwood.Actions) != 0 || len(tx.Vout) != 0 {
+		t.Errorf("as mined: %d inputs, %d Sapling outputs, %d Ironwood actions, %d transparent outputs",
+			len(tx.Vin), len(tx.Sapling), len(tx.Ironwood.Actions), len(tx.Vout))
+	}
+	sw.waitFor("the send max settled as mined", func(*Summary, SyncStatus) bool {
+		r, _, err := sw.w.Transaction(sw.account.ID, res.TxIDs[0])
+		return err == nil && r != nil && r.MinedHeight != nil
+	})
+	if after := alphaSaplingBalance(t); after-before != int64(res.Amount) {
+		t.Errorf("the alpha funder's Sapling balance went from %d to %d, want %d more", before, after, res.Amount)
 	}
 }
 

@@ -12,25 +12,20 @@
 //! less the fee.
 
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 
 use nonempty::NonEmpty;
 use zcash_client_backend::{
-    data_api::{
-        NoteRetention, ReceivedNotes, WalletRead,
-        wallet::{SpendingKeys, create_proposed_transactions},
-    },
+    data_api::{NoteRetention, ReceivedNotes, WalletRead},
     fees::{StandardFeeRule, TransactionBalance},
     proposal::{Proposal, ShieldedInputs},
-    wallet::{Note, OvkPolicy, ReceivedNote},
+    wallet::{Note, ReceivedNote},
 };
-use zcash_client_sqlite::{AccountUuid, ReceivedNoteId, util::SystemClock};
+use zcash_client_sqlite::{AccountUuid, ReceivedNoteId};
 use zcash_primitives::transaction::fees::{
     FeeRule,
     transparent::{InputSize, InputView},
 };
 use zcash_protocol::{
-    PoolType,
     consensus::{BlockHeight, NetworkUpgrade, Parameters},
     memo::MemoBytes,
     value::Zatoshis,
@@ -40,8 +35,8 @@ use zip321::{Payment, TransactionRequest};
 use super::{
     Db, Wallet, confirmations_policy, parse_account, secret_seed,
     send::{
-        MAX_IRONWOOD_ACTIONS, NoSaplingProver, SendResult, check_proposal, eligible_inputs,
-        ironwood_bundle_version, parse_memo, send_error,
+        MAX_IRONWOOD_ACTIONS, SendResult, check_proposal, eligible_inputs, ironwood_bundle_version,
+        parse_memo, sapling_outputs,
     },
 };
 use crate::{
@@ -72,7 +67,9 @@ pub struct LeftBehind {
     pub transparent_count: u64,
     pub transparent_value: u64,
     /// The number and value of the spendable Ironwood notes beyond what the
-    /// wallet's limit of Ironwood actions allows. The smallest ones are left.
+    /// wallet's limit of shielded actions allows, with the two Sapling
+    /// outputs of a payment to a Sapling receiver counted. The smallest ones
+    /// are left.
     pub note_count: u64,
     pub note_value: u64,
 }
@@ -135,6 +132,22 @@ fn sum(mut values: impl Iterator<Item = Zatoshis>) -> Result<Zatoshis, WalletErr
             message: "the input values overflow".into(),
         })
     })
+}
+
+/// The number of notes a send max spends of `notes`: the most whose Ironwood
+/// actions, as `actions` counts them with the padding of the bundle, fit in
+/// `budget`, the actions left once the Sapling outputs of the payment are
+/// reserved.
+fn spends_within(
+    notes: usize,
+    budget: usize,
+    actions: impl Fn(usize) -> Result<usize, WalletError>,
+) -> Result<usize, WalletError> {
+    let mut spends = notes.min(budget);
+    while spends > 0 && actions(spends)? > budget {
+        spends -= 1;
+    }
+    Ok(spends)
 }
 
 /// A transparent output as a proposal carries it: without the account it
@@ -203,14 +216,22 @@ impl Wallet {
         let (transparent, transparent_count, transparent_value) =
             keep_largest(eligible.transparent, |o| o.value(), TRANSPARENT_INPUT_CAP)?;
 
-        // The notes, largest first, as many as the action limit allows.
+        // A payment to a Sapling receiver makes a Sapling bundle of two
+        // outputs, which the action limit counts with the Ironwood actions
+        // and the fee charges for.
+        let sapling = if recipient.pool == PaidPool::Sapling {
+            sapling_outputs(1)?
+        } else {
+            0
+        };
+        let budget = MAX_IRONWOOD_ACTIONS - sapling;
+
+        // The notes, largest first, as many as the action limit allows with
+        // the Sapling outputs reserved. The rest are left behind.
         let notes: Vec<ReceivedNote<ReceivedNoteId, Note>> =
             ReceivedNotes::new(vec![], vec![], eligible.notes.take_ironwood())
                 .into_vec(&IronwoodOnly);
-        let mut spends = notes.len().min(MAX_IRONWOOD_ACTIONS);
-        while spends > 0 && ironwood_actions(spends)? > MAX_IRONWOOD_ACTIONS {
-            spends -= 1;
-        }
+        let spends = spends_within(notes.len(), budget, ironwood_actions)?;
         let (notes, note_count, note_value) = keep_largest(notes, |n| n.note().value(), spends)?;
         let actions = ironwood_actions(notes.len())?;
 
@@ -221,7 +242,7 @@ impl Wallet {
                 transparent.iter().map(|o| o.serialized_size()),
                 recipient.transparent_output_size,
                 0,
-                0,
+                sapling,
                 0,
                 actions,
             )
@@ -259,10 +280,7 @@ impl Wallet {
         .map_err(|e| WalletError::invalid(format!("payment: {e}")))?;
         let request = TransactionRequest::new(vec![payment])
             .map_err(|e| WalletError::invalid(format!("payment request: {e}")))?;
-        let pool = match recipient.pool {
-            PaidPool::Ironwood => PoolType::IRONWOOD,
-            PaidPool::Transparent => PoolType::TRANSPARENT,
-        };
+        let pool = super::send::pool_type(recipient.pool);
         let balance = TransactionBalance::new(vec![], fee).map_err(|e| WalletError::Send {
             message: format!("the balance: {e:?}"),
         })?;
@@ -391,19 +409,7 @@ impl Wallet {
                     actual: built.amount.into_u64(),
                 });
             }
-            let txids = create_proposed_transactions::<_, _, Infallible, _, Infallible, _>(
-                &mut *db,
-                &self.params,
-                &SystemClock,
-                &mut rand::rand_core::UnwrapErr(rand::rngs::SysRng),
-                &NoSaplingProver,
-                &NoSaplingProver,
-                &SpendingKeys::from_unified_spending_key(usk),
-                OvkPolicy::Sender,
-                &built.proposal,
-                None,
-            )
-            .map_err(send_error)?;
+            let txids = super::send::create(&mut db, &self.params, usk, &built.proposal)?;
             Ok(SendMaxResult {
                 result: self.created(&db, txids.into(), fee, &recipient),
                 amount: built.amount.into_u64(),
@@ -423,12 +429,17 @@ mod tests {
     use zcash_primitives::transaction::Transaction;
     use zcash_protocol::consensus::BranchId;
 
+    use std::convert::Infallible;
+
     use super::*;
     use crate::{
         Account,
-        testutil::{encoded_blocks, regtest, tree_state},
+        testutil::{empty_block, encoded_blocks, regtest, tree_state},
         types::Utxo,
     };
+
+    // The Sapling address of account 0 of the alpha funder.
+    const ALPHA_SAPLING: &str = "zregtestsapling1uwt3xqagtnemsucergl4f5lcjj0qsh4hu2avqs6gp3fq62yke38dcyxg5ddewwx5pnjrkfmrr6w";
 
     const SEED: [u8; 32] = [8; 32];
     const OTHER_SEED: [u8; 32] = [9; 32];
@@ -454,6 +465,79 @@ mod tests {
 
     /// [`funded`] with the account's birthday at `birthday`.
     fn funded_from(birthday: u32, values: &[u64]) -> Funded {
+        funded_with(birthday, 0, Scan::All, values)
+    }
+
+    /// How a fixture scans the blocks from the birthday to [`TIP`].
+    #[derive(Clone, Copy, Debug)]
+    enum Scan {
+        /// In one batch.
+        All,
+        /// The more recent half, then the older half.
+        RecentFirst,
+        /// The more recent half only: the older half stays unscanned.
+        RecentOnly,
+    }
+
+    /// The hex of a Sapling note commitment tree of `leaves` commitments, in
+    /// the encoding of a lightwalletd tree state, and nothing for none.
+    fn sapling_frontier(leaves: u32) -> String {
+        if leaves == 0 {
+            return String::new();
+        }
+        let mut tree = sapling::CommitmentTree::empty();
+        for i in 0..leaves {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&(i + 1).to_le_bytes());
+            tree.append(sapling::Node::from_bytes(bytes).unwrap())
+                .unwrap();
+        }
+        let mut out = vec![];
+        zcash_primitives::merkle_tree::write_commitment_tree(&tree, &mut out).unwrap();
+        hex::encode(out)
+    }
+
+    /// The Sapling commitment the block that mines the Ironwood note holds
+    /// when a fixture asks for a new one.
+    fn new_sapling_leaf() -> sapling::Node {
+        let mut bytes = [0u8; 32];
+        bytes[0] = 0x77;
+        sapling::Node::from_bytes(bytes).unwrap()
+    }
+
+    /// The tree state at `height` of a chain whose Sapling tree holds
+    /// `sapling` commitments, made before any block the tests scan.
+    fn state_with(height: u32, sapling: u32) -> Vec<u8> {
+        use prost::Message;
+        let mut state =
+            zcash_client_backend::proto::service::TreeState::decode(&tree_state(height, 0)[..])
+                .unwrap();
+        state.sapling_tree = sapling_frontier(sapling);
+        state.encode_to_vec()
+    }
+
+    /// The blocks of `range`, with no transactions, on a chain whose Sapling
+    /// and Ironwood trees hold the given numbers of commitments.
+    fn blocks_with(range: std::ops::Range<u32>, sapling: u32, ironwood: u32) -> Vec<Vec<u8>> {
+        use prost::Message;
+        range
+            .map(|h| {
+                let mut b = empty_block(h, 0);
+                b.chain_metadata = Some(
+                    zcash_client_backend::proto::compact_formats::ChainMetadata {
+                        sapling_commitment_tree_size: sapling,
+                        ironwood_commitment_tree_size: ironwood,
+                        ..Default::default()
+                    },
+                );
+                b.encode_to_vec()
+            })
+            .collect()
+    }
+
+    /// [`funded_from`] on a chain whose Sapling tree already holds `sapling`
+    /// commitments when the account begins, scanned as `scan` says.
+    fn funded_with(birthday: u32, sapling: u32, scan: Scan, values: &[u64]) -> Funded {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wallet.sqlite");
         let w = Wallet::open(path.to_str().unwrap().to_owned(), regtest(), None).unwrap();
@@ -461,17 +545,36 @@ mod tests {
             .create_account(
                 "test".into(),
                 SEED.to_vec(),
-                tree_state(birthday - 1, 0),
+                state_with(birthday - 1, sapling),
                 None,
                 None,
             )
             .unwrap();
         w.update_chain_tip(TIP).unwrap();
-        w.scan_blocks(
-            tree_state(birthday - 1, 0),
-            encoded_blocks(birthday..TIP + 1, 0),
-        )
-        .unwrap();
+        let mid = (birthday + TIP) / 2;
+        match scan {
+            Scan::All => {
+                w.scan_blocks(
+                    state_with(birthday - 1, sapling),
+                    blocks_with(birthday..TIP + 1, sapling, 0),
+                )
+                .unwrap();
+            }
+            Scan::RecentFirst | Scan::RecentOnly => {
+                w.scan_blocks(
+                    state_with(mid - 1, sapling),
+                    blocks_with(mid..TIP + 1, sapling, 0),
+                )
+                .unwrap();
+                if matches!(scan, Scan::RecentFirst) {
+                    w.scan_blocks(
+                        state_with(birthday - 1, sapling),
+                        blocks_with(birthday..mid, sapling, 0),
+                    )
+                    .unwrap();
+                }
+            }
+        }
         let address = w
             .transparent_receivers(account.uuid.clone())
             .unwrap()
@@ -513,6 +616,10 @@ mod tests {
             self.account.uuid.clone()
         }
 
+        fn spendable_value(&self) -> crate::wallet::send::SpendableValue {
+            self.w.spendable(self.uuid(), None).unwrap()
+        }
+
         fn spendable(&self) -> u64 {
             let v = self.w.spendable(self.uuid(), None).unwrap();
             assert_eq!(v.ironwood, 0);
@@ -543,6 +650,39 @@ mod tests {
             BranchId::for_height(&params, BlockHeight::from_u32(TIP + 1)),
         )
         .unwrap()
+    }
+
+    /// The notes a send max takes fit the action limit with the Sapling
+    /// outputs of a payment to a Sapling receiver reserved; the rest are left
+    /// behind. An Ironwood bundle of n spends and no output has max(n, 2)
+    /// actions.
+    #[test]
+    fn the_sapling_outputs_are_reserved_from_the_note_budget() {
+        let padded = |n: usize| Ok(if n == 0 { 0 } else { n.max(2) });
+        let sapling = crate::wallet::send::sapling_outputs(1).unwrap();
+        assert_eq!(sapling, 2);
+        let budget = MAX_IRONWOOD_ACTIONS - sapling;
+        assert_eq!(
+            spends_within(200, MAX_IRONWOOD_ACTIONS, padded).unwrap(),
+            165
+        );
+        assert_eq!(spends_within(200, budget, padded).unwrap(), 163);
+        assert_eq!(spends_within(163, budget, padded).unwrap(), 163);
+        assert_eq!(spends_within(1, budget, padded).unwrap(), 1);
+        assert_eq!(spends_within(0, budget, padded).unwrap(), 0);
+        // With the payment's Ironwood output counted, one action less is left
+        // for spends.
+        let paying = |n: usize| Ok((n.max(1)).max(2));
+        assert_eq!(
+            spends_within(200, MAX_IRONWOOD_ACTIONS, paying).unwrap(),
+            165
+        );
+        // The limit holds for what is taken.
+        let taken = spends_within(200, budget, padded).unwrap();
+        crate::wallet::send::check_shielded_limit(padded(taken).unwrap(), sapling).unwrap();
+        assert!(
+            crate::wallet::send::check_shielded_limit(padded(taken + 1).unwrap(), sapling).is_err()
+        );
     }
 
     #[test]
@@ -869,13 +1009,16 @@ mod tests {
             send_max(f.uuid(), &SEED, ALPHA_TRANSPARENT, Some(vec![])),
             WalletError::MemoNotAllowed
         ));
+        // A TEX address cannot be paid.
+        let params = regtest().params().unwrap();
+        let Some(Address::Transparent(TransparentAddress::PublicKeyHash(hash))) =
+            Address::decode(&params, ALPHA_TRANSPARENT)
+        else {
+            panic!("not a P2PKH address");
+        };
+        let tex = Address::Tex(hash).encode(&params);
         assert!(matches!(
-            send_max(
-                f.uuid(),
-                &SEED,
-                "zregtestsapling1uwt3xqagtnemsucergl4f5lcjj0qsh4hu2avqs6gp3fq62yke38dcyxg5ddewwx5pnjrkfmrr6w",
-                None
-            ),
+            send_max(f.uuid(), &SEED, &tex, None),
             WalletError::UnsupportedRecipient { .. }
         ));
         assert!(matches!(
@@ -1357,5 +1500,656 @@ mod tests {
         })
         .unwrap();
         transfer(&f).unwrap();
+    }
+
+    /// A wallet that holds an Ironwood note: the change of a payment from
+    /// its transparent output, mined at TIP + 1 in a block that carries the
+    /// payment's Ironwood actions, and followed by ten empty blocks.
+    fn ironwood_funded() -> Funded {
+        ironwood_funded_with(0, Scan::All, false)
+    }
+
+    /// [`ironwood_funded`] on a chain whose Sapling tree holds `sapling`
+    /// commitments from before the account began, scanned as
+    /// [`funded_with`] scans. With `new_sapling`, the block that mines the
+    /// note also holds a Sapling commitment of someone else's, so the
+    /// Sapling root after it differs from the root before.
+    fn ironwood_funded_with(sapling: u32, scan: Scan, new_sapling: bool) -> Funded {
+        use prost::Message;
+        use zcash_client_backend::proto::compact_formats::{
+            ChainMetadata, CompactOrchardAction, CompactTx,
+        };
+        let f = funded_with(100, sapling, scan, &[300_000]);
+        let after = sapling + u32::from(new_sapling);
+        let res =
+            f.w.send(
+                f.uuid(),
+                SEED.to_vec(),
+                ALPHA_TRANSPARENT.into(),
+                20_000,
+                None,
+                1_000_000,
+                None,
+            )
+            .unwrap();
+        let tx = decode(res.transactions[0].raw.as_ref().unwrap());
+        let actions: Vec<CompactOrchardAction> = tx
+            .ironwood_bundle()
+            .expect("the payment has Ironwood change")
+            .actions()
+            .iter()
+            .map(CompactOrchardAction::from)
+            .collect();
+        let metadata = Some(ChainMetadata {
+            sapling_commitment_tree_size: after,
+            ironwood_commitment_tree_size: actions.len() as u32,
+            ..Default::default()
+        });
+        let mut mined = empty_block(TIP + 1, 0);
+        mined.vtx.push(CompactTx {
+            txid: tx.txid().as_ref().to_vec(),
+            ironwood_actions: actions,
+            ..Default::default()
+        });
+        if new_sapling {
+            mined.vtx.push(CompactTx {
+                index: 1,
+                txid: vec![0xaa; 32],
+                outputs: vec![
+                    zcash_client_backend::proto::compact_formats::CompactSaplingOutput {
+                        cmu: new_sapling_leaf().to_bytes().to_vec(),
+                        ephemeral_key: vec![0; 32],
+                        ciphertext: vec![0; 52],
+                    },
+                ],
+                ..Default::default()
+            });
+        }
+        mined.chain_metadata = metadata;
+        let mut blocks = vec![mined.encode_to_vec()];
+        for h in TIP + 2..TIP + 12 {
+            let mut b = empty_block(h, 0);
+            b.chain_metadata = metadata;
+            blocks.push(b.encode_to_vec());
+        }
+        f.w.update_chain_tip(TIP + 11).unwrap();
+        f.w.scan_blocks(state_with(TIP, sapling), blocks).unwrap();
+        f
+    }
+
+    /// The Sapling anchor of a payment comes from the Sapling tree the scan
+    /// keeps from the frontier of the tree state it starts from, without
+    /// Sapling subtree roots or Sapling notes of the wallet's. The account
+    /// begins on a chain whose Sapling tree holds five commitments, and the
+    /// block that mines its Ironwood note adds a sixth, so the Sapling root
+    /// at the anchor depends on the anchor's height. Run with every block
+    /// scanned, with the recent blocks scanned before the older ones, and
+    /// with the older blocks left unscanned while the wallet is funded and
+    /// pays. Each time the proposal's anchor height is read, the wallet's
+    /// Sapling root at that height is the root of the tree at that height,
+    /// and the payment is built and its Sapling bundle verifies.
+    ///
+    /// With the older blocks unscanned, the Ironwood note is not spendable:
+    /// zcash_client_sqlite holds it back as pending spendability, as it holds
+    /// back any note of a shard with unscanned ranges, whatever the
+    /// recipient. The payment is then made from a transparent output, which
+    /// needs the Sapling and the Ironwood anchors but no note, so that run
+    /// shows the Sapling anchor is had with a hole in the history, not that
+    /// such a note can be spent.
+    #[test]
+    fn the_sapling_anchor_comes_from_the_scanned_frontier() {
+        let before: sapling::CommitmentTree = zcash_primitives::merkle_tree::read_commitment_tree(
+            &hex::decode(sapling_frontier(5)).unwrap()[..],
+        )
+        .unwrap();
+        let mut after = before.clone();
+        after.append(new_sapling_leaf()).unwrap();
+        assert_ne!(before.root(), after.root());
+        for scan in [Scan::All, Scan::RecentFirst, Scan::RecentOnly] {
+            let f = ironwood_funded_with(5, scan, true);
+            let older_unscanned = matches!(scan, Scan::RecentOnly);
+            let mut spent = vec![];
+            if older_unscanned {
+                assert!(
+                    f.w.fully_scanned_height().unwrap().is_none_or(|h| h < 110),
+                    "the older blocks were scanned"
+                );
+                assert_eq!(f.spendable_value().ironwood, 0, "the note is spendable");
+                let mut txid = [0u8; 32];
+                txid[0] = 0x0b;
+                f.w.put_utxo(Utxo {
+                    txid: txid.to_vec(),
+                    index: 0,
+                    script: f.script.clone(),
+                    value_zat: 200_000,
+                    height: 125,
+                })
+                .unwrap();
+                spent.push(transparent::bundle::TxOut::new(
+                    Zatoshis::from_u64(200_000).unwrap(),
+                    funded_script(&f),
+                ));
+            }
+            let uuid = parse_account(&f.uuid()).unwrap();
+            let recipient = resolve_recipient(&regtest().params().unwrap(), ALPHA_SAPLING).unwrap();
+            let amount = Zatoshis::from_u64(30_000).unwrap();
+            let anchor = {
+                let mut db = f.w.db();
+                let proposal =
+                    f.w.propose(
+                        &mut db,
+                        uuid,
+                        recipient,
+                        amount,
+                        None,
+                        confirmations_policy(None).unwrap(),
+                    )
+                    .unwrap();
+                let anchor = proposal.steps().first().anchor_height().unwrap();
+                let root =
+                    zcash_client_backend::data_api::WalletCommitmentTrees::with_sapling_tree_mut(
+                        &mut *db,
+                        |tree| tree.root_at_checkpoint_id(&anchor),
+                    )
+                    .unwrap();
+                let want = if u32::from(anchor) > TIP {
+                    after.root()
+                } else {
+                    before.root()
+                };
+                assert_eq!(
+                    root,
+                    Some(want),
+                    "{scan:?}: the root at the anchor {anchor}"
+                );
+                anchor
+            };
+            eprintln!("{scan:?}: the proposal's anchor is at height {anchor}");
+            let res =
+                f.w.send(
+                    f.uuid(),
+                    SEED.to_vec(),
+                    ALPHA_SAPLING.into(),
+                    30_000,
+                    None,
+                    1_000_000,
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("{scan:?}: the payment failed: {e:?}"));
+            let raw = res.transactions[0].raw.as_ref().unwrap();
+            let tx = decode(raw);
+            assert_eq!(
+                tx.transparent_bundle().is_some_and(|b| !b.vin.is_empty()),
+                older_unscanned,
+                "{scan:?}: the inputs"
+            );
+            verify_sapling_payment(&tx, 30_000, &shielded_sighash(decode(raw), spent));
+        }
+    }
+
+    /// A payment to a Sapling receiver from Ironwood notes is proven with the
+    /// Sapling output parameters: two Sapling outputs, no Sapling spend, a
+    /// Sapling value balance of minus the amount, output proofs and a
+    /// binding signature that verify, and change in the Ironwood pool.
+    #[test]
+    fn a_payment_to_a_sapling_receiver_is_proven() {
+        let f = ironwood_funded();
+        let notes = f.w.spendable(f.uuid(), None).unwrap().ironwood;
+        assert!(notes > 0, "no Ironwood note to spend");
+
+        let est =
+            f.w.estimate_transfer(f.uuid(), ALPHA_SAPLING.into(), 50_000, None, None)
+                .unwrap();
+        assert_eq!(est.paid_pool, PaidPool::Sapling);
+        let start = std::time::Instant::now();
+        let res =
+            f.w.send(
+                f.uuid(),
+                SEED.to_vec(),
+                ALPHA_SAPLING.into(),
+                50_000,
+                Some(b"to Sapling".to_vec()),
+                est.fee,
+                None,
+            )
+            .unwrap();
+        eprintln!(
+            "the payment to a Sapling receiver took {:?}, fee {}",
+            start.elapsed(),
+            res.fee
+        );
+        assert_eq!(
+            (res.paid_pool, res.paid_address.as_str(), res.fee),
+            (PaidPool::Sapling, ALPHA_SAPLING, est.fee)
+        );
+        // Two Sapling outputs and two Ironwood actions (one note spent, the
+        // change).
+        assert_eq!(res.fee, 5_000 * (2 + 2));
+
+        let tx = decode(res.transactions[0].raw.as_ref().unwrap());
+        assert!(
+            tx.transparent_bundle().is_none_or(|b| b.vin.is_empty()),
+            "a transparent input"
+        );
+        assert!(tx.ironwood_bundle().is_some(), "no Ironwood change");
+        // Without transparent inputs the signature hash of the shielded
+        // parts is the transaction ID's digest (ZIP 244). The general
+        // computation gives the same.
+        let sighash: [u8; 32] = *tx.txid().as_ref();
+        assert_eq!(
+            shielded_sighash(decode(res.transactions[0].raw.as_ref().unwrap()), vec![]),
+            sighash
+        );
+        verify_sapling_payment(&tx, 50_000, &sighash);
+    }
+
+    /// A transparent authorization that carries what the inputs spend, their
+    /// amounts and scripts, as the signature hash commits to them.
+    #[derive(Debug)]
+    struct Spent(Vec<transparent::bundle::TxOut>);
+
+    impl transparent::bundle::Authorization for Spent {
+        type ScriptSig = ();
+    }
+
+    impl transparent::sighash::TransparentAuthorizingContext for Spent {
+        fn input_amounts(&self) -> Vec<Zatoshis> {
+            self.0.iter().map(|o| o.value()).collect()
+        }
+        fn input_scriptpubkeys(&self) -> Vec<transparent::address::Script> {
+            self.0.iter().map(|o| o.script_pubkey().clone()).collect()
+        }
+    }
+
+    struct WithSpent(Vec<transparent::bundle::TxOut>);
+
+    impl transparent::bundle::MapAuth<transparent::bundle::Authorized, Spent> for WithSpent {
+        fn map_script_sig(&self, _: transparent::address::Script) {}
+        fn map_authorization(&self, _: transparent::bundle::Authorized) -> Spent {
+            Spent(self.0.clone())
+        }
+    }
+
+    struct SighashAuth;
+
+    impl zcash_primitives::transaction::Authorization for SighashAuth {
+        type TransparentAuth = Spent;
+        type SaplingAuth = sapling::bundle::Authorized;
+        type OrchardAuth = orchard::bundle::Authorized;
+    }
+
+    /// The signature hash of the shielded parts of `tx`, whose transparent
+    /// inputs spend `spent`, in order (ZIP 244 and its version 6 form).
+    fn shielded_sighash(tx: Transaction, spent: Vec<transparent::bundle::TxOut>) -> [u8; 32] {
+        use zcash_primitives::transaction::sighash::{PrecomputedSighashData, SignableInput};
+        let data = tx.into_data().map_bundles::<SighashAuth>(
+            |t| t.map(|b| b.map_authorization(WithSpent(spent))),
+            |s| s,
+            |o| o,
+        );
+        *PrecomputedSighashData::new(data)
+            .signature_hash(&SignableInput::Shielded)
+            .as_ref()
+    }
+
+    /// Checks the Sapling bundle of a payment of `amount` to a Sapling
+    /// receiver: no spend, two outputs, a value balance of minus the amount,
+    /// output proofs that verify, and a binding signature over `sighash`.
+    fn verify_sapling_payment(tx: &Transaction, amount: i64, sighash: &[u8; 32]) {
+        let bundle = tx.sapling_bundle().expect("no Sapling bundle");
+        assert!(bundle.shielded_spends().is_empty());
+        assert_eq!(bundle.shielded_outputs().len(), 2);
+        assert_eq!(i64::from(*bundle.value_balance()), -amount);
+        let vk = crate::params::output_parameters()
+            .unwrap()
+            .prepared_verifying_key();
+        let mut ctx = sapling::SaplingVerificationContext::new();
+        for output in bundle.shielded_outputs() {
+            let epk = jubjub::ExtendedPoint::from(
+                jubjub::AffinePoint::from_bytes(output.ephemeral_key().0).unwrap(),
+            );
+            let proof = groth16::Proof::<bls12_381::Bls12>::read(&output.zkproof()[..]).unwrap();
+            assert!(
+                ctx.check_output(output.cv(), *output.cmu(), epk, proof, &vk),
+                "an output proof does not verify"
+            );
+        }
+        assert!(
+            ctx.final_check(
+                *bundle.value_balance(),
+                sighash,
+                bundle.authorization().binding_sig
+            ),
+            "the binding signature does not verify"
+        );
+    }
+
+    /// The script of the funded wallet's first receive address.
+    fn funded_script(f: &Funded) -> transparent::address::Script {
+        let params = regtest().params().unwrap();
+        let address =
+            f.w.transparent_receivers(f.uuid())
+                .unwrap()
+                .into_iter()
+                .find(|a| !a.change && a.index == 0)
+                .unwrap()
+                .address;
+        let Some(Address::Transparent(t)) = Address::decode(&params, &address) else {
+            panic!("not a transparent address");
+        };
+        t.script().into()
+    }
+
+    /// A payment to a Sapling receiver from transparent outputs alone puts
+    /// its change in the Ironwood pool, although the account's viewing key
+    /// can receive in the Sapling pool, and its Sapling outputs and binding
+    /// signature verify against the signature hash that commits to the
+    /// transparent input. Change below the marginal fee fails as dust change,
+    /// not as Sapling change.
+    #[test]
+    fn a_transparent_payment_to_a_sapling_receiver_has_ironwood_change() {
+        let f = funded(&[300_000]);
+        let est =
+            f.w.estimate_transfer(f.uuid(), ALPHA_SAPLING.into(), 50_000, None, None)
+                .unwrap();
+        // One transparent input, two Sapling outputs, two Ironwood actions
+        // for the change.
+        assert_eq!(
+            (est.paid_pool, est.fee),
+            (PaidPool::Sapling, 5_000 * (1 + 2 + 2))
+        );
+        let res =
+            f.w.send(
+                f.uuid(),
+                SEED.to_vec(),
+                ALPHA_SAPLING.into(),
+                50_000,
+                None,
+                est.fee,
+                None,
+            )
+            .unwrap();
+        let tx = decode(res.transactions[0].raw.as_ref().unwrap());
+        assert_eq!(tx.transparent_bundle().unwrap().vin.len(), 1);
+        assert!(tx.ironwood_bundle().is_some(), "no Ironwood change");
+        let spent = vec![transparent::bundle::TxOut::new(
+            Zatoshis::from_u64(300_000).unwrap(),
+            funded_script(&f),
+        )];
+        let sighash = shielded_sighash(decode(res.transactions[0].raw.as_ref().unwrap()), spent);
+        assert_ne!(
+            &sighash,
+            tx.txid().as_ref(),
+            "the signature hash ignores the input"
+        );
+        verify_sapling_payment(&tx, 50_000, &sighash);
+
+        // Change of 1,000 zatoshis from another output is dust, which the
+        // reproposal with dust change allowed tells.
+        let g = funded(&[100_000]);
+        let fee = 5_000 * (1 + 2 + 2);
+        let err =
+            g.w.estimate_transfer(
+                g.uuid(),
+                ALPHA_SAPLING.into(),
+                100_000 - fee - 1_000,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, WalletError::DustChange { change: 1_000, .. }),
+            "{err:?}"
+        );
+    }
+
+    /// A send max from transparent outputs alone to a Sapling receiver: no
+    /// change, a fee of one input and two Sapling outputs, a Sapling bundle
+    /// that verifies against the signature hash committing to the input, and
+    /// a status request, because the scan cannot see a transaction with no
+    /// shielded part of the wallet's.
+    #[test]
+    fn a_transparent_send_max_to_a_sapling_receiver() {
+        let f = funded(&[100_000]);
+        let est =
+            f.w.estimate_send_max(f.uuid(), ALPHA_SAPLING.into(), None, None)
+                .unwrap();
+        assert_eq!(
+            (est.amount, est.fee, est.paid_pool),
+            (85_000, 5_000 * (1 + 2), PaidPool::Sapling)
+        );
+        assert_eq!(est.left_behind, LeftBehind::default());
+        let res =
+            f.w.send_max(
+                f.uuid(),
+                SEED.to_vec(),
+                ALPHA_SAPLING.into(),
+                Some(b"all of it".to_vec()),
+                est.fee,
+                Some(est.amount),
+                None,
+            )
+            .unwrap();
+        let created = &res.result.transactions[0];
+        let raw = created.raw.as_ref().unwrap();
+        let tx = decode(raw);
+        assert!(tx.ironwood_bundle().is_none(), "an Ironwood bundle");
+        assert_eq!(tx.transparent_bundle().unwrap().vin.len(), 1);
+        assert!(tx.transparent_bundle().unwrap().vout.is_empty());
+        let spent = vec![transparent::bundle::TxOut::new(
+            Zatoshis::from_u64(100_000).unwrap(),
+            funded_script(&f),
+        )];
+        verify_sapling_payment(&tx, 85_000, &shielded_sighash(decode(raw), spent));
+        assert!(
+            f.w.transaction_data_requests().unwrap().iter().any(
+                |r| matches!(r, crate::types::TransactionDataRequest::GetStatus { txid } if *txid == created.txid)
+            ),
+            "no status request"
+        );
+        assert_eq!(f.spendable(), 0);
+    }
+
+    /// ALPHA_UA reduced to its Sapling and transparent receivers: an address
+    /// the wallet pays at its Sapling receiver.
+    fn alpha_sapling_ua() -> String {
+        let params = regtest().params().unwrap();
+        let Some(Address::Unified(alpha)) = Address::decode(&params, ALPHA_UA) else {
+            panic!("ALPHA_UA is not a unified address");
+        };
+        UnifiedAddress::from_receivers(
+            None,
+            alpha.sapling().copied(),
+            alpha.transparent().copied(),
+            None,
+            None,
+        )
+        .unwrap()
+        .encode(&params)
+    }
+
+    /// A fresh wallet database with the account of SEED, as a restore from
+    /// the seed makes it, that knows the chain tip.
+    fn restored() -> (TempDir, Arc<Wallet>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallet.sqlite");
+        let w = Wallet::open(path.to_str().unwrap().to_owned(), regtest(), None).unwrap();
+        let account = w
+            .create_account("test".into(), SEED.to_vec(), tree_state(99, 0), None, None)
+            .unwrap();
+        w.update_chain_tip(TIP + 11).unwrap();
+        (dir, w, account.uuid)
+    }
+
+    /// The output of `txid` in the account's history that pays `amount` in
+    /// the Sapling pool.
+    fn sapling_output(
+        w: &Wallet,
+        uuid: &str,
+        txid: &[u8],
+        amount: u64,
+    ) -> crate::wallet::history::TxOutput {
+        let record = w
+            .transaction(uuid.into(), txid.to_vec())
+            .unwrap()
+            .record
+            .expect("the transaction is not in the history");
+        record
+            .outputs
+            .into_iter()
+            .find(|o| o.pool == crate::wallet::history::OutputPool::Sapling && o.value == amount)
+            .expect("no Sapling output of the amount")
+    }
+
+    /// A payment to a Sapling receiver is recorded under the address the
+    /// payment named. Given the raw transaction, a wallet restored from the
+    /// seed recovers the Sapling output with the outgoing viewing keys of the
+    /// account's viewing key, the ones the builder used for its inputs, under
+    /// the Sapling receiver it can see: the bare Sapling address, not the
+    /// unified address named. The test supplies the raw transaction; it does
+    /// not test how a restore discovers it (in production through the
+    /// Ironwood change the scan finds).
+    #[test]
+    fn a_sapling_payment_from_notes_is_recovered_from_the_seed() {
+        let f = ironwood_funded();
+        let ua = alpha_sapling_ua();
+        let res =
+            f.w.send(
+                f.uuid(),
+                SEED.to_vec(),
+                ua.clone(),
+                40_000,
+                None,
+                1_000_000,
+                None,
+            )
+            .unwrap();
+        let created = &res.transactions[0];
+        let mine = sapling_output(&f.w, &f.uuid(), &created.txid, 40_000);
+        assert_eq!(
+            (mine.address.as_deref(), mine.to_wallet),
+            (Some(ua.as_str()), false)
+        );
+
+        let (_dir, w, uuid) = restored();
+        w.decrypt_and_store_transaction(
+            created.raw.clone().unwrap(),
+            Some(created.txid.clone()),
+            None,
+        )
+        .unwrap();
+        let recovered = sapling_output(&w, &uuid, &created.txid, 40_000);
+        assert_eq!(
+            (recovered.address.as_deref(), recovered.to_wallet),
+            (Some(ALPHA_SAPLING), false)
+        );
+    }
+
+    /// A send max from transparent outputs alone to a Sapling receiver has no
+    /// shielded part of the wallet's. Given the raw transaction and the
+    /// output it spends, recorded as the address walk would record it, a
+    /// wallet restored from the seed recovers the Sapling output with the
+    /// outgoing viewing key the builder used for transparent inputs. The test
+    /// supplies both; it does not test how a restore discovers them (in
+    /// production through the history of the transparent address).
+    #[test]
+    fn a_transparent_send_max_to_sapling_is_recovered_from_the_seed() {
+        let f = funded(&[100_000]);
+        let res =
+            f.w.send_max(
+                f.uuid(),
+                SEED.to_vec(),
+                alpha_sapling_ua(),
+                None,
+                1_000_000,
+                None,
+                None,
+            )
+            .unwrap();
+        let created = &res.result.transactions[0];
+        assert_eq!(res.amount, 85_000);
+
+        let (_dir, w, uuid) = restored();
+        let mut funding = [0u8; 32];
+        funding[0] = 1;
+        w.put_utxo(Utxo {
+            txid: funding.to_vec(),
+            index: 0,
+            script: f.script.clone(),
+            value_zat: 100_000,
+            height: 110,
+        })
+        .unwrap();
+        w.decrypt_and_store_transaction(
+            created.raw.clone().unwrap(),
+            Some(created.txid.clone()),
+            None,
+        )
+        .unwrap();
+        let recovered = sapling_output(&w, &uuid, &created.txid, 85_000);
+        assert_eq!(
+            (recovered.address.as_deref(), recovered.to_wallet),
+            (Some(ALPHA_SAPLING), false)
+        );
+    }
+
+    /// A payment to a Sapling address of the wallet's own seed, which the
+    /// wallet never hands out. The wallet that makes it records it as a
+    /// payment out: a Sapling output not to the wallet, and nothing of it in
+    /// the Ironwood pool. A wallet that finds the note with the account's
+    /// Sapling key, here one restored from the seed, records a received
+    /// Sapling output, which is in no pool balance, is not spendable, and
+    /// counts only in the account's total.
+    #[test]
+    fn a_payment_to_an_own_sapling_address_is_not_ironwood_funds() {
+        use zcash_keys::keys::UnifiedFullViewingKey;
+        let f = ironwood_funded();
+        let params = regtest().params().unwrap();
+        let ufvk =
+            UnifiedFullViewingKey::decode(&params, f.account.ufvk.as_ref().unwrap()).unwrap();
+        let (_, pa) = ufvk.sapling().unwrap().default_address();
+        let own = Address::Sapling(Box::new(pa)).encode(&params);
+        let res =
+            f.w.send(
+                f.uuid(),
+                SEED.to_vec(),
+                own.clone(),
+                40_000,
+                None,
+                1_000_000,
+                None,
+            )
+            .unwrap();
+        let created = &res.transactions[0];
+        let change = 265_000 - 40_000 - res.fee;
+        let balance =
+            |w: &Wallet| w.wallet_summary(None).unwrap().unwrap().account_balances[0].clone();
+
+        let mine = sapling_output(&f.w, &f.uuid(), &created.txid, 40_000);
+        assert_eq!(
+            (mine.address.as_deref(), mine.to_wallet),
+            (Some(own.as_str()), false)
+        );
+        let b = balance(&f.w);
+        assert_eq!((b.ironwood.total, b.total), (change, change));
+
+        let (_dir, w, uuid) = restored();
+        w.scan_blocks(tree_state(99, 0), encoded_blocks(100..TIP + 12, 0))
+            .unwrap();
+        w.decrypt_and_store_transaction(created.raw.clone().unwrap(), None, Some(TIP + 5))
+            .unwrap();
+        let found = sapling_output(&w, &uuid, &created.txid, 40_000);
+        assert_eq!((found.address, found.to_wallet), (None, true));
+        let b = balance(&w);
+        assert_eq!(
+            b.ironwood.total, change,
+            "the Sapling note counts as Ironwood"
+        );
+        assert_eq!(
+            b.total,
+            change + 40_000,
+            "the total leaves the Sapling note out"
+        );
+        assert_eq!(w.spendable(uuid, None).unwrap().ironwood, 0);
     }
 }

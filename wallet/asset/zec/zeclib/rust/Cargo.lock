@@ -2461,6 +2461,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "wagyu-zcash-parameters-6"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7b6d5a78adc3e8f198e9cd730f219a695431467f7ec29dcfc63ade885feebe1"
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2862,7 +2868,9 @@ dependencies = [
 name = "zeclib"
 version = "0.1.0"
 dependencies = [
+ "blake2b_simd",
  "bls12_381",
+ "groth16",
  "hex",
  "incrementalmerkletree",
  "jubjub",
@@ -2878,6 +2886,7 @@ dependencies = [
  "thiserror",
  "uniffi",
  "uuid",
+ "wagyu-zcash-parameters-6",
  "zcash_address",
  "zcash_client_backend",
  "zcash_client_sqlite",
