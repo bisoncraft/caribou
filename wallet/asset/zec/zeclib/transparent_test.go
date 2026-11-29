@@ -554,3 +554,30 @@ func TestWalkSkipsATransactionItCannotStore(t *testing.T) {
 		t.Errorf("history requests: %v", asked)
 	}
 }
+
+// TestFailedWalkSendsNoUTXOQuery checks that a walk that lost the connection
+// is not followed by a query for the unspent outputs, which would go to the
+// same server, and that the requests are put off.
+func TestFailedWalkSendsNoUTXOQuery(t *testing.T) {
+	e, _ := newFakeEnv(t, 150, nil)
+	e.createAccount(100)
+	srv := newFakeLwd(t, 150)
+	now := time.Unix(1_700_000_000, 0)
+	p := newTestProcessor(t, srv, e.be.(*fakeBackend), &now)
+	srv.set(func(s *fakeLwd) {
+		s.fail["GetTaddressTxids"] = status.Error(codes.Unavailable, "the connection was lost")
+	})
+	tip := &walletrpc.BlockID{Height: 150, Hash: srv.blocks[150].Hash}
+	if err := p.syncAddresses(context.Background(), tip); err != nil {
+		t.Fatalf("syncAddresses: %v", err)
+	}
+	if n := srv.callCount("GetTaddressTxids"); n != 1 {
+		t.Errorf("%d history requests, want the one that failed", n)
+	}
+	if n := srv.callCount("GetAddressUtxosStream"); n != 0 {
+		t.Errorf("%d queries for unspent outputs after the walk failed", n)
+	}
+	if !p.transparentRetryAt.After(now) {
+		t.Error("the transparent requests were not put off")
+	}
+}

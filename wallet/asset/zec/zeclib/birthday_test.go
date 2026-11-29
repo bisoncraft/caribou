@@ -6,10 +6,13 @@ package zeclib
 import (
 	"context"
 	"errors"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/bisoncraft/caribou/wallet/asset/zec/zeclib/walletrpc"
 )
 
 func TestHeightForTime(t *testing.T) {
@@ -180,5 +183,113 @@ func TestHeightForTimeBelowTheFloor(t *testing.T) {
 	got, err := heightForTime(context.Background(), dialFake(t, e.srv), 80, 1_700_000_010)
 	if err != nil || got != 80 {
 		t.Fatalf("height %d, %v; want 80", got, err)
+	}
+}
+
+// The cap is the last anchor at or before the target, plus the blocks
+// expected from it to the target less the skew, less the allowance.
+func TestBirthdayCap(t *testing.T) {
+	skew := int64(capSkew / time.Second)
+	nu63, nu7 := mainnetAnchors[0], mainnetAnchors[1]
+	tests := []struct {
+		name   string
+		target int64
+		want   uint32
+	}{
+		{"before the first anchor", nu63.time - 1, nu63.height},
+		{"the earliest time", math.MinInt64, nu63.height},
+		{"the first anchor's time", nu63.time, nu63.height},
+		{"within the skew", nu63.time + skew, nu63.height},
+		{"one block's time past the skew", nu63.time + skew + 75, nu63.height},
+		{"1,000 blocks past the skew", nu63.time + skew + 75*1_000, nu63.height + 970},
+		{"1,001 blocks past the skew", nu63.time + skew + 75*1_001, nu63.height + 970},
+		{"just before the second anchor", nu7.time - 1, 3_540_372},
+		{"the second anchor's time", nu7.time, nu7.height},
+		{"100,000 blocks past the second anchor", nu7.time + skew + 25*100_000, nu7.height + 97_000},
+		{"the latest time", math.MaxInt64, nu7.height + math.MaxUint32 - (math.MaxUint32*capAllowancePercent+99)/100},
+	}
+	for _, tt := range tests {
+		got, ok := birthdayCap(mainnetAnchors, tt.target)
+		if !ok || got != tt.want {
+			t.Errorf("%s: %d %t, want %d", tt.name, got, ok, tt.want)
+		}
+	}
+	if _, ok := birthdayCap(testNetwork.birthdayAnchors(), nu7.time); ok {
+		t.Error("a regtest chain has a cap")
+	}
+}
+
+// The cap holds against the measured chain: estimated from each anchor for
+// the time of the next one, it is below the next anchor's height.
+func TestBirthdayCapBelowTheMeasuredChain(t *testing.T) {
+	for name, anchors := range map[string][]birthdayAnchor{"mainnet": mainnetAnchors, "testnet": testnetAnchors} {
+		for i := 1; i < len(anchors); i++ {
+			got, _ := birthdayCap(anchors[:i], anchors[i].time)
+			if got > anchors[i].height {
+				t.Errorf("%s: the cap %d at the time of anchor %d is above its height %d", name, got, i, anchors[i].height)
+			}
+		}
+	}
+}
+
+// A server that reports early block times cannot raise a birthday above the
+// cap, through the tip or through the search. A lower answer is kept.
+func TestHeightForTimeCapsALyingServer(t *testing.T) {
+	e := newEnv(t, fakeKind, 1_000, nil)
+	const base = 1_700_000_000
+	skew := int64(capSkew / time.Second)
+	e.w.anchors = []birthdayAnchor{{height: 100, time: base, spacing: 75}}
+	// The seed's time, less the margin, is 400 blocks of 75 seconds past
+	// the skew: the cap is 100 + 400 - 12.
+	seedTime := time.Unix(base+skew+75*400, 0).Add(MinBirthdayMargin)
+	const limit = 488
+
+	// Every block is reported a second after the base: the tip's time is
+	// before the target, and the tip would be the answer.
+	e.srv.set(func(s *fakeLwd) {
+		for _, b := range s.blocks {
+			b.Time = base + 1
+		}
+	})
+	got, err := e.w.HeightForTime(context.Background(), seedTime, MinBirthdayMargin)
+	if err != nil || got != limit {
+		t.Fatalf("early times through the tip: %d, %v; want %d", got, err, limit)
+	}
+
+	// Times that put the target at block 900 lead the search there.
+	e.srv.set(func(s *fakeLwd) {
+		target := uint32(seedTime.Add(-MinBirthdayMargin).Unix())
+		for h, b := range s.blocks {
+			b.Time = target - 900 + uint32(h)
+		}
+	})
+	got, err = e.w.HeightForTime(context.Background(), seedTime, MinBirthdayMargin)
+	if err != nil || got != limit {
+		t.Fatalf("early times through the search: %d, %v; want %d", got, err, limit)
+	}
+
+	// Times that put the target at block 300 are below the cap and kept.
+	e.srv.set(func(s *fakeLwd) {
+		target := uint32(seedTime.Add(-MinBirthdayMargin).Unix())
+		for h, b := range s.blocks {
+			b.Time = target - 300 + uint32(h)
+		}
+	})
+	got, err = e.w.HeightForTime(context.Background(), seedTime, MinBirthdayMargin)
+	if err != nil || got != 300 {
+		t.Fatalf("an answer below the cap: %d, %v; want 300", got, err)
+	}
+}
+
+// A block reported for a height other than the one asked for is a failure of
+// the server.
+func TestHeightForTimeChecksTheBlockHeight(t *testing.T) {
+	e := newEnv(t, fakeKind, 1_000, nil)
+	e.srv.set(func(s *fakeLwd) {
+		s.blocks[1] = &walletrpc.CompactBlock{Height: 2, Time: s.blocks[1].Time}
+	})
+	_, err := e.w.HeightForTime(context.Background(), time.Unix(1_700_000_500, 0).Add(MinBirthdayMargin), MinBirthdayMargin)
+	if !errors.Is(err, ErrServerFailure) || !countsAgainstServer(err) {
+		t.Fatalf("a block of another height: %v", err)
 	}
 }

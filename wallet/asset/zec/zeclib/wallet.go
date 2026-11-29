@@ -152,6 +152,8 @@ type Wallet struct {
 	// tune, if set, adjusts the sync options. Tests use it to shorten the
 	// delays.
 	tune func(*syncOptions)
+	// anchors are the network's birthday anchors, which cap HeightForTime.
+	anchors []birthdayAnchor
 
 	// mtx guards the lifecycle fields below.
 	mtx    sync.Mutex
@@ -195,10 +197,11 @@ func Open(cfg *Config, seed []byte) (*Wallet, error) {
 // gRPC connection to a server.
 func newWallet(cfg *Config, be backend, dial func(endpoint) (chainSource, error)) *Wallet {
 	w := &Wallet{
-		cfg:  *cfg,
-		log:  cfg.Logger,
-		be:   be,
-		dial: dial,
+		cfg:     *cfg,
+		log:     cfg.Logger,
+		be:      be,
+		dial:    dial,
+		anchors: cfg.Network.birthdayAnchors(),
 	}
 	if w.log == nil {
 		w.log = util.Disabled

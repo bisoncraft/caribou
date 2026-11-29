@@ -490,3 +490,120 @@ func TestAWalkedTransactionIsNotFetchedAgain(t *testing.T) {
 		})
 	})
 }
+
+// While an output waits for a funding transaction that is put off, the query
+// for the account's unspent outputs is kept: at the same tip it is not asked
+// again until the fetch is due. Then both are made again. A new tip asks
+// the query at once, as for any account.
+func TestAWaitingOutputKeepsItsQuery(t *testing.T) {
+	srv := newFakeLwd(t, 151)
+	be := newFakeBackend()
+	account := testAccount(t, be, 1)
+	now := time.Unix(1_700_000_000, 0)
+	p := newTestProcessor(t, srv, be, &now)
+	ctx := context.Background()
+	address := fakeAddress(account.ID, false, 0)
+	id := bytes.Repeat([]byte{0xd2}, 32)
+	srv.set(func(s *fakeLwd) {
+		s.utxos[address] = []*walletrpc.GetAddressUtxosReply{{
+			Address: address, Txid: id, Script: p2pkhScript(address), ValueZat: 1_000, Height: 120,
+		}}
+	})
+	refresh := func(tip uint32, wantQueries, wantFetches int) {
+		t.Helper()
+		if failed, err := p.refreshUTXOs(ctx, tip, srv.blocks[tip].Hash); failed != nil || err != nil {
+			t.Fatalf("refreshUTXOs: %v, %v", failed, err)
+		}
+		if n := srv.callCount("GetAddressUtxosStream"); n != wantQueries {
+			t.Fatalf("%d queries, want %d", n, wantQueries)
+		}
+		if n := srv.callCount("GetTransaction"); n != wantFetches {
+			t.Fatalf("%d fetches, want %d", n, wantFetches)
+		}
+	}
+	waiting := func() {
+		t.Helper()
+		if err := p.unrecordedErr(); !errors.Is(err, ErrOutputUnrecorded) {
+			t.Fatalf("the output is not reported as unrecorded: %v", err)
+		}
+		if _, ok := p.fundDeferred[string(id)]; !ok {
+			t.Fatal("the fetch is no longer put off")
+		}
+	}
+	// The server does not know the transaction: the fetch is put off for
+	// the minimum backoff, a minute.
+	refresh(150, 1, 1)
+	waiting()
+	// Refreshes within the minute ask nothing, and the output still waits.
+	now = now.Add(20 * time.Second)
+	refresh(150, 1, 1)
+	waiting()
+	now = now.Add(39 * time.Second)
+	refresh(150, 1, 1)
+	waiting()
+	// The fetch is due: the query and the fetch are made again, and the
+	// next fetch is put off for two minutes.
+	now = now.Add(time.Second)
+	refresh(150, 2, 2)
+	now = now.Add(time.Minute)
+	refresh(150, 2, 2)
+	waiting()
+	// A new tip asks the query at once; the fetch waits for its time.
+	refresh(151, 3, 2)
+	waiting()
+	now = now.Add(time.Minute)
+	refresh(151, 4, 3)
+
+	// The output leaves the listing: once the query is asked again, nothing
+	// waits and the query is kept.
+	srv.set(func(s *fakeLwd) { s.utxos = make(map[string][]*walletrpc.GetAddressUtxosReply) })
+	now = now.Add(4 * time.Minute)
+	refresh(151, 5, 3)
+	if err := p.unrecordedErr(); err != nil || len(p.utxoWaits) != 0 || len(p.fundDeferred) != 0 {
+		t.Fatalf("after the output left: %v, %v, %v", err, p.utxoWaits, p.fundDeferred)
+	}
+	refresh(151, 5, 3)
+}
+
+// A kept query, whether its outputs are recorded or wait for a funding
+// transaction, is asked again at the same tip after a rewind and when the
+// account watches a new address.
+func TestAKeptQueryIsAskedAgain(t *testing.T) {
+	for _, waits := range []bool{false, true} {
+		srv := newFakeLwd(t, 150)
+		be := newFakeBackend()
+		account := testAccount(t, be, 1)
+		now := time.Unix(1_700_000_000, 0)
+		p := newTestProcessor(t, srv, be, &now)
+		ctx := context.Background()
+		address := fakeAddress(account.ID, false, 0)
+		if waits {
+			// An output whose funding transaction the server does not know.
+			srv.set(func(s *fakeLwd) {
+				s.utxos[address] = []*walletrpc.GetAddressUtxosReply{{
+					Address: address, Txid: bytes.Repeat([]byte{0xd3}, 32), Script: p2pkhScript(address), ValueZat: 1_000, Height: 120,
+				}}
+			})
+		}
+		refresh := func(what string, wantQueries int) {
+			t.Helper()
+			if failed, err := p.refreshUTXOs(ctx, 150, srv.blocks[150].Hash); failed != nil || err != nil {
+				t.Fatalf("waits %t, %s: refreshUTXOs: %v, %v", waits, what, failed, err)
+			}
+			if n := srv.callCount("GetAddressUtxosStream"); n != wantQueries {
+				t.Fatalf("waits %t, %s: %d queries, want %d", waits, what, n, wantQueries)
+			}
+		}
+		refresh("the first refresh", 1)
+		refresh("an unchanged refresh", 1)
+		if err := p.rewind(140, 150); err != nil {
+			t.Fatalf("rewind: %v", err)
+		}
+		refresh("after a rewind", 2)
+		refresh("an unchanged refresh after the rewind", 2)
+		// The first address is used: the account watches one more.
+		be.set(func(b *fakeBackend) { b.used[account.ID] = [2]uint32{1, 0} })
+		refresh("with a new address", 3)
+		refresh("an unchanged refresh after the new address", 3)
+	}
+}

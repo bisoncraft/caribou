@@ -627,6 +627,118 @@ func TestDeferredRequests(t *testing.T) {
 	step(0, 6, 0, 0)
 }
 
+// A server that reports no record of a transaction the wallet holds as mined
+// leaves its enhancement request open, put off like a failed request,
+// whichever account holds it. Once no account holds it as mined, "not
+// found" closes the request.
+func TestNotFoundForAMinedTransaction(t *testing.T) {
+	srv := newFakeLwd(t, 150)
+	be := newFakeBackend()
+	testAccount(t, be, 1)
+	second := testAccount(t, be, 2)
+	now := time.Unix(1_700_000_000, 0)
+	p := newTestProcessor(t, srv, be, &now)
+	id := bytes.Repeat([]byte{9}, 32)
+	req := txRequest{kind: txRequestEnhancement, txid: id}
+	be.set(func(b *fakeBackend) {
+		b.requests = []txRequest{req}
+		// Only the second account holds it.
+		b.mined = map[string]map[string]uint32{second.ID: {string(id): 140}}
+	})
+
+	if err := p.enhance(context.Background(), 150); err != nil {
+		t.Fatalf("enhance: %v", err)
+	}
+	be.set(func(b *fakeBackend) {
+		if st, ok := b.statuses[string(id)]; ok {
+			t.Fatalf("the request was closed: %+v", st)
+		}
+	})
+	if d, ok := p.deferred[req.key()]; !ok || d.failures != 1 {
+		t.Fatalf("the request was not put off: %+v %t", d, ok)
+	}
+
+	be.set(func(b *fakeBackend) { b.mined = nil })
+	now = now.Add(time.Hour)
+	if err := p.enhance(context.Background(), 150); err != nil {
+		t.Fatalf("enhance: %v", err)
+	}
+	be.set(func(b *fakeBackend) {
+		if st, ok := b.statuses[string(id)]; !ok || st.kind != txNotRecognized {
+			t.Fatalf("an unmined transaction the server does not have: %+v %t", st, ok)
+		}
+	})
+}
+
+// A transaction of an address's history that the wallet cannot read does
+// not stop the others from being stored, but the range is not reported as
+// checked: the request fails on its own and is put off, and succeeds once
+// every transaction can be stored. Any other failure of the store ends the
+// request at once.
+func TestAddressRequestWithATransactionItCannotStore(t *testing.T) {
+	srv := newFakeLwd(t, 150)
+	be := newFakeBackend()
+	now := time.Unix(1_700_000_000, 0)
+	p := newTestProcessor(t, srv, be, &now)
+	req := txRequest{kind: txRequestAddress, address: "taddr", start: 100}
+	srv.set(func(s *fakeLwd) {
+		s.addrTxs["taddr"] = []*walletrpc.RawTransaction{{Data: []byte{7}, Height: 120}, {Data: []byte{2}, Height: 130}}
+	})
+	be.set(func(b *fakeBackend) {
+		b.requests = []txRequest{req}
+		b.failOnce["decryptAndStoreTransaction"] = wrapf(ErrInvalidArgument, "not a transaction")
+	})
+	ctx := context.Background()
+	if err := p.enhance(ctx, 150); err != nil {
+		t.Fatalf("enhance: %v", err)
+	}
+	be.set(func(b *fakeBackend) {
+		if len(b.stored) != 1 || !bytes.Equal(b.stored[0].data, []byte{2}) {
+			t.Errorf("stored: %+v", b.stored)
+		}
+		if len(b.notified) != 0 || len(b.scheduled) != 0 {
+			t.Errorf("the range was reported as checked: %+v, %v", b.notified, b.scheduled)
+		}
+	})
+	if d, ok := p.deferred[req.key()]; !ok || d.failures != 1 {
+		t.Fatalf("the request was not put off: %+v %t", d, ok)
+	}
+
+	// Once due, the request is made again; both transactions are stored and
+	// the range is checked.
+	now = now.Add(time.Hour)
+	if err := p.enhance(ctx, 150); err != nil {
+		t.Fatalf("enhance: %v", err)
+	}
+	be.set(func(b *fakeBackend) {
+		if len(b.stored) != 3 {
+			t.Errorf("%d transactions stored, want 3 over the two requests", len(b.stored))
+		}
+		if len(b.notified) != 1 || b.notified[0].req.address != "taddr" || b.notified[0].asOf != 150 {
+			t.Errorf("the range was not checked: %+v", b.notified)
+		}
+	})
+	if _, ok := p.deferred[req.key()]; ok {
+		t.Error("the request is still put off")
+	}
+
+	// Any other failure of the store ends the request without reading on.
+	for _, failure := range []error{wrapf(ErrInternal, "boom"), wrapf(ErrDatabase, "disk full")} {
+		be.set(func(b *fakeBackend) {
+			b.stored, b.notified = nil, nil
+			b.failOnce["decryptAndStoreTransaction"] = failure
+		})
+		if err := p.answer(ctx, &req, 150); !errors.Is(err, failure) {
+			t.Fatalf("%v: %v", failure, err)
+		}
+		be.set(func(b *fakeBackend) {
+			if len(b.stored) != 0 || len(b.notified) != 0 {
+				t.Errorf("%v: stored %d, notified %d", failure, len(b.stored), len(b.notified))
+			}
+		})
+	}
+}
+
 func TestAddressRequestIsDueAfterItsScheduledSecond(t *testing.T) {
 	srv := newFakeLwd(t, 150)
 	be := newFakeBackend()

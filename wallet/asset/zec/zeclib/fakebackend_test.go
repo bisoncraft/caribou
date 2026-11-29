@@ -55,9 +55,12 @@ type fakeBackend struct {
 	// transaction ID and index.
 	spent map[string]struct{}
 
-	roots     []*subtreeRoots
-	utxos     []utxo
-	requests  []txRequest
+	roots    []*subtreeRoots
+	utxos    []utxo
+	requests []txRequest
+	// mined maps an account ID and the ID of a transaction the account
+	// holds as mined to its height, which transaction reports.
+	mined     map[string]map[string]uint32
 	statuses  map[string]txStatus
 	stored    []storedTx
 	notified  []notifiedCheck
@@ -771,10 +774,15 @@ func (b *fakeBackend) transactions(accountID string, _ uint64, _ uint32) (*TxLis
 	return b.emptyListing("transactions", accountID)
 }
 
-func (b *fakeBackend) transaction(accountID string, _ []byte) (*TxRecord, uint32, error) {
+func (b *fakeBackend) transaction(accountID string, txid []byte) (*TxRecord, uint32, error) {
 	l, err := b.emptyListing("transaction", accountID)
 	if err != nil {
 		return nil, 0, err
+	}
+	b.mtx.Lock()
+	defer b.mtx.Unlock()
+	if h, ok := b.mined[accountID][string(txid)]; ok {
+		return &TxRecord{MinedHeight: &h}, l.ChainTip, nil
 	}
 	return nil, l.ChainTip, nil
 }
