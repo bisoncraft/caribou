@@ -29,6 +29,11 @@ func TestRestorationInfo(t *testing.T) {
 			}
 		}
 	}
+	// Only the other wallets are cautioned about the transparent gap limit:
+	// zcash-devtool counts uses in every pool, as this wallet does.
+	if strings.Contains(rs[0].Instructions, otherWalletsGap) || !strings.Contains(rs[1].Instructions, otherWalletsGap) {
+		t.Errorf("the gap-limit caution: %q / %q", rs[0].Instructions, rs[1].Instructions)
+	}
 	if _, err := e.w.RestorationInfo(make([]byte, 64)); err == nil {
 		t.Error("a 64-byte seed")
 	}

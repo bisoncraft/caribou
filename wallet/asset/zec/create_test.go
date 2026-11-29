@@ -237,6 +237,30 @@ func TestCreateFileOrder(t *testing.T) {
 	}
 }
 
+// Create opens the database at the path the wallet opens: a data directory
+// reached through a symbolic link names one database for both.
+func TestCreateThroughSymlink(t *testing.T) {
+	o := installOpener(t)
+	real := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("no symbolic links here: %v", err)
+	}
+	if err := (&Driver{}).Create(t.Context(), createParams(link, util.Simnet, 0)); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	created := o.latest().cfg.DBPath
+	for _, dir := range []string{link, real} {
+		w, err := newWallet(&asset.WalletConfig{Type: walletTypeNative, DataDir: dir}, nil, util.Simnet)
+		if err != nil {
+			t.Fatalf("newWallet(%s): %v", dir, err)
+		}
+		if w.dbPath != created {
+			t.Errorf("the wallet in %s opens %s, Create made %s", dir, w.dbPath, created)
+		}
+	}
+}
+
 func TestCreateArguments(t *testing.T) {
 	installOpener(t)
 	d := &Driver{}

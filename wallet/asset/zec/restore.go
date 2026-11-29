@@ -10,6 +10,13 @@ import (
 	"github.com/bisoncraft/caribou/wallet/asset"
 )
 
+// otherWalletsGap is the caution for wallets other than zcash-devtool, whose
+// rule for the transparent gap limit is librustzcash's: a use in any pool
+// counts.
+const otherWalletsGap = "This wallet gives a new address after any payment to the current one, " +
+	"shielded or transparent. A wallet that counts only transparent payments toward its " +
+	"transparent gap limit can miss a transparent payment that follows many shielded ones."
+
 // RestorationInfo describes how to restore the wallet in other software from
 // the seed core gives it: the 24-word BIP 39 phrase of the seed. The phrase
 // needs nothing from the database. The birthday is the account's while the
@@ -52,6 +59,6 @@ func (w *zecWallet) RestorationInfo(seed []byte) ([]*asset.WalletRestoration, er
 		Target:       "Other Zcash wallets",
 		Seed:         phrase,
 		SeedName:     "Seed phrase (24 words)",
-		Instructions: "Restore from the seed phrase. " + needs,
+		Instructions: "Restore from the seed phrase. " + needs + " " + otherWalletsGap,
 	}}, nil
 }

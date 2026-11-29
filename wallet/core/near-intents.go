@@ -1096,19 +1096,34 @@ func fromIntentsAmountRound(amount string, unitInfo *util.UnitInfo, decimals int
 // rather than a fallback to the full address.
 //
 // Both addresses are disclosed to the service, and one that is paid is public
-// on its chain. The deposit address is the one core holds, which is replaced
-// only when a new one is requested for receiving, and the Zcash wallet gives
-// a new one only after the held one has been paid. Consecutive swaps can
-// therefore name the same transparent address and be linked by it.
+// on its chain. For a wallet whose addresses hold several receivers, a swap
+// asks the wallet for a new deposit address, so that consecutive swaps are
+// not linked by one transparent address. The rotation is best effort: the
+// Zcash wallet gives the held address again until it has seen it used, so
+// asking costs no addresses, and its view of use is the history it has
+// scanned. A payment that is not yet mined, or that a restore has not yet
+// reached, is not seen, and at the transparent gap limit the wallet gives
+// the used address again. Swaps whose addresses are not paid in between (an
+// unused refund address, a swap started before an earlier payout arrives)
+// name the same one as well. When the wallet cannot give an address (it is
+// not connected, or the request fails), the swap names the address core
+// holds, and only with no address held does it fail. Other wallets name the
+// held address, requesting one only when none is held.
 func intentsWalletAddress(w *xcWallet) (string, error) {
+	lister, is := w.Wallet.(asset.ReceiverLister)
 	addr := w.currentDepositAddress()
-	if addr == "" {
-		var err error
-		if addr, err = w.refreshDepositAddress(); err != nil {
+	if is || addr == "" {
+		fresh, err := w.refreshDepositAddress()
+		switch {
+		case err == nil:
+			addr = fresh
+		case addr == "":
 			return "", err
+		default:
+			w.log.Warnf("A swap names the held %s deposit address, since a new one could not be had: %v",
+				unbip(w.AssetID), err)
 		}
 	}
-	lister, is := w.Wallet.(asset.ReceiverLister)
 	if !is {
 		return addr, nil
 	}

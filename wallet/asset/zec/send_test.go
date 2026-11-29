@@ -63,6 +63,23 @@ func TestSendGates(t *testing.T) {
 	if len(e.c.sent) != 1 {
 		t.Fatalf("%d sends", len(e.c.sent))
 	}
+
+	// A synced status after the connection's context ended is the last
+	// state of a connection that is stopping: nothing is created.
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	e.w.connCtx.Store(&ended)
+	if _, err := e.w.Send("ufake-other", 1_000, feeRate); !errors.Is(err, errNotSynced) {
+		t.Errorf("send after the connection ended: %v", err)
+	}
+	e.setAvailable(100_000)
+	e.c.sendMax = &zeclib.SendMaxEstimate{Amount: 85_000, Fee: 15_000}
+	if _, err := e.w.Withdraw("ufake-other", 100_000, feeRate); !errors.Is(err, errNotSynced) {
+		t.Errorf("withdrawal after the connection ended: %v", err)
+	}
+	if len(e.c.sent) != 1 {
+		t.Fatalf("%d sends after the connection ended", len(e.c.sent))
+	}
 }
 
 // The fee limit is the estimate's fee, the send gets a copy of the seed,
@@ -109,6 +126,9 @@ func TestSendAfterCreationCannotFail(t *testing.T) {
 	if coin, err := e.w.Send("ufake-other", 1_000, feeRate); err != nil || coin == nil {
 		t.Fatalf("a record that cannot be read: %v", err)
 	}
+	if e.log.count("is not in the wallet database") != 1 || e.log.count("<nil>") != 0 {
+		t.Error("the missing record was not logged as missing")
+	}
 }
 
 func TestWithdrawWhole(t *testing.T) {
@@ -129,6 +149,19 @@ func TestWithdrawWhole(t *testing.T) {
 		t.Errorf("estimate of the max: %d %v", fee, err)
 	}
 
+	// A value above the available balance withdraws the whole balance, as
+	// the available balance itself does.
+	if fee, _, err := e.w.EstimateSendTxFee("ufake-other", 100_001, feeRate, true, false); err != nil || fee != 15_000 {
+		t.Errorf("estimate above the balance: %d %v", fee, err)
+	}
+	coin, err = e.w.Withdraw("ufake-other", 100_001, feeRate)
+	if err != nil {
+		t.Fatalf("Withdraw above the balance: %v", err)
+	}
+	if s := e.c.sent[1]; !s.sendMax || s.maxFee != 15_000 || s.expected != 85_000 || coin.Value() != 85_000 {
+		t.Errorf("send max above the balance: %+v, coin %d", s, coin.Value())
+	}
+
 	// The balance moved since it was read.
 	e.c.sendMax = &zeclib.SendMaxEstimate{Amount: 80_000, Fee: 15_000}
 	if _, err := e.w.Withdraw("ufake-other", 100_000, feeRate); !errors.Is(err, errBalanceChanged) {
@@ -146,7 +179,42 @@ func TestWithdrawWhole(t *testing.T) {
 	if _, _, err := e.w.EstimateSendTxFee("ufake-other", 100_000, feeRate, true, false); !errors.Is(err, errLeftBehind) {
 		t.Errorf("estimate with funds left behind: %v", err)
 	}
-	if len(e.c.sent) != 1 {
+	if len(e.c.sent) != 2 {
+		t.Errorf("%d sends", len(e.c.sent))
+	}
+}
+
+// A withdrawal against an available balance of zero: an empty wallet fails
+// for its funds, a cached zero with funds behind it fails as a balance that
+// moved, and an estimate of the maximum does not check the cached balance.
+func TestWithdrawFromZero(t *testing.T) {
+	e := sendEnv(t)
+	e.setAvailable(0)
+	e.c.sendMaxErr = &zeclib.InsufficientFundsError{Available: 0, Required: 10_000}
+	var funds *zeclib.InsufficientFundsError
+	if _, err := e.w.Withdraw("ufake-other", 0, feeRate); !errors.As(err, &funds) {
+		t.Errorf("an empty wallet: %v", err)
+	}
+	if _, _, err := e.w.EstimateSendTxFee("ufake-other", 0, feeRate, true, false); !errors.As(err, &funds) {
+		t.Errorf("estimate from an empty wallet: %v", err)
+	}
+	if _, _, err := e.w.EstimateSendTxFee("ufake-other", 0, feeRate, false, true); !errors.As(err, &funds) {
+		t.Errorf("estimate of the maximum from an empty wallet: %v", err)
+	}
+
+	// Funds arrived after the balance was cached.
+	e.c.sendMaxErr = nil
+	e.c.sendMax = &zeclib.SendMaxEstimate{Amount: 85_000, Fee: 15_000}
+	if _, err := e.w.Withdraw("ufake-other", 50_000, feeRate); !errors.Is(err, errBalanceChanged) {
+		t.Errorf("a stale zero balance: %v", err)
+	}
+	if _, _, err := e.w.EstimateSendTxFee("ufake-other", 50_000, feeRate, true, false); !errors.Is(err, errBalanceChanged) {
+		t.Errorf("estimate against a stale zero balance: %v", err)
+	}
+	if fee, _, err := e.w.EstimateSendTxFee("ufake-other", 0, feeRate, false, true); err != nil || fee != 15_000 {
+		t.Errorf("estimate of the maximum against a stale zero balance: %d %v", fee, err)
+	}
+	if len(e.c.sent) != 0 {
 		t.Errorf("%d sends", len(e.c.sent))
 	}
 }

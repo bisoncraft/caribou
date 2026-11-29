@@ -1052,8 +1052,11 @@ type tReceiverWallet struct {
 	receivers *asset.AddressReceivers
 	err       error
 	asked     string
-	// newAddr, if set, is the address NewAddress gives.
-	newAddr string
+	// newAddr and newErr are what NewAddress gives; newCalls counts the
+	// requests.
+	newAddr  string
+	newErr   error
+	newCalls int
 }
 
 func (w *tReceiverWallet) AddressReceivers(address string) (*asset.AddressReceivers, error) {
@@ -1062,40 +1065,59 @@ func (w *tReceiverWallet) AddressReceivers(address string) (*asset.AddressReceiv
 }
 
 func (w *tReceiverWallet) NewAddress() (string, error) {
-	if w.newAddr == "" {
-		return w.TXCWallet.NewAddress()
-	}
-	return w.newAddr, nil
+	w.newCalls++
+	return w.newAddr, w.newErr
 }
 
 // TestIntentsWalletAddress checks the address a swap names for a wallet: the
-// deposit address, or its transparent receiver when the wallet's addresses
-// hold several receivers, and never the full address in that case.
+// held deposit address for a wallet with one kind of address, and for a
+// wallet whose addresses hold several receivers the transparent receiver of
+// a newly requested address, or of the held address when the wallet cannot
+// give one. The full address of such a wallet is never named.
 func TestIntentsWalletAddress(t *testing.T) {
-	const unified, shielded, transparent = "u1both", "u1shielded", "t1transparent"
+	const unified, fresh, shielded, transparent = "u1both", "u1fresh", "u1shielded", "t1transparent"
 	w, tw := newTWallet(133)
 	w.address = unified
 
+	// A wallet with one kind of address names the held address and is not
+	// asked for another.
 	if got, err := intentsWalletAddress(w); err != nil || got != unified {
 		t.Fatalf("a wallet with one kind of address: %q, %v, want its deposit address", got, err)
+	}
+	if held := w.currentDepositAddress(); held != unified {
+		t.Fatalf("a wallet with one kind of address now holds %q", held)
 	}
 
 	both := &asset.AddressReceivers{Receivers: []*asset.AddressReceiver{
 		{Kind: asset.ReceiverShielded, Pool: "Ironwood", Address: shielded, Preferred: true},
 		{Kind: asset.ReceiverTransparent, Pool: "Transparent", Address: transparent},
 	}}
-	lister := &tReceiverWallet{TXCWallet: tw, receivers: both}
+	lister := &tReceiverWallet{TXCWallet: tw, receivers: both, newAddr: unified}
 	w.Wallet = lister
+
+	// The wallet gives the held address again: its receivers are listed.
 	if got, err := intentsWalletAddress(w); err != nil || got != transparent {
 		t.Fatalf("a wallet with several receivers: %q, %v, want the transparent receiver", got, err)
 	}
-	if lister.asked != unified {
-		t.Fatalf("the receivers of %q were listed, want those of the deposit address", lister.asked)
+	if lister.newCalls != 1 || lister.asked != unified {
+		t.Fatalf("%d address requests, listed %q, want one request and the receivers of %q", lister.newCalls, lister.asked, unified)
 	}
 
-	// A held address that is transparent is listed like any other and is
-	// its own transparent receiver.
-	w.address = transparent
+	// The wallet gives a new address: it is listed and held.
+	lister.newAddr = fresh
+	if got, err := intentsWalletAddress(w); err != nil || got != transparent {
+		t.Fatalf("a new address: %q, %v, want the transparent receiver", got, err)
+	}
+	if lister.asked != fresh {
+		t.Fatalf("the receivers of %q were listed, want those of the new address", lister.asked)
+	}
+	if held := w.currentDepositAddress(); held != fresh {
+		t.Fatalf("the deposit address held after the request is %q, want %q", held, fresh)
+	}
+
+	// A transparent address is listed like any other and is its own
+	// transparent receiver.
+	lister.newAddr = transparent
 	lister.receivers = &asset.AddressReceivers{Receivers: []*asset.AddressReceiver{
 		{Kind: asset.ReceiverTransparent, Pool: "Transparent", Address: transparent, Preferred: true},
 	}}
@@ -1103,10 +1125,10 @@ func TestIntentsWalletAddress(t *testing.T) {
 		t.Fatalf("a transparent deposit address: %q, %v", got, err)
 	}
 	if lister.asked != transparent {
-		t.Fatalf("the receivers of %q were listed, want those of the transparent deposit address", lister.asked)
+		t.Fatalf("the receivers of %q were listed, want those of the transparent address", lister.asked)
 	}
 
-	w.address = unified
+	lister.newAddr = unified
 	lister.receivers = &asset.AddressReceivers{Receivers: []*asset.AddressReceiver{
 		{Kind: asset.ReceiverShielded, Pool: "Ironwood", Address: shielded, Preferred: true},
 	}}
@@ -1121,17 +1143,18 @@ func TestIntentsWalletAddress(t *testing.T) {
 	}
 	lister.receivers, lister.err = both, nil
 
-	// A wallet that is not connected still lists the receivers of the
-	// address core holds for it.
+	// A wallet that is not connected cannot give an address and is not
+	// asked: the address core holds is listed.
 	w.hookedUp = false
-	lister.asked = ""
+	w.address = unified
+	lister.asked, lister.newCalls = "", 0
 	if got, err := intentsWalletAddress(w); err != nil || got != transparent {
 		t.Fatalf("an unconnected wallet with a held address: %q, %v", got, err)
 	}
-	if lister.asked != unified {
-		t.Fatalf("an unconnected wallet listed the receivers of %q", lister.asked)
+	if lister.newCalls != 0 || lister.asked != unified {
+		t.Fatalf("an unconnected wallet: %d address requests, listed %q", lister.newCalls, lister.asked)
 	}
-	// With no address held it cannot give one, and nothing is listed.
+	// With no address held it fails, and nothing is listed.
 	w.address = ""
 	lister.asked = ""
 	if got, err := intentsWalletAddress(w); err == nil {
@@ -1142,30 +1165,32 @@ func TestIntentsWalletAddress(t *testing.T) {
 	}
 	w.hookedUp = true
 
-	// With no address held, one is requested from the wallet, kept as the
-	// deposit address, and reduced like a held one.
-	const fresh = "u1fresh"
-	lister.newAddr = fresh
+	// A connected wallet whose request fails falls back to the held address.
+	addrErr := errors.New("test address error")
+	w.address = unified
+	lister.newAddr, lister.newErr, lister.asked = "", addrErr, ""
 	if got, err := intentsWalletAddress(w); err != nil || got != transparent {
-		t.Fatalf("no address held: %q, %v, want the transparent receiver", got, err)
+		t.Fatalf("a failed request with a held address: %q, %v", got, err)
 	}
-	if lister.asked != fresh {
-		t.Fatalf("the receivers of %q were listed, want those of the new address", lister.asked)
+	if lister.asked != unified {
+		t.Fatalf("a failed request listed %q, want the held address", lister.asked)
 	}
-	if held := w.currentDepositAddress(); held != fresh {
-		t.Fatalf("the deposit address held after the request is %q, want %q", held, fresh)
-	}
-
-	// A wallet that fails to give an address fails the request, and nothing
-	// is listed.
+	// With no address held the wallet's error fails the swap, and nothing is
+	// listed.
 	w.address = ""
-	lister.newAddr, lister.asked = "", ""
-	tw.addrErr = errors.New("test address error")
-	if got, err := intentsWalletAddress(w); !errors.Is(err, tw.addrErr) {
-		t.Fatalf("no address held: %q, %v, want the wallet's error", got, err)
+	lister.asked = ""
+	if got, err := intentsWalletAddress(w); !errors.Is(err, addrErr) {
+		t.Fatalf("a failed request with no held address: %q, %v, want the wallet's error", got, err)
 	}
 	if lister.asked != "" {
 		t.Fatalf("the receivers of %q were listed after a failed address request", lister.asked)
+	}
+
+	// A wallet with one kind of address and none held is asked for one.
+	w.Wallet = tw
+	tw.addrErr = addrErr
+	if got, err := intentsWalletAddress(w); !errors.Is(err, addrErr) {
+		t.Fatalf("a wallet with one kind of address and none held: %q, %v, want the wallet's error", got, err)
 	}
 }
 
@@ -1178,7 +1203,7 @@ func TestIntentsQuoteRequestAddresses(t *testing.T) {
 	zecWallet, zecTW := newTWallet(133)
 	zecWallet.address = unified
 	zecTW.info.UnitInfo = *unitInfo(1e8)
-	zecWallet.Wallet = &tReceiverWallet{TXCWallet: zecTW, receivers: &asset.AddressReceivers{
+	zecWallet.Wallet = &tReceiverWallet{TXCWallet: zecTW, newAddr: unified, receivers: &asset.AddressReceivers{
 		Receivers: []*asset.AddressReceiver{
 			{Kind: asset.ReceiverShielded, Pool: "Ironwood", Address: "u1shielded", Preferred: true},
 			{Kind: asset.ReceiverTransparent, Pool: "Transparent", Address: transparent},

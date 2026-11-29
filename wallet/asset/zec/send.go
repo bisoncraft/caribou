@@ -4,6 +4,7 @@
 package zec
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -98,23 +99,32 @@ func (w *zecWallet) coinFor(txids []string, value uint64) *coin {
 }
 
 // sendGate holds what a send needs: the open backend, under the read lock
-// of beMtx until release, the account, and a copy of the seed, erased on
-// release.
+// of beMtx until release, the account, a copy of the seed, erased on
+// release, and the context of the connection, for the first broadcast.
 type sendGate struct {
 	be      backend
 	account *zeclib.Account
 	seed    []byte
+	ctx     context.Context
 	release func()
 }
 
 // openSendGate checks that the wallet is unlocked and synced. Synced is
-// zeclib's state alone: an error can stay in a synced status.
+// zeclib's state, with an error allowed in it, and a connection whose
+// context has not ended: zeclib reports its last synced state until its
+// sync goroutine has stopped, after the context ends. A send creates its
+// transaction whatever the context, and a transaction created then would
+// not be broadcast until the next connection. The context is checked once,
+// here: one that ends later, during the estimate or the proving, still lets
+// the transaction be created, and its first broadcast then fails as any can,
+// to be repeated by the rebroadcast of a later connection.
 func (w *zecWallet) openSendGate() (*sendGate, error) {
 	be, account, release, err := w.backend()
 	if err != nil {
 		return nil, err
 	}
-	if be.SyncStatus().State != zeclib.SyncSynced {
+	ctx := w.connContext()
+	if be.SyncStatus().State != zeclib.SyncSynced || ctx.Err() != nil {
 		release()
 		return nil, errNotSynced
 	}
@@ -123,7 +133,7 @@ func (w *zecWallet) openSendGate() (*sendGate, error) {
 		release()
 		return nil, err
 	}
-	return &sendGate{be: be, account: account, seed: seed, release: func() {
+	return &sendGate{be: be, account: account, seed: seed, ctx: ctx, release: func() {
 		encode.ClearBytes(seed)
 		release()
 	}}, nil
@@ -169,7 +179,7 @@ func (w *zecWallet) Send(address string, value, rate uint64) (_ asset.Coin, err 
 		g.release()
 		return nil, err
 	}
-	res, err := g.be.Send(w.connContext(), g.account.ID, g.seed, address, value, nil, est.Fee)
+	res, err := g.be.Send(g.ctx, g.account.ID, g.seed, address, value, nil, est.Fee)
 	if err != nil {
 		g.release()
 		return nil, err
@@ -186,15 +196,27 @@ type withdrawal struct {
 	amount, fee uint64
 }
 
-// planWithdrawal finds how to withdraw value. whole means the whole balance,
-// value at or above the available balance; checkValue, that value must match
-// what the send max would debit.
-//
-// The whole balance goes in one send max. A value that is not what the send
-// max would debit means the balance moved since it was read. Funds one
-// transaction cannot take fail the withdrawal.
-//
-// A part of the balance is sent as value less its fee. The fee depends on
+// planWithdrawAll plans a withdrawal of the whole balance in one send max.
+// held is the available balance the caller read and decided from; with check
+// set, a send max that would debit anything else means the balance moved
+// since it was read. Funds one transaction cannot take fail the withdrawal.
+func planWithdrawAll(be backend, accountID, address string, held uint64, check bool) (*withdrawal, error) {
+	est, err := be.EstimateSendMax(accountID, address, nil)
+	if err != nil {
+		return nil, err
+	}
+	left := est.LeftBehind.TransparentValue + est.LeftBehind.NoteValue
+	if check && est.Amount+est.Fee+left != held {
+		return nil, errBalanceChanged
+	}
+	if left > 0 {
+		return nil, errLeftBehind
+	}
+	return &withdrawal{sendMax: true, amount: est.Amount, fee: est.Fee}, nil
+}
+
+// planWithdrawal plans a withdrawal of part of the balance, sent as value
+// less its fee. The fee depends on
 // the amount, so the amount is tried from a fee of the standard fee and
 // moved to the fee each estimate gives, until the two agree. An estimate
 // that the funds do not cover tells what it required; the required value
@@ -202,21 +224,7 @@ type withdrawal struct {
 // reported or passed on. If the rounds do not settle, the value less the
 // highest fee seen is sent, at the fee of its own estimate, so the debit is
 // at most the value.
-func planWithdrawal(be backend, accountID, address string, value uint64, whole, checkValue bool) (*withdrawal, error) {
-	if whole {
-		est, err := be.EstimateSendMax(accountID, address, nil)
-		if err != nil {
-			return nil, err
-		}
-		left := est.LeftBehind.TransparentValue + est.LeftBehind.NoteValue
-		if checkValue && est.Amount+est.Fee+left != value {
-			return nil, errBalanceChanged
-		}
-		if left > 0 {
-			return nil, errLeftBehind
-		}
-		return &withdrawal{sendMax: true, amount: est.Amount, fee: est.Fee}, nil
-	}
+func planWithdrawal(be backend, accountID, address string, value uint64) (*withdrawal, error) {
 	fee := uint64(standardActions * feeRate)
 	highest := fee
 	var lastErr error
@@ -276,13 +284,17 @@ func (w *zecWallet) Withdraw(address string, value, rate uint64) (_ asset.Coin, 
 	if err != nil {
 		return nil, err
 	}
-	whole := value >= w.cache.heldBalance().Available
-	plan, err := planWithdrawal(g.be, g.account.ID, address, value, whole, true)
+	var plan *withdrawal
+	if held := w.cache.heldBalance().Available; value >= held {
+		plan, err = planWithdrawAll(g.be, g.account.ID, address, held, true)
+	} else {
+		plan, err = planWithdrawal(g.be, g.account.ID, address, value)
+	}
 	if err != nil {
 		g.release()
 		return nil, err
 	}
-	ctx := w.connContext()
+	ctx := g.ctx
 	var txids []string
 	var broadcastErr error
 	if plan.sendMax {
@@ -328,9 +340,14 @@ func (w *zecWallet) EstimateSendTxFee(address string, value, rate uint64, subtra
 	if be.SyncStatus().State != zeclib.SyncSynced {
 		return 0, valid, errNotSynced
 	}
-	whole := maxWithdraw || (subtract && value >= w.cache.heldBalance().Available)
-	if whole || subtract {
-		plan, err := planWithdrawal(be, account.ID, address, value, whole, !maxWithdraw)
+	held := w.cache.heldBalance().Available
+	if maxWithdraw || subtract {
+		var plan *withdrawal
+		if maxWithdraw || value >= held {
+			plan, err = planWithdrawAll(be, account.ID, address, held, !maxWithdraw)
+		} else {
+			plan, err = planWithdrawal(be, account.ID, address, value)
+		}
 		if err != nil {
 			return 0, valid, err
 		}

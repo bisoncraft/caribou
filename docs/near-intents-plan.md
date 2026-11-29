@@ -92,10 +92,16 @@ core-level feature rather than a NEAR-wallet feature.
   pending the live check below, and paying it from shielded funds makes the
   amount and the deposit address public, not the funds it was paid from. A
   refund address that is never paid is known to the service and need not
-  appear on the chain. A swap names the deposit address core holds, which
-  is replaced only when a new one is requested for receiving and the held
-  one has been paid, so consecutive swaps can name the same transparent
-  address.
+  appear on the chain. Each swap asks the wallet for a new address, and the
+  wallet gives the held one again until it has seen it used. The rotation
+  is best effort: the wallet sees use only in the history it has scanned,
+  so a payment not yet mined or not yet reached by a restore is missed, and
+  at the transparent gap limit it gives the used address again. Swaps whose
+  addresses are not paid in between also name the same one: a refund
+  address that is never paid, seen only by the service, and the recipient
+  of a swap started before an earlier payout arrives. A wallet that cannot
+  give an address (it is not connected, or the request fails) is named by
+  the deposit address core holds, and the failure is logged.
 
 ## Verified protocol behavior (measured 2026-07)
 

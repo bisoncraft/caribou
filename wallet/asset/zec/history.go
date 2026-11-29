@@ -25,9 +25,9 @@ import (
 
 const (
 	// projectionTable is the wallet's table in the NetworkTxDB, and
-	// watermarkKey the key of the watermark in it.
+	// watermarkPrefix the start of the key of an account's watermark in it.
 	projectionTable = "zec"
-	watermarkKey    = "watermark"
+	watermarkPrefix = "watermark/"
 	// catchUpBlocks is how far the chain has to have moved during one
 	// stretch of syncing for its end to be followed by a full listing.
 	catchUpBlocks = 100
@@ -73,10 +73,10 @@ type projection struct {
 	fullNeeded bool
 	// open holds the display IDs of the open rows.
 	open map[string]struct{}
-	// watermark is the greatest Seq projected, and loaded is set once it has
-	// been read from the NetworkTxDB.
+	// watermark is the greatest Seq projected from the account loadedFor
+	// names, read from the NetworkTxDB when that account is first projected.
 	watermark uint64
-	loaded    bool
+	loadedFor string
 	// tip and synced are the chain tip and the synced state of the last open
 	// pass.
 	tip    uint32
@@ -181,7 +181,7 @@ func (w *zecWallet) projectStep(ev projectEvent) (full bool, err error) {
 	p := &w.proj
 	p.mtx.Lock()
 	defer p.mtx.Unlock()
-	if err := w.loadWatermark(); err != nil {
+	if err := w.loadWatermark(account.ID); err != nil {
 		return false, fmt.Errorf("reading the history watermark: %w", err)
 	}
 	if p.relist.Swap(false) || p.listed != be {
@@ -205,17 +205,28 @@ func (w *zecWallet) projectStep(ev projectEvent) (full bool, err error) {
 	return false, nil
 }
 
-// loadWatermark reads the watermark once. The caller holds proj.mtx.
-func (w *zecWallet) loadWatermark() error {
+// watermarkKey is the key of the watermark of an account. The watermark is
+// a Seq of one database, and the account's ID is a UUID the database assigns
+// at random when it creates the account, so a database made again (Create
+// replaces one left without its seed file) starts from no watermark, while
+// a database opened again finds its own.
+func watermarkKey(accountID string) []byte {
+	return []byte(watermarkPrefix + accountID)
+}
+
+// loadWatermark reads the watermark of the account once. The caller holds
+// proj.mtx.
+func (w *zecWallet) loadWatermark(accountID string) error {
 	p := &w.proj
-	if p.loaded {
+	if p.loadedFor == accountID {
 		return nil
 	}
 	table, err := w.txDB.Table(projectionTable)
 	if err != nil {
 		return err
 	}
-	v, err := table.Get([]byte(watermarkKey))
+	var watermark uint64
+	v, err := table.Get(watermarkKey(accountID))
 	switch {
 	case errors.Is(err, txdb.ErrKeyNotFound):
 	case err != nil:
@@ -223,15 +234,18 @@ func (w *zecWallet) loadWatermark() error {
 	case len(v) != 8:
 		return fmt.Errorf("the watermark is %d bytes", len(v))
 	default:
-		p.watermark = binary.BigEndian.Uint64(v)
+		watermark = binary.BigEndian.Uint64(v)
 	}
-	p.loaded = true
+	p.watermark, p.loadedFor = watermark, accountID
 	return nil
 }
 
-// advanceWatermark raises the watermark to seq and stores it. The caller
-// holds proj.mtx.
-func (w *zecWallet) advanceWatermark(seq uint64) error {
+// advanceWatermark raises the watermark of the account to seq and stores it.
+// The caller holds proj.mtx.
+func (w *zecWallet) advanceWatermark(accountID string, seq uint64) error {
+	if err := w.loadWatermark(accountID); err != nil {
+		return err
+	}
 	p := &w.proj
 	if seq <= p.watermark {
 		return nil
@@ -240,7 +254,7 @@ func (w *zecWallet) advanceWatermark(seq uint64) error {
 	if err != nil {
 		return err
 	}
-	if err := table.Set([]byte(watermarkKey), binary.BigEndian.AppendUint64(nil, seq), txdb.WithReplace()); err != nil {
+	if err := table.Set(watermarkKey(accountID), binary.BigEndian.AppendUint64(nil, seq), txdb.WithReplace()); err != nil {
 		return err
 	}
 	p.watermark = seq
@@ -344,7 +358,7 @@ func (w *zecWallet) listPage(pinned backend, after uint64) (done bool, top uint6
 		}
 		failed = failed || outcomes[i] == reconcileFailed
 	}
-	if err := w.advanceWatermark(top); err != nil {
+	if err := w.advanceWatermark(account.ID, top); err != nil {
 		return false, 0, false, be, err
 	}
 	return len(listing.Records) < historyPage, top, failed, be, nil
@@ -373,7 +387,7 @@ func (w *zecWallet) listAfterWatermark(be backend, accountID string) error {
 				p.open[r.TxID] = struct{}{}
 			}
 		}
-		if err := w.advanceWatermark(top); err != nil {
+		if err := w.advanceWatermark(accountID, top); err != nil {
 			return err
 		}
 		if len(listing.Records) < historyPage {
@@ -437,8 +451,12 @@ func (w *zecWallet) recordSent(be backend, accountID, txid string) {
 	}
 	p.open[txid] = struct{}{}
 	r, tip, err := be.Transaction(accountID, txid)
-	if err != nil || r == nil {
+	if err != nil {
 		w.log.Errorf("Reading sent transaction %s for the history: %v", txid, err)
+		return
+	}
+	if r == nil {
+		w.log.Errorf("Sent transaction %s is not in the wallet database", txid)
 		return
 	}
 	w.reconcileAll(be, accountID, []zeclib.TxRecord{*r}, tip, be.SyncStatus().State == zeclib.SyncSynced)

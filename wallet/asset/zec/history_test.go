@@ -5,6 +5,7 @@ package zec
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
@@ -15,7 +16,9 @@ import (
 	"github.com/bisoncraft/caribou/wallet/txdb"
 )
 
-// openTxEnv is a txEnv whose wallet is open and synced at tip.
+// openTxEnv is a txEnv whose wallet is open and synced at tip, with the
+// context of a connection that runs no worker: tests drive the projection
+// themselves.
 func openTxEnv(t *testing.T, tip uint32) *txEnv {
 	t.Helper()
 	e := newTxEnv(t)
@@ -23,6 +26,8 @@ func openTxEnv(t *testing.T, tip uint32) *txEnv {
 		t.Fatal(err)
 	}
 	e.setStatus(zeclib.SyncSynced, tip)
+	ctx := t.Context()
+	e.w.connCtx.Store(&ctx)
 	return e
 }
 
@@ -140,6 +145,81 @@ func TestRowsAfterTheWatermark(t *testing.T) {
 	e.project(projectStatus)
 	if e.stored(txid(3)) == nil {
 		t.Fatal("the full listing after a catch-up did not find the late row")
+	}
+}
+
+// A database made again starts from no watermark: a final row it links to
+// the account after the first listing is found on a change, although its
+// Seq is below the watermark of the database it replaced.
+func TestWatermarkOfARecreatedDatabase(t *testing.T) {
+	e := openTxEnv(t, 1_000)
+	for i := 1; i <= 3; i++ {
+		e.c.put(receive(txid(i), uint64(i), 900))
+	}
+	e.project(projectStart)
+	if e.w.proj.watermark != 3 {
+		t.Fatalf("watermark %d", e.w.proj.watermark)
+	}
+
+	// The database is replaced: its account has a new ID and no rows yet.
+	e.w.Close()
+	e.o.latest().set(func(b *fakeBackend) { b.accounts[0].ID = "acct-recreated" })
+	e.c.mtx.Lock()
+	e.c.records, e.c.nextSeq = make(map[string]*zeclib.TxRecord), 0
+	e.c.mtx.Unlock()
+	e.w = e.newTxInstance()
+	if err := e.w.OpenWithPW(t.Context(), testPW); err != nil {
+		t.Fatal(err)
+	}
+	e.setStatus(zeclib.SyncSynced, 1_000)
+	e.project(projectStart)
+	if e.w.proj.watermark != 0 {
+		t.Fatalf("the new database starts at watermark %d", e.w.proj.watermark)
+	}
+	e.c.put(receive(txid(4), 4, 900))
+	e.project(projectChange)
+	if wt := e.stored(txid(4)); wt == nil || !wt.Confirmed {
+		t.Fatalf("a final row of the new database: %+v", wt)
+	}
+
+	// Each database keeps its own watermark.
+	if raw, err := e.ntx.Table(projectionTable); err != nil {
+		t.Fatal(err)
+	} else if v, err := raw.Get(watermarkKey("acct-0")); err != nil || binary.BigEndian.Uint64(v) != 3 {
+		t.Errorf("the watermark of the first database: %x, %v", v, err)
+	}
+}
+
+// The watermark follows the account of the open database on one instance: an
+// instance opened again on a database made anew does not keep the watermark
+// it loaded for the database before.
+func TestWatermarkFollowsTheAccountOnOneInstance(t *testing.T) {
+	e := openTxEnv(t, 1_000)
+	for i := 1; i <= 3; i++ {
+		e.c.put(receive(txid(i), uint64(i), 900))
+	}
+	e.project(projectStart)
+	if e.w.proj.watermark != 3 || e.w.proj.loadedFor != "acct-0" {
+		t.Fatalf("watermark %d of %q", e.w.proj.watermark, e.w.proj.loadedFor)
+	}
+
+	e.w.Close()
+	e.o.latest().set(func(b *fakeBackend) { b.accounts[0].ID = "acct-recreated" })
+	e.c.mtx.Lock()
+	e.c.records, e.c.nextSeq = make(map[string]*zeclib.TxRecord), 0
+	e.c.mtx.Unlock()
+	if err := e.w.OpenWithPW(t.Context(), testPW); err != nil {
+		t.Fatal(err)
+	}
+	e.setStatus(zeclib.SyncSynced, 1_000)
+	e.project(projectStart)
+	if e.w.proj.watermark != 0 || e.w.proj.loadedFor != "acct-recreated" {
+		t.Fatalf("after reopening: watermark %d of %q", e.w.proj.watermark, e.w.proj.loadedFor)
+	}
+	e.c.put(receive(txid(4), 4, 900))
+	e.project(projectChange)
+	if wt := e.stored(txid(4)); wt == nil || !wt.Confirmed {
+		t.Fatalf("a final row of the new database: %+v", wt)
 	}
 }
 

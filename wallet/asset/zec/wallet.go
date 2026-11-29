@@ -95,9 +95,8 @@ type zecWallet struct {
 	closed chan struct{}
 
 	// connMtx serializes Connect. connCtx holds the context of the running
-	// connection, which calls core gives no context use; it is atomic so
-	// that a call holding beMtx reads it without connMtx.
-	// of the running connection, which calls core gives no context use.
+	// connection, which the calls core gives no context use; it is atomic
+	// so that a call holding beMtx reads it without connMtx.
 	connMtx sync.Mutex
 	connCtx atomic.Pointer[context.Context]
 

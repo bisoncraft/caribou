@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/bisoncraft/caribou/util"
@@ -73,7 +72,11 @@ func (d *Driver) Create(ctx context.Context, p *asset.CreateWalletParams) (err e
 		}
 		return err
 	}
-	dbPath := filepath.Join(p.DataDir, dbFileName)
+	// The path the wallet opens, so that both name the database alike.
+	dbPath, err := databasePath(p.DataDir)
+	if err != nil {
+		return err
+	}
 	for _, suffix := range []string{"", "-journal", "-wal", "-shm"} {
 		if err := os.Remove(dbPath + suffix); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("removing what an earlier attempt left: %w", err)
