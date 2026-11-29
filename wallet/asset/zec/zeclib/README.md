@@ -227,13 +227,21 @@ Limits:
 ### Sending
 
 `EstimateTransfer` and `Send` pay one recipient. A unified address is paid at
-its Orchard receiver, which lands in the Ironwood pool, and otherwise at its
-transparent receiver; a Sapling address, a TEX address and a unified address
-with neither receiver are refused. The expiry of a unified address is
-honored whichever receiver is paid. A payment spends the account's
-transparent outputs first, other than coinbase outputs, and Ironwood notes
-for the rest, and its change goes to the Ironwood pool. `EstimateSendMax`
-and `SendMax` send everything one transaction can take, with no change.
+its Orchard receiver, which lands in the Ironwood pool. A unified address
+without one is paid at its transparent receiver only if it has no other
+receiver: the wallet makes no Sapling outputs, a receiver of a kind it does
+not know can be a shielded one, and paying the transparent receiver of an
+address that offers a shielded one would make public what the recipient
+asked to keep shielded. Such an address is refused
+with an error that names the address of its transparent receiver alone,
+which can be paid knowingly. A Sapling address, a TEX address and a unified
+address with no receiver the wallet pays are refused too. The expiry of a
+unified address is honored whichever receiver is paid. A payment spends the
+account's transparent outputs first, other than coinbase outputs, and
+Ironwood notes for the rest, and its change goes to the Ironwood pool.
+Change below the marginal fee of 5,000 zatoshis is refused with
+`*DustChangeError`. `EstimateSendMax` and `SendMax` send everything one
+transaction can take, with no change.
 
 Each send is checked before it is built: one transaction, nothing in the
 Sapling or Orchard pool, no more than 165 Ironwood actions (half of what
@@ -246,6 +254,19 @@ returns: its inputs count as spent until it is mined or expires. A
 transaction the server does not know is broadcast again by the sync loop,
 with a delay that doubles with each check, until it is mined or expires. A
 failed broadcast is never answered by creating a second transaction.
+
+The wallet database frees the inputs of a created transaction once the chain
+tip it was told passes the transaction's expiry, and the tip is told before
+the blocks up to it are scanned. A send is therefore refused with
+`ErrNotSynced` while a created transaction has passed its expiry at the tip
+and its fate is not known: the blocks through its expiry are not all
+scanned, or, for a transaction a scan cannot see, its status request is
+still open. A transaction leaves the rebroadcast inventory once the greatest
+scanned height reaches its expiry and it is not recorded as mined, not on
+the tip alone. The greatest scanned height does not prove that every lower
+block was scanned, and while the scan lags the real chain a transaction
+already past its expiry stays listed and can be sent again, which nodes
+refuse.
 
 ### History
 
@@ -400,9 +421,12 @@ The lists are brought up to date before each release, which
   `Config.Dialer` routes the connection through a proxy. A wallet that has
   moved from one public server to the next has told both.
 - **Seeds are not stored.** Account creation derives viewing keys from the
-  seed and keeps only those. The Rust side erases its copy of the seed. The
-  temporary copy that the bindings make to pass it is freed without being
-  erased.
+  seed and keeps only those. Every call that takes a seed passes it to the
+  Rust side, which erases the copy it works with. The copies made on the way
+  are not erased: the generated Go bindings leave two in memory that the
+  garbage collector frees (a `bytes.Buffer` and the result of `io.ReadAll`),
+  and the Rust side frees the buffer it receives without zeroing it
+  (uniffi_core 0.31.2, `try_lift_from_rust_buffer`).
 
 ## Building
 

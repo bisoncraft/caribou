@@ -316,9 +316,10 @@ func TestHarnessSendUnifiedAndTransparent(t *testing.T) {
 	}
 }
 
-// TestHarnessSendUnifiedWithoutOrchard pays a unified address that has a
-// Sapling and a transparent receiver and no Orchard receiver. The payment
-// goes to the transparent receiver.
+// TestHarnessSendUnifiedWithoutOrchard tries a unified address that has a
+// Sapling and a transparent receiver and no Orchard receiver. The wallet
+// refuses it and names the transparent receiver, and a payment to that
+// receiver goes there.
 func TestHarnessSendUnifiedWithoutOrchard(t *testing.T) {
 	sw := newSendWallet(t, "sender")
 	sw.connect()
@@ -335,14 +336,21 @@ func TestHarnessSendUnifiedWithoutOrchard(t *testing.T) {
 	if err != nil || receiver == "" {
 		t.Fatalf("the transparent receiver of %s: %q, %v", ua, receiver, err)
 	}
-	est, err := sw.w.EstimateTransfer(sw.account.ID, ua, 2_000_000, nil)
+	_, err = sw.w.EstimateTransfer(sw.account.ID, ua, 2_000_000, nil)
+	if !errors.Is(err, ErrUnsupportedRecipient) || !strings.HasSuffix(err.Error(), receiver) {
+		t.Fatalf("the unified address without an Orchard receiver: %v", err)
+	}
+	if _, err := sw.w.Send(context.Background(), sw.account.ID, sw.seed, ua, 2_000_000, nil, 1_000_000); !errors.Is(err, ErrUnsupportedRecipient) {
+		t.Fatalf("a send to the unified address without an Orchard receiver: %v", err)
+	}
+	est, err := sw.w.EstimateTransfer(sw.account.ID, receiver, 2_000_000, nil)
 	if err != nil || est.PaidPool != PaidTransparent || est.PaidAddress != receiver {
 		t.Fatalf("estimate: %+v, %v", est, err)
 	}
-	if _, err := sw.w.EstimateTransfer(sw.account.ID, ua, 2_000_000, []byte("memo")); !errors.Is(err, ErrMemoNotAllowed) {
+	if _, err := sw.w.EstimateTransfer(sw.account.ID, receiver, 2_000_000, []byte("memo")); !errors.Is(err, ErrMemoNotAllowed) {
 		t.Errorf("a memo for the transparent receiver: %v", err)
 	}
-	res := sw.send(ua, 2_000_000)
+	res := sw.send(receiver, 2_000_000)
 	if res.PaidPool != PaidTransparent || res.PaidAddress != receiver || res.BroadcastErr != nil {
 		t.Errorf("send: %+v", res)
 	}
@@ -449,8 +457,8 @@ func TestHarnessSendMinedAgainAfterReorg(t *testing.T) {
 }
 
 // TestHarnessSendExpires sends a transaction that never reaches the node.
-// Once the chain passes its expiry height the wallet stops listing it and
-// its inputs are spendable again.
+// Once the chain passes its expiry height its inputs are spendable again, and
+// once the wallet has scanned the block at that height it stops listing it.
 func TestHarnessSendExpires(t *testing.T) {
 	sw := newSendWallet(t, "sender")
 	bystander := newSendWallet(t, "bystander")
@@ -483,12 +491,17 @@ func TestHarnessSendExpires(t *testing.T) {
 	if v := sw.spendable(); v.Ironwood != 0 {
 		t.Errorf("the input is spendable before the expiry: %+v", v)
 	}
-	// With the tip at the expiry height, no block can hold it: it leaves
-	// the inventory and its input is spendable again.
+	// With the tip at the expiry height, no block can hold it: its input is
+	// spendable again, and once the block at that height is scanned it
+	// leaves the inventory and a send may spend the input.
 	harnessMine(t, 1)
 	sw.waitSpendable("the input released", func(v SpendableValue) bool { return v.Ironwood == 100_000_000 })
+	sw.waitSynced(expiry)
 	if inv, _ := sw.w.be.rebroadcastInventory(); len(inv) != 0 {
-		t.Errorf("listed with the tip at its expiry height: %d", len(inv))
+		t.Errorf("listed with its expiry block scanned: %d", len(inv))
+	}
+	if _, err := sw.w.EstimateTransfer(sw.account.ID, bystander.address(), 1_000_000, nil); err != nil {
+		t.Errorf("a payment from the released input: %v", err)
 	}
 	if _, ok := harnessTx(t, res.TxIDs[0]); ok {
 		t.Errorf("the node has the blocked transaction")

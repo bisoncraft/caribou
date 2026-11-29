@@ -29,7 +29,12 @@ use zcash_primitives::transaction::fees::{
     FeeRule,
     transparent::{InputSize, InputView},
 };
-use zcash_protocol::{PoolType, consensus::BlockHeight, memo::MemoBytes, value::Zatoshis};
+use zcash_protocol::{
+    PoolType,
+    consensus::{BlockHeight, NetworkUpgrade, Parameters},
+    memo::MemoBytes,
+    value::Zatoshis,
+};
 use zip321::{Payment, TransactionRequest};
 
 use super::{
@@ -53,6 +58,12 @@ pub(crate) const TRANSPARENT_INPUT_CAP: usize = 1_333;
 
 /// Spendable funds that one send max transaction could not take, because of
 /// the limits on its inputs. Another transaction can send them now.
+///
+/// It counts only inputs a send could select and the transaction did not
+/// take. Funds no send selects are not in it: Ironwood notes and transparent
+/// outputs of 5,000 zatoshis or less, which cost at least their value to
+/// spend, and transparent coinbase outputs. After a send max that leaves
+/// nothing behind, the account's balance can therefore still be above zero.
 #[derive(Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct LeftBehind {
     /// The number and value, in zatoshis, of the spendable transparent
@@ -165,18 +176,22 @@ impl Wallet {
         min_confirmations: Option<u32>,
     ) -> Result<Built, WalletError> {
         let policy = confirmations_policy(min_confirmations)?;
+        self.check_created_settled(db)?;
         let eligible =
             eligible_inputs(db, uuid, policy)?.ok_or_else(|| WalletError::NotSynced {
                 message: "the wallet has no chain tip or no scanned anchor".into(),
             })?;
         let target = BlockHeight::from(eligible.target);
-        let version = ironwood_bundle_version(&self.params, target)?;
         let pays_ironwood = recipient.pool == PaidPool::Ironwood;
+        // The Ironwood bundle version is asked for only by a transaction
+        // with an Ironwood bundle: a transparent-only send max does not need
+        // NU6.3 to be active, as a send with the same inputs does not.
         let ironwood_actions = |spends: usize| -> Result<usize, WalletError> {
             if spends == 0 && !pays_ironwood {
                 // No Ironwood bundle at all.
                 return Ok(0);
             }
+            let version = ironwood_bundle_version(&self.params, target)?;
             orchard::builder::BundleType::DEFAULT
                 .num_actions(version.default_flags(), spends, usize::from(pays_ironwood))
                 .map_err(|e| WalletError::Send {
@@ -264,8 +279,7 @@ impl Wallet {
             eligible.target,
             policy,
             false,
-            // Checked above by ironwood_bundle_version.
-            true,
+            self.params.is_nu_active(NetworkUpgrade::Nu6_3, target),
         )
         .map_err(|e| WalletError::Send {
             message: format!("the proposal: {e}"),
@@ -345,7 +359,9 @@ impl Wallet {
     /// It fails with [`WalletError::InsufficientFunds`] when the inputs do
     /// not cover the fee and a payment of at least one zatoshi, or for a
     /// transparent recipient the smallest output nodes relay. The other
-    /// arguments, the checks and the errors are those of `send`.
+    /// arguments, the checks and the errors are those of `send`, and the
+    /// seed is handled as there: only the copy this call works with is
+    /// erased.
     #[allow(clippy::too_many_arguments)]
     pub fn send_max(
         &self,
@@ -433,15 +449,29 @@ mod tests {
     }
 
     fn funded(values: &[u64]) -> Funded {
+        funded_from(100, values)
+    }
+
+    /// [`funded`] with the account's birthday at `birthday`.
+    fn funded_from(birthday: u32, values: &[u64]) -> Funded {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wallet.sqlite");
         let w = Wallet::open(path.to_str().unwrap().to_owned(), regtest(), None).unwrap();
         let account = w
-            .create_account("test".into(), SEED.to_vec(), tree_state(99, 0), None, None)
+            .create_account(
+                "test".into(),
+                SEED.to_vec(),
+                tree_state(birthday - 1, 0),
+                None,
+                None,
+            )
             .unwrap();
         w.update_chain_tip(TIP).unwrap();
-        w.scan_blocks(tree_state(99, 0), encoded_blocks(100..TIP + 1, 0))
-            .unwrap();
+        w.scan_blocks(
+            tree_state(birthday - 1, 0),
+            encoded_blocks(birthday..TIP + 1, 0),
+        )
+        .unwrap();
         let address = w
             .transparent_receivers(account.uuid.clone())
             .unwrap()
@@ -750,10 +780,14 @@ mod tests {
             panic!("ALPHA_UA is not a unified address");
         };
         let t: TransparentAddress = *alpha.transparent().unwrap();
-        let expired =
-            UnifiedAddress::from_receivers(None, alpha.sapling().copied(), Some(t), None, Some(1))
-                .unwrap()
-                .encode(&params);
+        // The address of the transparent receiver alone, with an expiry time
+        // in the past.
+        let full =
+            UnifiedAddress::from_receivers(alpha.orchard().copied(), None, Some(t), None, Some(1))
+                .unwrap();
+        let expired = crate::recipient::transparent_fallback(&params, &full, &t)
+            .unwrap()
+            .encode();
 
         let send = |address: &str, amount, max_fee| {
             f.w.send(
@@ -927,5 +961,401 @@ mod tests {
             assert_eq!((est.amount, est.fee), (amount, fee), "{path}");
             assert_eq!(est.left_behind, LeftBehind::default(), "{path}");
         }
+    }
+
+    fn is_not_synced<T: std::fmt::Debug>(r: Result<T, WalletError>) -> bool {
+        matches!(r, Err(WalletError::NotSynced { .. }))
+    }
+
+    /// The expiry height of the created transaction `raw`.
+    fn expiry_of(raw: &[u8]) -> u32 {
+        u32::from(decode(raw).expiry_height())
+    }
+
+    /// A created transaction the scan cannot see (transparent inputs to a
+    /// transparent recipient, no change) holds its inputs past its expiry at
+    /// the tip until its status request is settled: the blocks through its
+    /// expiry are scanned, and the server reports it unmined at the tip.
+    #[test]
+    fn an_unseen_created_transaction_holds_its_inputs_until_settled() {
+        let f = funded(&[100_000]);
+        let res =
+            f.w.send_max(
+                f.uuid(),
+                SEED.to_vec(),
+                ALPHA_TRANSPARENT.into(),
+                None,
+                1_000_000,
+                None,
+                None,
+            )
+            .unwrap();
+        let created = &res.result.transactions[0];
+        let expiry = expiry_of(created.raw.as_ref().unwrap());
+        assert!(
+            f.w.transaction_data_requests().unwrap().iter().any(
+                |r| matches!(r, crate::types::TransactionDataRequest::GetStatus { txid } if *txid == created.txid)
+            ),
+            "the transaction has no status request"
+        );
+        let estimates = |f: &Funded| {
+            (
+                f.w.estimate_send_max(f.uuid(), ALPHA_TRANSPARENT.into(), None, None),
+                f.w.estimate_transfer(f.uuid(), ALPHA_TRANSPARENT.into(), 20_000, None, None),
+            )
+        };
+
+        // Before its expiry the inputs are held as spent: no funds.
+        f.w.update_chain_tip(expiry - 1).unwrap();
+        let (max, transfer) = estimates(&f);
+        assert!(
+            matches!(max, Err(WalletError::InsufficientFunds { .. })),
+            "{max:?}"
+        );
+        assert!(
+            matches!(transfer, Err(WalletError::InsufficientFunds { .. })),
+            "{transfer:?}"
+        );
+
+        // At a tip at its expiry the library releases the inputs, and the
+        // wallet refuses to spend them while the fate is open.
+        f.w.update_chain_tip(expiry).unwrap();
+        let (max, transfer) = estimates(&f);
+        assert!(is_not_synced(max) && is_not_synced(transfer));
+        assert!(is_not_synced(f.w.send_max(
+            f.uuid(),
+            SEED.to_vec(),
+            ALPHA_TRANSPARENT.into(),
+            None,
+            1_000_000,
+            None,
+            None,
+        )));
+        assert!(is_not_synced(f.w.send(
+            f.uuid(),
+            SEED.to_vec(),
+            ALPHA_TRANSPARENT.into(),
+            20_000,
+            None,
+            1_000_000,
+            None,
+        )));
+
+        // The blocks through the expiry are scanned; the status request is
+        // still open.
+        f.w.scan_blocks(tree_state(TIP, 0), encoded_blocks(TIP + 1..expiry + 1, 0))
+            .unwrap();
+        let (max, transfer) = estimates(&f);
+        assert!(is_not_synced(max) && is_not_synced(transfer));
+
+        // The server reports it unmined at the tip: it expired, and its
+        // inputs can be spent again.
+        f.w.set_transaction_status(
+            created.txid.clone(),
+            crate::types::TransactionStatus::TxidNotRecognized,
+        )
+        .unwrap();
+        let est =
+            f.w.estimate_send_max(f.uuid(), ALPHA_TRANSPARENT.into(), None, None)
+                .unwrap();
+        assert_eq!(est.amount + est.fee, 100_000);
+        f.w.estimate_transfer(f.uuid(), ALPHA_TRANSPARENT.into(), 20_000, None, None)
+            .unwrap();
+    }
+
+    /// A created transaction the scan can see (it has Ironwood change) holds
+    /// its inputs past its expiry at the tip until the blocks through its
+    /// expiry are scanned.
+    #[test]
+    fn a_seen_created_transaction_holds_its_inputs_until_scanned() {
+        let f = funded(&[100_000]);
+        let res =
+            f.w.send(
+                f.uuid(),
+                SEED.to_vec(),
+                ALPHA_TRANSPARENT.into(),
+                20_000,
+                None,
+                1_000_000,
+                None,
+            )
+            .unwrap();
+        let created = &res.transactions[0];
+        let expiry = expiry_of(created.raw.as_ref().unwrap());
+        assert!(
+            !f.w.transaction_data_requests().unwrap().iter().any(
+                |r| matches!(r, crate::types::TransactionDataRequest::GetStatus { txid } if *txid == created.txid)
+            ),
+            "a transaction the scan can see has a status request"
+        );
+        let transfer = |f: &Funded| {
+            f.w.estimate_transfer(f.uuid(), ALPHA_TRANSPARENT.into(), 20_000, None, None)
+        };
+        f.w.update_chain_tip(expiry).unwrap();
+        assert!(is_not_synced(transfer(&f)));
+        f.w.scan_blocks(tree_state(TIP, 0), encoded_blocks(TIP + 1..expiry, 0))
+            .unwrap();
+        assert!(is_not_synced(transfer(&f)));
+        f.w.scan_blocks(
+            tree_state(expiry - 1, 0),
+            encoded_blocks(expiry..expiry + 1, 0),
+        )
+        .unwrap();
+        transfer(&f).unwrap();
+    }
+
+    /// Without a created transaction past its expiry, a tip ahead of the
+    /// scanned height refuses nothing.
+    #[test]
+    fn a_tip_ahead_of_the_scan_alone_refuses_nothing() {
+        let f = funded(&[100_000]);
+        f.w.update_chain_tip(TIP + 50).unwrap();
+        f.w.estimate_transfer(f.uuid(), ALPHA_TRANSPARENT.into(), 20_000, None, None)
+            .unwrap();
+        f.w.estimate_send_max(f.uuid(), ALPHA_TRANSPARENT.into(), None, None)
+            .unwrap();
+    }
+
+    /// Change below the marginal fee fails as dust change, not as
+    /// insufficient funds, for a send and its estimate, and creates nothing.
+    /// Funds that do not cover the payment still fail as insufficient.
+    #[test]
+    fn dust_change_has_an_error_of_its_own() {
+        let f = funded(&[100_000]);
+        let fee =
+            f.w.estimate_transfer(f.uuid(), ALPHA_TRANSPARENT.into(), 20_000, None, None)
+                .unwrap()
+                .fee;
+        let amount = 100_000 - fee - 1_000;
+        let est =
+            f.w.estimate_transfer(f.uuid(), ALPHA_TRANSPARENT.into(), amount, None, None)
+                .unwrap_err();
+        assert!(
+            matches!(
+                est,
+                WalletError::DustChange {
+                    change: 1_000,
+                    threshold: 5_000
+                }
+            ),
+            "{est:?}"
+        );
+        let sent =
+            f.w.send(
+                f.uuid(),
+                SEED.to_vec(),
+                ALPHA_TRANSPARENT.into(),
+                amount,
+                None,
+                1_000_000,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(sent, WalletError::DustChange { .. }), "{sent:?}");
+        f.assert_untouched(100_000);
+
+        // No change at all is not dust.
+        f.w.estimate_transfer(
+            f.uuid(),
+            ALPHA_TRANSPARENT.into(),
+            100_000 - fee,
+            None,
+            None,
+        )
+        .unwrap();
+        // Change of the threshold is not dust.
+        f.w.estimate_transfer(
+            f.uuid(),
+            ALPHA_TRANSPARENT.into(),
+            100_000 - fee - 5_000,
+            None,
+            None,
+        )
+        .unwrap();
+        let short =
+            f.w.estimate_transfer(f.uuid(), ALPHA_TRANSPARENT.into(), 100_000, None, None)
+                .unwrap_err();
+        assert!(
+            matches!(short, WalletError::InsufficientFunds { .. }),
+            "{short:?}"
+        );
+    }
+
+    /// A created transaction the scan cannot see, settled as unmined at a tip
+    /// at its expiry, is rewound below its expiry: its status request is
+    /// armed again, and sends are refused once the tip passes the expiry
+    /// again until a fresh report settles it, unmined in one run and mined in
+    /// the other.
+    #[test]
+    fn a_rewind_below_the_expiry_reopens_a_settled_transaction() {
+        for mined in [false, true] {
+            let f = funded(&[100_000]);
+            let res =
+                f.w.send_max(
+                    f.uuid(),
+                    SEED.to_vec(),
+                    ALPHA_TRANSPARENT.into(),
+                    None,
+                    1_000_000,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let created = &res.result.transactions[0];
+            let txid = created.txid.clone();
+            let expiry = expiry_of(created.raw.as_ref().unwrap());
+            let has_request = |f: &Funded| {
+                f.w.transaction_data_requests().unwrap().iter().any(
+                    |r| matches!(r, crate::types::TransactionDataRequest::GetStatus { txid: t } if *t == txid),
+                )
+            };
+            let transfer = |f: &Funded| {
+                f.w.estimate_transfer(f.uuid(), ALPHA_TRANSPARENT.into(), 20_000, None, None)
+            };
+
+            // Settled unmined at a tip at its expiry: the request is closed
+            // and the input is free.
+            f.w.update_chain_tip(expiry).unwrap();
+            f.w.scan_blocks(tree_state(TIP, 0), encoded_blocks(TIP + 1..expiry + 1, 0))
+                .unwrap();
+            f.w.set_transaction_status(
+                txid.clone(),
+                crate::types::TransactionStatus::TxidNotRecognized,
+            )
+            .unwrap();
+            assert!(!has_request(&f));
+            transfer(&f).unwrap();
+
+            // A rewind below the expiry: the request is armed again, and the
+            // transaction can be mined, so its input is held.
+            let rewound = f.w.rewind_to_height(expiry - 5).unwrap();
+            assert!(rewound > TIP && rewound < expiry, "rewound to {rewound}");
+            assert!(has_request(&f), "the status request was not armed again");
+            assert!(
+                matches!(transfer(&f), Err(WalletError::InsufficientFunds { .. })),
+                "{:?}",
+                transfer(&f)
+            );
+
+            // The tip passes the expiry again, and the blocks through it are
+            // scanned; with the fresh report missing, sends are refused.
+            f.w.update_chain_tip(expiry).unwrap();
+            assert!(is_not_synced(transfer(&f)));
+            f.w.scan_blocks(
+                tree_state(rewound, 0),
+                encoded_blocks(rewound + 1..expiry + 1, 0),
+            )
+            .unwrap();
+            assert!(is_not_synced(transfer(&f)));
+
+            if mined {
+                // Mined on the new branch: its input stays spent.
+                f.w.set_transaction_status(
+                    txid.clone(),
+                    crate::types::TransactionStatus::Mined { height: expiry - 1 },
+                )
+                .unwrap();
+                assert!(
+                    matches!(transfer(&f), Err(WalletError::InsufficientFunds { .. })),
+                    "{:?}",
+                    transfer(&f)
+                );
+            } else {
+                f.w.set_transaction_status(
+                    txid.clone(),
+                    crate::types::TransactionStatus::TxidNotRecognized,
+                )
+                .unwrap();
+                assert!(!has_request(&f));
+                transfer(&f).unwrap();
+            }
+        }
+    }
+
+    /// The earliest rewind of an account born at height 1, the first block
+    /// that can hold Ironwood funds on regtest, still leaves a chain tip, so
+    /// the observation is reopened. zcash_client_sqlite truncates only to a
+    /// scanned block that every pool's tree can truncate to
+    /// (`select_truncation_height`, wallet.rs:4208-4240): here the first
+    /// checkpoint of the anchor grid, 36, and never below the birthday. The
+    /// scan range holding that block is kept, with its end at the block plus
+    /// one (`trim_scan_queue_to`, wallet.rs:5062-5079), so the chain tip is
+    /// the truncation height and the scan queue is never emptied. Below the
+    /// first grid checkpoint the rewind is refused; the library names 0, the
+    /// checkpoint account creation made, as safe, although no scanned block
+    /// is there and a rewind to it is refused too.
+    #[test]
+    fn the_earliest_rewind_keeps_a_chain_tip() {
+        let f = funded_from(1, &[100_000]);
+        let res =
+            f.w.send_max(
+                f.uuid(),
+                SEED.to_vec(),
+                ALPHA_TRANSPARENT.into(),
+                None,
+                1_000_000,
+                None,
+                None,
+            )
+            .unwrap();
+        let created = &res.result.transactions[0];
+        let txid = created.txid.clone();
+        let expiry = expiry_of(created.raw.as_ref().unwrap());
+        f.w.update_chain_tip(expiry).unwrap();
+        f.w.scan_blocks(tree_state(TIP, 0), encoded_blocks(TIP + 1..expiry + 1, 0))
+            .unwrap();
+        f.w.set_transaction_status(
+            txid.clone(),
+            crate::types::TransactionStatus::TxidNotRecognized,
+        )
+        .unwrap();
+        let has_request = |f: &Funded| {
+            f.w.transaction_data_requests().unwrap().iter().any(
+                |r| matches!(r, crate::types::TransactionDataRequest::GetStatus { txid: t } if *t == txid),
+            )
+        };
+        assert!(!has_request(&f));
+
+        for below in [0, 1, 35] {
+            assert!(
+                matches!(
+                    f.w.rewind_to_height(below),
+                    Err(WalletError::RewindInvalid { .. })
+                ),
+                "a rewind to {below}"
+            );
+        }
+        assert!(!has_request(&f), "a refused rewind changed the observation");
+        let rewound = f.w.rewind_to_height(50).unwrap();
+        assert_eq!(rewound, 36);
+        assert_eq!(f.w.chain_tip_height().unwrap(), Some(rewound));
+        assert!(has_request(&f), "the status request was not armed again");
+
+        // Past the expiry again, sends wait for a fresh report.
+        f.w.update_chain_tip(expiry).unwrap();
+        f.w.scan_blocks(
+            tree_state(rewound, 0),
+            encoded_blocks(rewound + 1..expiry + 1, 0),
+        )
+        .unwrap();
+        let transfer = |f: &Funded| {
+            f.w.estimate_transfer(f.uuid(), ALPHA_TRANSPARENT.into(), 20_000, None, None)
+        };
+        assert!(is_not_synced(transfer(&f)));
+        f.w.set_transaction_status(txid, crate::types::TransactionStatus::TxidNotRecognized)
+            .unwrap();
+        // The rewind unmined the funding output at 110; the next query for
+        // unspent outputs records it again, as here.
+        let mut funding = [0u8; 32];
+        funding[0] = 1;
+        f.w.put_utxo(Utxo {
+            txid: funding.to_vec(),
+            index: 0,
+            script: f.script.clone(),
+            value_zat: 100_000,
+            height: 110,
+        })
+        .unwrap();
+        transfer(&f).unwrap();
     }
 }

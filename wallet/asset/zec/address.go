@@ -302,9 +302,11 @@ func (w *zecWallet) decodeAddress(address string) (*zeclib.ParsedAddress, error)
 	return p, err
 }
 
-// errNotPayable is the error of an address none of whose receivers the wallet
-// can pay: a Sapling or TEX address, or a unified address with no Orchard and
-// no transparent receiver.
+// errNotPayable is the error of an address the wallet does not pay: a Sapling
+// or TEX address, a unified address with a Sapling receiver or one of a kind
+// zeclib does not know and no Orchard one (whose reason names the address of
+// its transparent receiver alone), or a unified address with no receiver the
+// wallet pays.
 var errNotPayable = errors.New("not an address this wallet pays")
 
 // AddressReceivers lists the receivers of an address the wallet can pay. It
@@ -321,8 +323,12 @@ var errNotPayable = errors.New("not an address this wallet pays")
 // neither hands one out nor pays one. A transparent address is its own one
 // receiver. The receivers come shielded first, whatever the order of the
 // encoding. Preferred marks the receiver a payment from this wallet would go
-// to: Orchard when there is one, else transparent. The expiry is reported,
-// not checked: an expired address still lists its receivers.
+// to: Orchard when there is one, else transparent. A unified address with a
+// Sapling receiver, or one of a kind zeclib does not know, and no Orchard one
+// is refused as not payable, and the
+// error names the address of its transparent receiver alone, which lists as
+// that one receiver. The expiry is reported, not checked: an expired address
+// still lists its receivers.
 func (w *zecWallet) AddressReceivers(address string) (_ *asset.AddressReceivers, err error) {
 	defer func() { err = w.explain(err) }()
 	p, err := w.decodeAddress(address)

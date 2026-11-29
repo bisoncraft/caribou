@@ -49,8 +49,14 @@ var (
 	// do not cover a payment and its fee. The error is an
 	// *InsufficientFundsError, which carries the amounts.
 	ErrInsufficientFunds = errors.New("zeclib: insufficient funds")
+	// ErrDustChange is returned when the funds cover a payment and its fee
+	// but the change left over is below the smallest change output the
+	// wallet makes. The error is a *DustChangeError.
+	ErrDustChange = errors.New("zeclib: the change would be dust")
 	// ErrNotSynced is returned by a send or an estimate when the wallet has
-	// not scanned far enough to build a transaction. Syncing resolves it.
+	// not scanned far enough to build a transaction, or does not yet know
+	// whether a transaction it created and whose expiry has passed was
+	// mined. Syncing resolves it.
 	ErrNotSynced = errors.New("zeclib: the wallet is not synced far enough to send")
 	// ErrFeeTooHigh is returned when the fee of a payment exceeds the limit
 	// the caller set. Nothing is created. The error is a *FeeTooHighError.
@@ -65,7 +71,10 @@ var (
 	ErrTooLarge = errors.New("zeclib: the transaction would be too large")
 	// ErrUnsupportedRecipient is returned for a recipient the wallet cannot
 	// pay: an address of another network, a Sapling address, a TEX address,
-	// or a unified address without an Orchard or a transparent receiver.
+	// a unified address with a Sapling receiver, or a receiver of a kind the
+	// wallet does not know, and no Orchard one, whose message names the
+	// address of its transparent receiver alone, or a unified address with
+	// no receiver the wallet pays.
 	ErrUnsupportedRecipient = errors.New("zeclib: unsupported recipient")
 	// ErrAddressExpired is returned for a payment to a unified address that
 	// has expired, or that expires before the transaction would (ZIP 316).
@@ -150,6 +159,20 @@ func (e *AmountBelowMinimumError) Error() string {
 
 // Is makes the error match ErrAmountBelowMinimum.
 func (e *AmountBelowMinimumError) Is(target error) bool { return target == ErrAmountBelowMinimum }
+
+// DustChangeError reports a payment whose change, Change zatoshis, would be
+// below Threshold, the smallest change output the wallet makes. It matches
+// ErrDustChange.
+type DustChangeError struct {
+	Change, Threshold uint64
+}
+
+func (e *DustChangeError) Error() string {
+	return fmt.Sprintf("zeclib: the change of %d zatoshis would be below the smallest change of %d", e.Change, e.Threshold)
+}
+
+// Is makes the error match ErrDustChange.
+func (e *DustChangeError) Is(target error) bool { return target == ErrDustChange }
 
 // AmountChangedError reports a send max whose amount differs from the one
 // the caller expected, because the spendable inputs changed. It matches

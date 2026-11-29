@@ -105,9 +105,8 @@ type AccountParams struct {
 	// the seed. Only viewing keys are stored: the wallet keeps neither the
 	// seed nor a spending key.
 	//
-	// The seed is copied into the Rust backend, which erases its copy after
-	// use. The copy made in transit by the bindings is freed without being
-	// erased.
+	// The Rust backend erases the copy it works with. The copies made on
+	// the way are not erased (see Seeds in the package documentation).
 	Seed []byte
 	// Birthday is the height of the first block that can hold funds of the
 	// account. The wallet does not look at earlier blocks. Zero selects a
@@ -179,7 +178,8 @@ type Wallet struct {
 // exist, and brings it up to date with the current schema.
 //
 // seed is normally nil. It is needed only when a schema migration requires
-// it, in which case Open without it returns ErrSeedRequired.
+// it, in which case Open without it returns ErrSeedRequired. Copies of it
+// remain in memory as described under Seeds in the package documentation.
 //
 // Open does not contact the server. Close releases the database.
 func Open(cfg *Config, seed []byte) (*Wallet, error) {
@@ -500,7 +500,8 @@ func (w *Wallet) CreateAccountWithTreeState(p *AccountParams, treeState *walletr
 }
 
 // IsSeedRelevant reports whether seed is the seed of at least one account
-// that was derived in this wallet.
+// that was derived in this wallet. Copies of seed remain in memory as
+// described under Seeds in the package documentation.
 func (w *Wallet) IsSeedRelevant(seed []byte) (bool, error) {
 	return w.be.isSeedRelevant(seed)
 }

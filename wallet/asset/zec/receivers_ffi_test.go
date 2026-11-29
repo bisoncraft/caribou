@@ -94,7 +94,11 @@ func TestAddressReceiversOnRealAddresses(t *testing.T) {
 			t.Errorf("entry %d of an expiring address, %+v: %+v, %v", i, entry, p, err)
 		}
 	}
-	// A unified address with a transparent receiver alone is paid there.
+	// The transparent entry is that address of the transparent receiver
+	// alone, which a swap names, and it is paid there.
+	if expiring := ar.Receivers[1].Address; expiring != alphaTOnly {
+		t.Errorf("the transparent entry of the expiring address is %s, want %s", expiring, alphaTOnly)
+	}
 	ar, err = w.AddressReceivers(alphaTOnly)
 	if err != nil || len(ar.Receivers) != 1 || ar.Receivers[0].Kind != asset.ReceiverTransparent ||
 		!ar.Receivers[0].Preferred {

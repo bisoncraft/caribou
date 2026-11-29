@@ -18,13 +18,15 @@ const (
 	// estimated for. It allows for block times, which can run up to 90
 	// minutes ahead of the median of the blocks before them, and for chance
 	// soon after an anchor, where a share of the blocks since the anchor is
-	// only a few blocks. Taken with capAllowancePercent, and under a model
-	// of blocks arriving as a Poisson process at the target spacing, the
-	// cap lies at least 5.7 standard deviations below the expected height
-	// at the 25-second spacing, and at least 3.3 at the 75-second spacing,
-	// less than 4 from about 1,000 to 10,000 blocks after the anchor. The
-	// model is not the chain: a chain slower than its target is covered only
-	// as far as capAllowancePercent, and nothing here is a guarantee.
+	// only a few blocks. Within capSkew of an anchor the cap is the anchor
+	// itself, which the chain cannot be below. Past that, taken with
+	// capAllowancePercent and under a model of blocks arriving as a Poisson
+	// process at the target spacing, the cap lies at least 5.7 standard
+	// deviations below the expected height at the 25-second spacing, and at
+	// least 3.3 at the 75-second spacing, less than 4 from about 1,000 to
+	// 10,000 blocks after the anchor. The model is not the chain: a chain
+	// slower than its target is covered only as far as capAllowancePercent,
+	// and nothing here is a guarantee.
 	capSkew = 2 * time.Hour
 	// capAllowancePercent is the share of the blocks expected since an
 	// anchor that the cap leaves out, for a chain that runs slower than its

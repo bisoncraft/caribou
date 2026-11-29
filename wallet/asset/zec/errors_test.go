@@ -103,6 +103,13 @@ func TestUserFacingErrors(t *testing.T) {
 		is:   zeclib.ErrInsufficientFunds,
 		as:   new(*zeclib.InsufficientFundsError),
 	}, {
+		name: "Send: dust change",
+		run:  sendWith(&zeclib.DustChangeError{Change: 1_200, Threshold: 5_000}),
+		want: "the payment would leave 1200 zats of change, below the smallest change of 5000 zats; " +
+			"send a smaller amount, or the whole balance",
+		is: zeclib.ErrDustChange,
+		as: new(*zeclib.DustChangeError),
+	}, {
 		name: "Send: below the transparent minimum",
 		run:  sendWith(&zeclib.AmountBelowMinimumError{Minimum: 54}),
 		want: "the amount is below the smallest payment to a transparent address, 54 zats",

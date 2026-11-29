@@ -116,7 +116,8 @@ type backend interface {
 	// spendable returns the value of the inputs a send can select.
 	spendable(accountID string, minConfirmations uint32) (SpendableValue, error)
 	// rebroadcastInventory lists the transactions the wallet created that
-	// are neither mined nor expired as of the last chain tip, oldest first.
+	// are neither mined nor expired as of the greatest scanned height,
+	// oldest first.
 	rebroadcastInventory() ([]unminedTx, error)
 	// transactions lists the account's history after afterSeq, at most
 	// limit records, and transaction reads one record by its ID in wire

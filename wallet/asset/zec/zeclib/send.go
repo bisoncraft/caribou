@@ -91,7 +91,8 @@ type SendResult struct {
 	Fee uint64
 	// PaidAddress is the address the payment names, which the wallet stores
 	// as the recipient of the output: the address given to Send, or for a
-	// unified address without an Orchard receiver, its transparent receiver.
+	// unified address paid at its transparent receiver, the address of that
+	// receiver alone.
 	PaidAddress string
 	// PaidPool is the pool the payment lands in. Zero, which reads as
 	// unknown, means the backend reported a pool this package does not
@@ -114,6 +115,12 @@ type SendResult struct {
 
 // LeftBehind describes spendable funds that one send max transaction could
 // not take because of the limits on its inputs.
+//
+// It counts only inputs a send could select and the transaction did not
+// take. Funds no send selects are not in it: Ironwood notes and transparent
+// outputs of 5,000 zatoshis or less, which cost at least their value to
+// spend, and transparent coinbase outputs. After a send max that leaves
+// nothing behind, the account's balance can therefore still be above zero.
 type LeftBehind struct {
 	// TransparentCount and TransparentValue are the number and value, in
 	// zatoshis, of the spendable transparent outputs beyond the 1,333 one
@@ -171,24 +178,38 @@ func (w *Wallet) EstimateTransfer(accountID, address string, amount uint64, memo
 // payment to the server the wallet syncs with.
 //
 // A unified address is paid at its Orchard receiver, in the Ironwood pool, if
-// it has one, and otherwise at its transparent receiver. The payment spends
+// it has one. One without an Orchard receiver is paid at its transparent
+// receiver only if it has no other receiver: one that offers a Sapling
+// receiver, which the wallet does not pay, or a receiver of a kind the
+// wallet does not know fails with ErrUnsupportedRecipient, whose message
+// names the address of its transparent receiver alone. ParseAddress tells the cases apart. The payment spends
 // the account's Ironwood notes and its transparent outputs other than
 // coinbase outputs, transparent outputs first, and its change goes to the
 // Ironwood pool. Inputs need the confirmations of Config.MinConfirmations.
 // memo is the memo of the recipient's output, up to 512 bytes, and nil for
 // none. An empty non-nil memo is a memo: an empty one for a shielded
 // recipient, and ErrMemoNotAllowed for a transparent one. seed is the ZIP 32
-// seed of the account. Nothing is created if the fee would exceed maxFee.
+// seed of the account; copies of it remain in memory as described under
+// Seeds in the package documentation. Nothing is created if the fee would
+// exceed maxFee.
 //
 // One transaction spends at most 1,333 transparent outputs, the selector's
 // default cap. A payment that needs more fails with *InsufficientFundsError,
 // whose Available is what the capped selection holds, and a smaller payment
 // succeeds.
 //
+// A payment whose change would be below the marginal fee of 5,000 zatoshis
+// fails with *DustChangeError: a smaller amount, which leaves more change, or
+// a SendMax, which leaves none, can be made. ErrNotSynced is returned while a
+// transaction the wallet created has passed its expiry at the chain tip and
+// the wallet does not yet know whether it was mined, since its inputs could
+// otherwise be spent twice.
+//
 // Send returns an error only when nothing was created. The errors include
-// *InsufficientFundsError, *FeeTooHighError, *AmountBelowMinimumError,
-// ErrNotSynced, ErrTooLarge, ErrAddressExpired, ErrUnsupportedRecipient,
-// ErrMemoNotAllowed, ErrSeedMismatch and ErrDatabase. Once the payment is
+// *InsufficientFundsError, *DustChangeError, *FeeTooHighError,
+// *AmountBelowMinimumError, ErrNotSynced, ErrTooLarge, ErrAddressExpired,
+// ErrUnsupportedRecipient, ErrMemoNotAllowed, ErrSeedMismatch and
+// ErrDatabase. Once the payment is
 // created it is pending whatever the broadcast returns, and the outcome of
 // the broadcast is reported in SendResult.BroadcastErr. A transaction that
 // was not accepted is broadcast again by the sync loop of a connected wallet.

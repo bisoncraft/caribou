@@ -216,14 +216,15 @@ func planWithdrawAll(be backend, accountID, address string, held uint64, check b
 }
 
 // planWithdrawal plans a withdrawal of part of the balance, sent as value
-// less its fee. The fee depends on
-// the amount, so the amount is tried from a fee of the standard fee and
-// moved to the fee each estimate gives, until the two agree. An estimate
-// that the funds do not cover tells what it required; the required value
-// less the amount tried is a candidate for the next fee, never a fee
-// reported or passed on. If the rounds do not settle, the value less the
-// highest fee seen is sent, at the fee of its own estimate, so the debit is
-// at most the value.
+// less its fee. The fee depends on the amount, so the amount is tried from a
+// fee of the standard fee and moved to the fee each estimate gives, until the
+// two agree. An estimate that the funds do not cover tells what it required;
+// the required value less the amount tried is a candidate for the next fee,
+// never a fee reported or passed on. An estimate whose change would be dust
+// tells how far below the smallest change it is, and the fee tried plus that
+// shortfall is such a candidate too: it leaves the smallest change. If the
+// rounds do not settle, the value less the highest candidate seen is sent,
+// at the fee of its own estimate, so the debit is at most the value.
 func planWithdrawal(be backend, accountID, address string, value uint64) (*withdrawal, error) {
 	fee := uint64(standardActions * feeRate)
 	highest := fee
@@ -235,12 +236,22 @@ func planWithdrawal(be backend, accountID, address string, value uint64) (*withd
 		amount := value - fee
 		est, err := be.EstimateTransfer(accountID, address, amount, nil)
 		var funds *zeclib.InsufficientFundsError
-		if errors.As(err, &funds) {
+		var dust *zeclib.DustChangeError
+		switch {
+		case errors.As(err, &funds):
 			lastErr = err
 			candidate := funds.Required - min(funds.Required, amount)
 			if candidate <= fee {
 				return nil, err
 			}
+			fee, highest = candidate, max(highest, candidate)
+			continue
+		case errors.As(err, &dust):
+			lastErr = err
+			if dust.Change >= dust.Threshold {
+				return nil, err
+			}
+			candidate := fee + dust.Threshold - dust.Change
 			fee, highest = candidate, max(highest, candidate)
 			continue
 		}

@@ -492,7 +492,10 @@ func TestRebroadcastToleratesTheServer(t *testing.T) {
 	}
 }
 
-// A transaction is not sent again once the chain has passed its expiry.
+// A transaction is not sent again once the wallet has scanned the block at
+// its expiry height without finding it mined. A chain tip past the expiry
+// does not decide it: the transaction can have been mined in a block not yet
+// scanned.
 func TestRebroadcastStopsAtExpiry(t *testing.T) {
 	e, be := newSendEnv(t)
 	now := time.Unix(1_000_000, 0)
@@ -502,18 +505,29 @@ func TestRebroadcastStopsAtExpiry(t *testing.T) {
 	if _, err := e.send(); err != nil {
 		t.Fatal(err)
 	}
-	// The transaction can be mined up to three blocks above the tip.
-	e.srv.mine(2)
+	expiry := be.createdTxs()[0].expiry
+	scanThrough := func(h uint32) {
+		be.set(func(b *fakeBackend) {
+			for i := uint32(1); i <= h; i++ {
+				if _, ok := b.scanned[i]; !ok {
+					b.scanned[i] = []byte{byte(i)}
+				}
+			}
+		})
+	}
+	// The tip passes the expiry, and the blocks are not scanned yet.
+	e.srv.mine(4)
 	if err := be.updateChainTip(e.srv.height()); err != nil {
 		t.Fatal(err)
 	}
 	if inv, _ := be.rebroadcastInventory(); len(inv) != 1 {
-		t.Fatalf("a transaction that can still be mined is not in the inventory")
+		t.Fatalf("a transaction past its expiry at the tip, with its last block unscanned, is not in the inventory")
 	}
-	e.srv.mine(1)
-	if err := be.updateChainTip(e.srv.height()); err != nil {
-		t.Fatal(err)
+	scanThrough(expiry - 1)
+	if inv, _ := be.rebroadcastInventory(); len(inv) != 1 {
+		t.Fatalf("a transaction whose last block is unscanned is not in the inventory")
 	}
+	scanThrough(expiry)
 	if inv, _ := be.rebroadcastInventory(); len(inv) != 0 {
 		t.Fatalf("an expired transaction is in the inventory")
 	}

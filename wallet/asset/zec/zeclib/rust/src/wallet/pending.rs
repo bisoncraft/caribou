@@ -3,8 +3,6 @@
 
 //! The transactions the wallet created that still wait to be mined.
 
-use zcash_client_backend::data_api::WalletRead;
-
 use super::Wallet;
 use crate::error::{WalletError, guard};
 
@@ -25,16 +23,20 @@ impl Wallet {
     /// Lists the transactions this wallet created that are not mined and not
     /// expired, oldest first, for rebroadcast.
     ///
-    /// A transaction counts as expired once its expiry height is below the
-    /// next block, that is at or below the chain tip most recently given to
-    /// [`update_chain_tip`](Wallet::update_chain_tip). Before the first chain
-    /// tip every unmined transaction is listed. The list reflects what the
-    /// wallet knows: a transaction that was mined in a block the wallet has
-    /// not scanned is still listed.
+    /// A transaction counts as expired once the greatest scanned height is at
+    /// or above its expiry height and the transaction is not recorded as
+    /// mined: the rule of `expired_unmined` in the history. The greatest
+    /// scanned height does not prove that every lower block was scanned. The
+    /// chain tip the server reported is not used, so a server that reports
+    /// a tip far ahead does not drop a transaction from the list. In the
+    /// other direction, while the scan lags the real chain, a transaction
+    /// already past its expiry stays listed and can be sent again, which
+    /// nodes refuse. Before any block is scanned every unmined transaction is
+    /// listed. A transaction that was mined in a block the wallet has not
+    /// scanned is still listed.
     pub fn rebroadcast_inventory(&self) -> Result<Vec<UnminedTransaction>, WalletError> {
         guard(|| {
-            let db = self.db();
-            let tip = db.chain_height()?.map(u32::from);
+            let _db = self.db();
             let reader = self.reader();
             let mut stmt = reader
                 .prepare_cached(
@@ -42,13 +44,14 @@ impl Wallet {
                      WHERE created IS NOT NULL
                        AND mined_height IS NULL
                        AND raw IS NOT NULL
-                       AND (:tip IS NULL OR expiry_height IS NULL OR expiry_height = 0
-                            OR expiry_height > :tip)
+                       AND (expiry_height IS NULL
+                            OR NOT expiry_height BETWEEN 1 AND
+                                   IFNULL((SELECT MAX(height) FROM blocks), 0))
                      ORDER BY id_tx",
                 )
                 .map_err(WalletError::database)?;
             let rows = stmt
-                .query_map(rusqlite::named_params! { ":tip": tip }, |row| {
+                .query_map([], |row| {
                     Ok(UnminedTransaction {
                         txid: row.get(0)?,
                         raw: row.get(1)?,

@@ -749,6 +749,8 @@ func convertError(err error) error {
 		return &scanError{height: e.AtHeight, reason: e.Message}
 	case *ffi.WalletErrorInsufficientFunds:
 		return &InsufficientFundsError{Available: e.Available, Required: e.Required}
+	case *ffi.WalletErrorDustChange:
+		return &DustChangeError{Change: e.Change, Threshold: e.Threshold}
 	case *ffi.WalletErrorNotSynced:
 		return wrapf(ErrNotSynced, "%s", e.Message)
 	case *ffi.WalletErrorFeeTooHigh:

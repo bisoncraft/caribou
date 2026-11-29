@@ -514,8 +514,8 @@ func (p *processor) rotateAfter(err error) bool {
 //
 // An attempt has four steps: the chain tip, the transactions the wallet
 // created that are not mined, the transparent addresses, and the blocks. The
-// second is after the first so that a transaction past its expiry at the new
-// tip is not sent again. The third is before the fourth so that a restore,
+// second is after the first so that a transaction a rewind of the first has
+// unmined is in the inventory again. The third is before the fourth so that a restore,
 // which can scan for hours in one attempt, learns of transparent funds first.
 // A failure of the server to answer for the transparent addresses does not
 // end the attempt: syncAddresses reports it on its own.

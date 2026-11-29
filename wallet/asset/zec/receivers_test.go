@@ -5,6 +5,7 @@ package zec
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/bisoncraft/caribou/wallet/asset"
@@ -29,16 +30,29 @@ func TestAddressReceivers(t *testing.T) {
 				{Kind: zeclib.ReceiverSapling},
 				{Kind: zeclib.ReceiverTransparent, Address: "t-foreign"},
 			}},
-		// Sapling and transparent: paid at the transparent receiver.
-		"u-sapling-t": {Kind: zeclib.AddressUnified, Payable: true, PaidPool: zeclib.PaidTransparent,
+		// Sapling and transparent: not paid. The reason names the
+		// transparent receiver alone, which is payable as an address of its
+		// own.
+		"u-sapling-t": {Kind: zeclib.AddressUnified,
+			Unpayable: "a unified address with a Sapling receiver and no Orchard receiver; " +
+				"its transparent receiver can be paid as t-of-sapling-t",
 			Receivers: []zeclib.Receiver{
 				{Kind: zeclib.ReceiverSapling},
 				{Kind: zeclib.ReceiverTransparent, Address: "t-of-sapling-t"},
 			}},
+		"t-of-sapling-t": {Kind: zeclib.AddressTransparent, Payable: true, PaidPool: zeclib.PaidTransparent},
+		// A receiver of a kind zeclib does not know, beside a transparent
+		// one: not paid, as for Sapling. zeclib lists only the transparent
+		// receiver.
+		"u-unknown-t": {Kind: zeclib.AddressUnified,
+			Unpayable: "a unified address with a receiver of a kind this wallet does not know and no " +
+				"Orchard receiver; its transparent receiver can be paid as t-of-sapling-t",
+			Receivers: []zeclib.Receiver{{Kind: zeclib.ReceiverTransparent, Address: "t-of-sapling-t"}}},
 		"u-expiring": {Kind: zeclib.AddressUnified, Payable: true, PaidPool: zeclib.PaidIronwood,
 			ExpiryHeight: &height, ExpiryTime: &secs,
 			Receivers: []zeclib.Receiver{{Kind: zeclib.ReceiverOrchard, Address: "u-expiring-orchard"}}},
-		"u-sapling-only": {Kind: zeclib.AddressUnified, Unpayable: "a unified address without an Orchard or a transparent receiver",
+		"u-sapling-only": {Kind: zeclib.AddressUnified,
+			Unpayable: "a unified address whose only shielded receiver is a Sapling receiver",
 			Receivers: []zeclib.Receiver{{Kind: zeclib.ReceiverSapling}}},
 		"z-sapling": {Kind: zeclib.AddressSapling, Unpayable: "a Sapling address"},
 		"tex-plain": {Kind: zeclib.AddressTex, Unpayable: "a TEX address"},
@@ -68,7 +82,7 @@ func TestAddressReceivers(t *testing.T) {
 		{"u-orchard", []rcv{shielded("u-orchard", true)}},
 		{"t-plain", []rcv{transparent("t-plain", true)}},
 		{"u-foreign", []rcv{shielded("u-foreign-orchard", true), transparent("t-foreign", false)}},
-		{"u-sapling-t", []rcv{transparent("t-of-sapling-t", true)}},
+		{"t-of-sapling-t", []rcv{transparent("t-of-sapling-t", true)}},
 		{"u-expiring", []rcv{shielded("u-expiring-orchard", true)}},
 	} {
 		ar, err := e.w.AddressReceivers(tc.address)
@@ -93,9 +107,19 @@ func TestAddressReceivers(t *testing.T) {
 			t.Errorf("expiry %d %d", *ar.ExpiryHeight, *ar.ExpiryTime)
 		}
 	}
-	for _, a := range []string{"u-sapling-only", "z-sapling", "tex-plain"} {
+	for _, a := range []string{"u-sapling-t", "u-unknown-t", "u-sapling-only", "z-sapling", "tex-plain"} {
 		if ar, err := e.w.AddressReceivers(a); !errors.Is(err, errNotPayable) || ar != nil {
 			t.Errorf("%s: %+v, %v", a, ar, err)
+		}
+	}
+	// The refusal names the address to pay instead, and the wallet does not
+	// validate the refused address for a payment.
+	if _, err := e.w.AddressReceivers("u-sapling-t"); err == nil || !strings.HasSuffix(err.Error(), "t-of-sapling-t") {
+		t.Errorf("the refusal does not name the transparent receiver: %v", err)
+	}
+	for _, a := range []string{"u-sapling-t", "u-unknown-t"} {
+		if e.w.ValidateAddress(a) {
+			t.Errorf("%s is valid for a payment", a)
 		}
 	}
 	if _, err := e.w.AddressReceivers("garbage"); !errors.Is(err, zeclib.ErrInvalidArgument) {

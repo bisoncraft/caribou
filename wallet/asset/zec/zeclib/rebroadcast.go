@@ -51,9 +51,12 @@ func (p *processor) checksHeld(now time.Time) bool {
 
 // rebroadcast makes sure the server knows the transactions the wallet created
 // that are neither mined nor expired. It runs at the start of every cycle,
-// after the chain tip is updated, so that a transaction past its expiry at the
-// new tip is no longer in the inventory, and between the scanned batches of a
-// long cycle when a check is due.
+// and between the scanned batches of a long cycle when a check is due. A
+// transaction leaves the inventory once the greatest scanned height reaches
+// its expiry height and it is not recorded as mined; the chain tip the server
+// reported does not decide it. A transaction mined in its last valid blocks
+// is sent again until they are scanned, and while the scan lags the real
+// chain one already past its expiry can be sent again, which nodes refuse.
 //
 // Each transaction is checked on a schedule of its own whose delay doubles
 // with each check. A transaction the server does not know, or knows only in a

@@ -77,6 +77,17 @@ of the package still compiles, so code that imports it builds everywhere.
 build.sh builds the static library and regenerates the bindings. See
 README.md.
 
+# Seeds
+
+The wallet stores no seed. A call that takes one (Open, CreateAccount,
+IsSeedRelevant, Send, SendMax) passes it to the Rust backend, which erases
+the copy it works with when the call returns. Other copies are not erased.
+The generated bindings write the seed into a bytes.Buffer and copy it out
+with io.ReadAll, and both copies stay in Go memory until the garbage
+collector reuses it. The Rust side reads the seed out of the buffer it
+receives and frees that buffer without zeroing it (uniffi_core 0.31.2). The
+caller's own slice is the caller's to clear.
+
 # Privacy
 
 A lightwalletd server learns the block ranges a wallet downloads, the

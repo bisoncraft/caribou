@@ -795,6 +795,11 @@ func TestConvertError(t *testing.T) {
 		funds.Available != 5 || funds.Required != 10_005 || !errors.Is(err, ErrInsufficientFunds) {
 		t.Errorf("insufficient funds: %v", err)
 	}
+	var dust *DustChangeError
+	if err := convertError(ffi.NewWalletErrorDustChange(1_200, 5_000)); !errors.As(err, &dust) ||
+		dust.Change != 1_200 || dust.Threshold != 5_000 || !errors.Is(err, ErrDustChange) {
+		t.Errorf("dust change: %v", err)
+	}
 	var fee *FeeTooHighError
 	if err := convertError(ffi.NewWalletErrorFeeTooHigh(15_000, 10_000)); !errors.As(err, &fee) ||
 		fee.Fee != 15_000 || fee.MaxFee != 10_000 || !errors.Is(err, ErrFeeTooHigh) {
@@ -1153,6 +1158,7 @@ func TestEveryErrorIsMapped(t *testing.T) {
 		"RewindInvalid":        {ffi.NewWalletErrorRewindInvalid(1, &safe), as[*rewindError]},
 		"Scan":                 {ffi.NewWalletErrorScan(1, "x"), as[*scanError]},
 		"InsufficientFunds":    {ffi.NewWalletErrorInsufficientFunds(1, 2), is(ErrInsufficientFunds)},
+		"DustChange":           {ffi.NewWalletErrorDustChange(1, 2), is(ErrDustChange)},
 		"NotSynced":            {ffi.NewWalletErrorNotSynced("x"), is(ErrNotSynced)},
 		"FeeTooHigh":           {ffi.NewWalletErrorFeeTooHigh(2, 1), is(ErrFeeTooHigh)},
 		"UnsupportedRecipient": {ffi.NewWalletErrorUnsupportedRecipient("x"), is(ErrUnsupportedRecipient)},

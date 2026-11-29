@@ -113,11 +113,15 @@ func withReason(msg string, err error, sentinel string) string {
 // describe writes the user's message for an error.
 func describe(err error) string {
 	var funds *zeclib.InsufficientFundsError
+	var dust *zeclib.DustChangeError
 	var minimum *zeclib.AmountBelowMinimumError
 	switch {
 	case errors.As(err, &funds):
 		return fmt.Sprintf("insufficient funds: %s available, %s required with the fee",
 			zecAmount(funds.Available), zecAmount(funds.Required))
+	case errors.As(err, &dust):
+		return fmt.Sprintf("the payment would leave %d zats of change, below the smallest change of %d zats; "+
+			"send a smaller amount, or the whole balance", dust.Change, dust.Threshold)
 	case errors.As(err, &minimum):
 		return fmt.Sprintf("the amount is below the smallest payment to a transparent address, %d zats", minimum.Minimum)
 	case errors.Is(err, errNotSynced), errors.Is(err, zeclib.ErrNotSynced):

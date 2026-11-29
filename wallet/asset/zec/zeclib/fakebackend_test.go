@@ -322,9 +322,12 @@ func (b *fakeBackend) rebroadcastInventory() ([]unminedTx, error) {
 	if err := b.enter("rebroadcastInventory"); err != nil {
 		return nil, err
 	}
+	// Expired is judged against the greatest scanned height, as the wallet
+	// judges it.
+	scanned, _ := b.maxScannedLocked()
 	var txs []unminedTx
 	for _, tx := range b.created {
-		if tx.minedAt != 0 || (b.hasTip && tx.expiry != 0 && tx.expiry <= b.tip) {
+		if tx.minedAt != 0 || (tx.expiry != 0 && tx.expiry <= scanned) {
 			continue
 		}
 		txs = append(txs, unminedTx{txid: tx.txid, raw: tx.raw, expiryHeight: tx.expiry})

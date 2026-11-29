@@ -440,7 +440,7 @@ func uniffiCheckChecksums() {
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_zeclib_checksum_method_wallet_create_account()
 		})
-		if checksum != 9567 {
+		if checksum != 20367 {
 			// If this happens try cleaning and rebuilding your project
 			panic("ffi: uniffi_zeclib_checksum_method_wallet_create_account: UniFFI API checksum mismatch")
 		}
@@ -476,7 +476,7 @@ func uniffiCheckChecksums() {
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_zeclib_checksum_method_wallet_is_seed_relevant()
 		})
-		if checksum != 63873 {
+		if checksum != 37036 {
 			// If this happens try cleaning and rebuilding your project
 			panic("ffi: uniffi_zeclib_checksum_method_wallet_is_seed_relevant: UniFFI API checksum mismatch")
 		}
@@ -674,7 +674,7 @@ func uniffiCheckChecksums() {
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_zeclib_checksum_method_wallet_rebroadcast_inventory()
 		})
-		if checksum != 53167 {
+		if checksum != 25125 {
 			// If this happens try cleaning and rebuilding your project
 			panic("ffi: uniffi_zeclib_checksum_method_wallet_rebroadcast_inventory: UniFFI API checksum mismatch")
 		}
@@ -692,7 +692,7 @@ func uniffiCheckChecksums() {
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_zeclib_checksum_method_wallet_send()
 		})
-		if checksum != 40698 {
+		if checksum != 51497 {
 			// If this happens try cleaning and rebuilding your project
 			panic("ffi: uniffi_zeclib_checksum_method_wallet_send: UniFFI API checksum mismatch")
 		}
@@ -719,7 +719,7 @@ func uniffiCheckChecksums() {
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_zeclib_checksum_method_wallet_send_max()
 		})
-		if checksum != 52092 {
+		if checksum != 48115 {
 			// If this happens try cleaning and rebuilding your project
 			panic("ffi: uniffi_zeclib_checksum_method_wallet_send_max: UniFFI API checksum mismatch")
 		}
@@ -728,7 +728,7 @@ func uniffiCheckChecksums() {
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_zeclib_checksum_constructor_wallet_open()
 		})
-		if checksum != 55931 {
+		if checksum != 46195 {
 			// If this happens try cleaning and rebuilding your project
 			panic("ffi: uniffi_zeclib_checksum_constructor_wallet_open: UniFFI API checksum mismatch")
 		}
@@ -1072,6 +1072,10 @@ type WalletInterface interface {
 	// hold funds, to the chain tip height at the time of the restore. It
 	// separates recovery progress from ordinary sync progress in the wallet
 	// summary. It is left unset for a new account.
+	//
+	// Only the copy of the seed this call works with is erased when it
+	// returns. The copies made in passing it are not (see
+	// [`send`](Wallet::send)).
 	CreateAccount(name string, seed []byte, birthdayTreeState []byte, recoverUntil *uint32, keySource *string) (Account, error)
 	// Returns the account's current unified address, which has an Ironwood
 	// and a transparent receiver.
@@ -1102,6 +1106,10 @@ type WalletInterface interface {
 	FullyScannedHeight() (*uint32, error)
 	// Reports whether `seed` is the seed of at least one account derived in
 	// this wallet. It is false for a wallet with no derived accounts.
+	//
+	// Only the copy of the seed this call works with is erased when it
+	// returns. The copies made in passing it are not (see
+	// [`send`](Wallet::send)).
 	IsSeedRelevant(seed []byte) (bool, error)
 	// The greatest height that has been scanned, or nothing if no block has
 	// been scanned. Blocks below it may be unscanned.
@@ -1278,12 +1286,17 @@ type WalletInterface interface {
 	// Lists the transactions this wallet created that are not mined and not
 	// expired, oldest first, for rebroadcast.
 	//
-	// A transaction counts as expired once its expiry height is below the
-	// next block, that is at or below the chain tip most recently given to
-	// [`update_chain_tip`](Wallet::update_chain_tip). Before the first chain
-	// tip every unmined transaction is listed. The list reflects what the
-	// wallet knows: a transaction that was mined in a block the wallet has
-	// not scanned is still listed.
+	// A transaction counts as expired once the greatest scanned height is at
+	// or above its expiry height and the transaction is not recorded as
+	// mined: the rule of `expired_unmined` in the history. The greatest
+	// scanned height does not prove that every lower block was scanned. The
+	// chain tip the server reported is not used, so a server that reports
+	// a tip far ahead does not drop a transaction from the list. In the
+	// other direction, while the scan lags the real chain, a transaction
+	// already past its expiry stays listed and can be sent again, which
+	// nodes refuse. Before any block is scanned every unmined transaction is
+	// listed. A transaction that was mined in a block the wallet has not
+	// scanned is still listed.
 	RebroadcastInventory() ([]UnminedTransaction, error)
 	// Returns the fee, in zatoshis, of a payment of `amount` zatoshis to
 	// `address` from the account, and the address and pool the payment
@@ -1296,9 +1309,14 @@ type WalletInterface interface {
 	// broadcasts the returned transactions.
 	//
 	// A unified address is paid at its Orchard receiver, in the Ironwood
-	// pool, if it has one, and otherwise at its transparent receiver. A
-	// Sapling address, a TEX address and a unified address with neither
-	// receiver fail with [`WalletError::UnsupportedRecipient`].
+	// pool, if it has one. One without an Orchard receiver is paid at its
+	// transparent receiver only if it has no other receiver: a unified
+	// address with a Sapling receiver, or a receiver of a kind the wallet
+	// does not know, and no Orchard one fails with
+	// [`WalletError::UnsupportedRecipient`], whose message names the
+	// address of its transparent receiver alone, which can be paid. A
+	// Sapling address, a TEX address and a unified address with no receiver
+	// the wallet pays fail the same way.
 	//
 	// The inputs are the account's Ironwood notes and its transparent
 	// outputs other than coinbase outputs, transparent outputs first. Change
@@ -1318,10 +1336,21 @@ type WalletInterface interface {
 	// fails with [`WalletError::TooLarge`]. The send fails before anything is
 	// built if its fee exceeds `max_fee`.
 	//
-	// The seed is erased when the call returns, and so are the shielded
-	// spending keys derived from it. The transparent account private key is
-	// not: zcash_keys does not erase it when it is dropped, so a copy can
-	// remain in freed memory.
+	// The copy of the seed this call works with is erased when the call
+	// returns, and so are the shielded spending keys derived from it. Other
+	// copies are not. The FFI layer reads the seed out of the buffer the
+	// caller passed and frees that buffer without zeroing it (uniffi_core
+	// 0.31.2, `try_lift_from_rust_buffer`), and the generated Go bindings
+	// leave two copies in memory the garbage collector frees without zeroing
+	// (the `bytes.Buffer` and the `io.ReadAll` result of
+	// `LowerIntoRustBuffer`). The transparent account private key is not
+	// erased either: zcash_keys does not erase it when it is dropped, so a
+	// copy can remain in freed memory.
+	//
+	// A send fails with [`WalletError::NotSynced`] while a transaction the
+	// wallet created has passed its expiry and the wallet does not yet know
+	// whether it was mined, and with [`WalletError::DustChange`] when the
+	// change would be below the marginal fee (see `propose`).
 	//
 	// Proposing and creating run under one hold of the database lock, so no
 	// other call can select the same inputs in between. Once this returns,
@@ -1374,7 +1403,9 @@ type WalletInterface interface {
 	// It fails with [`WalletError::InsufficientFunds`] when the inputs do
 	// not cover the fee and a payment of at least one zatoshi, or for a
 	// transparent recipient the smallest output nodes relay. The other
-	// arguments, the checks and the errors are those of `send`.
+	// arguments, the checks and the errors are those of `send`, and the
+	// seed is handled as there: only the copy this call works with is
+	// erased.
 	SendMax(accountUuid string, seed []byte, address string, memo *[]byte, maxFee uint64, expectedAmount *uint64, minConfirmations *uint32) (SendMaxResult, error)
 }
 
@@ -1420,6 +1451,10 @@ type Wallet struct {
 // `seed` is only needed when a pending migration requires it, in which
 // case opening without it fails with [`WalletError::SeedRequired`]. A
 // new database never needs it.
+//
+// Only the copy of the seed this call works with is erased when it
+// returns. The copies made in passing it are not (see
+// [`send`](Wallet::send)).
 func WalletOpen(dbPath string, network Network, seed *[]byte) (*Wallet, error) {
 	_uniffiRV, _uniffiErr := rustCallWithError[*WalletError](FfiConverterWalletError{}, func(_uniffiStatus *C.RustCallStatus) C.uint64_t {
 		return C.uniffi_zeclib_fn_constructor_wallet_open(FfiConverterStringINSTANCE.Lower(dbPath), FfiConverterNetworkINSTANCE.Lower(network), FfiConverterOptionalBytesINSTANCE.Lower(seed), _uniffiStatus)
@@ -1537,6 +1572,10 @@ func (_self *Wallet) ConsensusBranchId(height uint32) uint32 {
 // hold funds, to the chain tip height at the time of the restore. It
 // separates recovery progress from ordinary sync progress in the wallet
 // summary. It is left unset for a new account.
+//
+// Only the copy of the seed this call works with is erased when it
+// returns. The copies made in passing it are not (see
+// [`send`](Wallet::send)).
 func (_self *Wallet) CreateAccount(name string, seed []byte, birthdayTreeState []byte, recoverUntil *uint32, keySource *string) (Account, error) {
 	_pointer := _self.ffiObject.incrementPointer("*Wallet")
 	defer _self.ffiObject.decrementPointer()
@@ -1631,6 +1670,10 @@ func (_self *Wallet) FullyScannedHeight() (*uint32, error) {
 
 // Reports whether `seed` is the seed of at least one account derived in
 // this wallet. It is false for a wallet with no derived accounts.
+//
+// Only the copy of the seed this call works with is erased when it
+// returns. The copies made in passing it are not (see
+// [`send`](Wallet::send)).
 func (_self *Wallet) IsSeedRelevant(seed []byte) (bool, error) {
 	_pointer := _self.ffiObject.incrementPointer("*Wallet")
 	defer _self.ffiObject.decrementPointer()
@@ -2117,12 +2160,17 @@ func (_self *Wallet) Transactions(accountUuid string, afterSeq uint64, limit uin
 // Lists the transactions this wallet created that are not mined and not
 // expired, oldest first, for rebroadcast.
 //
-// A transaction counts as expired once its expiry height is below the
-// next block, that is at or below the chain tip most recently given to
-// [`update_chain_tip`](Wallet::update_chain_tip). Before the first chain
-// tip every unmined transaction is listed. The list reflects what the
-// wallet knows: a transaction that was mined in a block the wallet has
-// not scanned is still listed.
+// A transaction counts as expired once the greatest scanned height is at
+// or above its expiry height and the transaction is not recorded as
+// mined: the rule of `expired_unmined` in the history. The greatest
+// scanned height does not prove that every lower block was scanned. The
+// chain tip the server reported is not used, so a server that reports
+// a tip far ahead does not drop a transaction from the list. In the
+// other direction, while the scan lags the real chain, a transaction
+// already past its expiry stays listed and can be sent again, which
+// nodes refuse. Before any block is scanned every unmined transaction is
+// listed. A transaction that was mined in a block the wallet has not
+// scanned is still listed.
 func (_self *Wallet) RebroadcastInventory() ([]UnminedTransaction, error) {
 	_pointer := _self.ffiObject.incrementPointer("*Wallet")
 	defer _self.ffiObject.decrementPointer()
@@ -2167,9 +2215,14 @@ func (_self *Wallet) EstimateTransfer(accountUuid string, address string, amount
 // broadcasts the returned transactions.
 //
 // A unified address is paid at its Orchard receiver, in the Ironwood
-// pool, if it has one, and otherwise at its transparent receiver. A
-// Sapling address, a TEX address and a unified address with neither
-// receiver fail with [`WalletError::UnsupportedRecipient`].
+// pool, if it has one. One without an Orchard receiver is paid at its
+// transparent receiver only if it has no other receiver: a unified
+// address with a Sapling receiver, or a receiver of a kind the wallet
+// does not know, and no Orchard one fails with
+// [`WalletError::UnsupportedRecipient`], whose message names the
+// address of its transparent receiver alone, which can be paid. A
+// Sapling address, a TEX address and a unified address with no receiver
+// the wallet pays fail the same way.
 //
 // The inputs are the account's Ironwood notes and its transparent
 // outputs other than coinbase outputs, transparent outputs first. Change
@@ -2189,10 +2242,21 @@ func (_self *Wallet) EstimateTransfer(accountUuid string, address string, amount
 // fails with [`WalletError::TooLarge`]. The send fails before anything is
 // built if its fee exceeds `max_fee`.
 //
-// The seed is erased when the call returns, and so are the shielded
-// spending keys derived from it. The transparent account private key is
-// not: zcash_keys does not erase it when it is dropped, so a copy can
-// remain in freed memory.
+// The copy of the seed this call works with is erased when the call
+// returns, and so are the shielded spending keys derived from it. Other
+// copies are not. The FFI layer reads the seed out of the buffer the
+// caller passed and frees that buffer without zeroing it (uniffi_core
+// 0.31.2, `try_lift_from_rust_buffer`), and the generated Go bindings
+// leave two copies in memory the garbage collector frees without zeroing
+// (the `bytes.Buffer` and the `io.ReadAll` result of
+// `LowerIntoRustBuffer`). The transparent account private key is not
+// erased either: zcash_keys does not erase it when it is dropped, so a
+// copy can remain in freed memory.
+//
+// A send fails with [`WalletError::NotSynced`] while a transaction the
+// wallet created has passed its expiry and the wallet does not yet know
+// whether it was mined, and with [`WalletError::DustChange`] when the
+// change would be below the marginal fee (see `propose`).
 //
 // Proposing and creating run under one hold of the database lock, so no
 // other call can select the same inputs in between. Once this returns,
@@ -2293,7 +2357,9 @@ func (_self *Wallet) EstimateSendMax(accountUuid string, address string, memo *[
 // It fails with [`WalletError::InsufficientFunds`] when the inputs do
 // not cover the fee and a payment of at least one zatoshi, or for a
 // transparent recipient the smallest output nodes relay. The other
-// arguments, the checks and the errors are those of `send`.
+// arguments, the checks and the errors are those of `send`, and the
+// seed is handled as there: only the copy this call works with is
+// erased.
 func (_self *Wallet) SendMax(accountUuid string, seed []byte, address string, memo *[]byte, maxFee uint64, expectedAmount *uint64, minConfirmations *uint32) (SendMaxResult, error) {
 	_pointer := _self.ffiObject.incrementPointer("*Wallet")
 	defer _self.ffiObject.decrementPointer()
@@ -2642,6 +2708,12 @@ func (_ FfiDestroyerCreatedTransaction) Destroy(value CreatedTransaction) {
 
 // Spendable funds that one send max transaction could not take, because of
 // the limits on its inputs. Another transaction can send them now.
+//
+// It counts only inputs a send could select and the transaction did not
+// take. Funds no send selects are not in it: Ironwood notes and transparent
+// outputs of 5,000 zatoshis or less, which cost at least their value to
+// spend, and transparent coinbase outputs. After a send max that leaves
+// nothing behind, the account's balance can therefore still be above zero.
 type LeftBehind struct {
 	// The number and value, in zatoshis, of the spendable transparent
 	// outputs beyond the 1,333 one transaction spends. The smallest ones are
@@ -3163,7 +3235,8 @@ type SendResult struct {
 	Fee uint64
 	// The address the payment names, which the wallet stores as the
 	// recipient of the output: the given address, or for a unified address
-	// without an Orchard receiver, its transparent receiver.
+	// paid at its transparent receiver, the address of that receiver alone
+	// (see [`Wallet::send`]).
 	PaidAddress string
 	// The pool the payment lands in.
 	PaidPool PaidPool
@@ -4576,6 +4649,7 @@ var ErrWalletErrorChainContinuity = fmt.Errorf("WalletErrorChainContinuity")
 var ErrWalletErrorRewindInvalid = fmt.Errorf("WalletErrorRewindInvalid")
 var ErrWalletErrorScan = fmt.Errorf("WalletErrorScan")
 var ErrWalletErrorInsufficientFunds = fmt.Errorf("WalletErrorInsufficientFunds")
+var ErrWalletErrorDustChange = fmt.Errorf("WalletErrorDustChange")
 var ErrWalletErrorNotSynced = fmt.Errorf("WalletErrorNotSynced")
 var ErrWalletErrorFeeTooHigh = fmt.Errorf("WalletErrorFeeTooHigh")
 var ErrWalletErrorUnsupportedRecipient = fmt.Errorf("WalletErrorUnsupportedRecipient")
@@ -4911,14 +4985,63 @@ func (self WalletErrorInsufficientFunds) Is(target error) bool {
 	return target == ErrWalletErrorInsufficientFunds
 }
 
+// The funds cover the payment and its fee, but the change left over,
+// `change` zatoshis, is below the smallest change output the wallet
+// makes, `threshold` zatoshis. A smaller payment, which leaves change of
+// at least the threshold, or a payment of everything, which leaves none,
+// can be made.
+type WalletErrorDustChange struct {
+	Change    uint64
+	Threshold uint64
+}
+
+// The funds cover the payment and its fee, but the change left over,
+// `change` zatoshis, is below the smallest change output the wallet
+// makes, `threshold` zatoshis. A smaller payment, which leaves change of
+// at least the threshold, or a payment of everything, which leaves none,
+// can be made.
+func NewWalletErrorDustChange(
+	change uint64,
+	threshold uint64,
+) *WalletError {
+	return &WalletError{err: &WalletErrorDustChange{
+		Change:    change,
+		Threshold: threshold}}
+}
+
+func (e WalletErrorDustChange) destroy() {
+	FfiDestroyerUint64{}.Destroy(e.Change)
+	FfiDestroyerUint64{}.Destroy(e.Threshold)
+}
+
+func (err WalletErrorDustChange) Error() string {
+	return fmt.Sprint("DustChange",
+		": ",
+
+		"Change=",
+		err.Change,
+		", ",
+		"Threshold=",
+		err.Threshold,
+	)
+}
+
+func (self WalletErrorDustChange) Is(target error) bool {
+	return target == ErrWalletErrorDustChange
+}
+
 // The wallet has not scanned far enough to build a transaction: it lacks
-// a chain tip or a note commitment tree anchor. Syncing resolves it.
+// a chain tip or a note commitment tree anchor, or does not yet know
+// whether a transaction it created and whose expiry has passed was
+// mined. Syncing resolves it.
 type WalletErrorNotSynced struct {
 	Message string
 }
 
 // The wallet has not scanned far enough to build a transaction: it lacks
-// a chain tip or a note commitment tree anchor. Syncing resolves it.
+// a chain tip or a note commitment tree anchor, or does not yet know
+// whether a transaction it created and whose expiry has passed was
+// mined. Syncing resolves it.
 func NewWalletErrorNotSynced(
 	message string,
 ) *WalletError {
@@ -4981,15 +5104,23 @@ func (self WalletErrorFeeTooHigh) Is(target error) bool {
 }
 
 // The recipient cannot be paid by this wallet: an address of another
-// network, a Sapling address, a TEX address, or a unified address
-// without an Orchard or a transparent receiver.
+// network, a Sapling address, a TEX address, or a unified address whose
+// shielded receivers the wallet cannot pay (a Sapling receiver, or a
+// receiver of a kind the wallet does not know, without an Orchard one)
+// or that has no receiver the wallet pays. For a
+// unified address with a transparent receiver, the message names the
+// address that pays that receiver alone.
 type WalletErrorUnsupportedRecipient struct {
 	Message string
 }
 
 // The recipient cannot be paid by this wallet: an address of another
-// network, a Sapling address, a TEX address, or a unified address
-// without an Orchard or a transparent receiver.
+// network, a Sapling address, a TEX address, or a unified address whose
+// shielded receivers the wallet cannot pay (a Sapling receiver, or a
+// receiver of a kind the wallet does not know, without an Orchard one)
+// or that has no receiver the wallet pays. For a
+// unified address with a transparent receiver, the message names the
+// address that pays that receiver alone.
 func NewWalletErrorUnsupportedRecipient(
 	message string,
 ) *WalletError {
@@ -5318,44 +5449,49 @@ func (c FfiConverterWalletError) Read(reader io.Reader) *WalletError {
 			Required:  FfiConverterUint64INSTANCE.Read(reader),
 		}}
 	case 11:
+		return &WalletError{&WalletErrorDustChange{
+			Change:    FfiConverterUint64INSTANCE.Read(reader),
+			Threshold: FfiConverterUint64INSTANCE.Read(reader),
+		}}
+	case 12:
 		return &WalletError{&WalletErrorNotSynced{
 			Message: FfiConverterStringINSTANCE.Read(reader),
 		}}
-	case 12:
+	case 13:
 		return &WalletError{&WalletErrorFeeTooHigh{
 			Fee:    FfiConverterUint64INSTANCE.Read(reader),
 			MaxFee: FfiConverterUint64INSTANCE.Read(reader),
 		}}
-	case 13:
+	case 14:
 		return &WalletError{&WalletErrorUnsupportedRecipient{
 			Message: FfiConverterStringINSTANCE.Read(reader),
 		}}
-	case 14:
+	case 15:
 		return &WalletError{&WalletErrorAmountChanged{
 			Expected: FfiConverterUint64INSTANCE.Read(reader),
 			Actual:   FfiConverterUint64INSTANCE.Read(reader),
 		}}
-	case 15:
+	case 16:
 		return &WalletError{&WalletErrorTooLarge{
 			Message: FfiConverterStringINSTANCE.Read(reader),
 		}}
-	case 16:
+	case 17:
 		return &WalletError{&WalletErrorAddressExpired{
 			Message: FfiConverterStringINSTANCE.Read(reader),
 		}}
-	case 17:
+	case 18:
 		return &WalletError{&WalletErrorAmountBelowMinimum{
 			Minimum: FfiConverterUint64INSTANCE.Read(reader),
 		}}
-	case 18:
-		return &WalletError{&WalletErrorMemoNotAllowed{}}
 	case 19:
-		return &WalletError{&WalletErrorSeedMismatch{}}
+		return &WalletError{&WalletErrorMemoNotAllowed{}}
 	case 20:
+		return &WalletError{&WalletErrorSeedMismatch{}}
+	case 21:
 		return &WalletError{&WalletErrorSend{
 			Message: FfiConverterStringINSTANCE.Read(reader),
 		}}
-	case 21:
+	case 22:
 		return &WalletError{&WalletErrorInternal{
 			Message: FfiConverterStringINSTANCE.Read(reader),
 		}}
@@ -5397,38 +5533,42 @@ func (c FfiConverterWalletError) Write(writer io.Writer, value *WalletError) {
 		writeInt32(writer, 10)
 		FfiConverterUint64INSTANCE.Write(writer, variantValue.Available)
 		FfiConverterUint64INSTANCE.Write(writer, variantValue.Required)
-	case *WalletErrorNotSynced:
+	case *WalletErrorDustChange:
 		writeInt32(writer, 11)
+		FfiConverterUint64INSTANCE.Write(writer, variantValue.Change)
+		FfiConverterUint64INSTANCE.Write(writer, variantValue.Threshold)
+	case *WalletErrorNotSynced:
+		writeInt32(writer, 12)
 		FfiConverterStringINSTANCE.Write(writer, variantValue.Message)
 	case *WalletErrorFeeTooHigh:
-		writeInt32(writer, 12)
+		writeInt32(writer, 13)
 		FfiConverterUint64INSTANCE.Write(writer, variantValue.Fee)
 		FfiConverterUint64INSTANCE.Write(writer, variantValue.MaxFee)
 	case *WalletErrorUnsupportedRecipient:
-		writeInt32(writer, 13)
+		writeInt32(writer, 14)
 		FfiConverterStringINSTANCE.Write(writer, variantValue.Message)
 	case *WalletErrorAmountChanged:
-		writeInt32(writer, 14)
+		writeInt32(writer, 15)
 		FfiConverterUint64INSTANCE.Write(writer, variantValue.Expected)
 		FfiConverterUint64INSTANCE.Write(writer, variantValue.Actual)
 	case *WalletErrorTooLarge:
-		writeInt32(writer, 15)
-		FfiConverterStringINSTANCE.Write(writer, variantValue.Message)
-	case *WalletErrorAddressExpired:
 		writeInt32(writer, 16)
 		FfiConverterStringINSTANCE.Write(writer, variantValue.Message)
-	case *WalletErrorAmountBelowMinimum:
+	case *WalletErrorAddressExpired:
 		writeInt32(writer, 17)
+		FfiConverterStringINSTANCE.Write(writer, variantValue.Message)
+	case *WalletErrorAmountBelowMinimum:
+		writeInt32(writer, 18)
 		FfiConverterUint64INSTANCE.Write(writer, variantValue.Minimum)
 	case *WalletErrorMemoNotAllowed:
-		writeInt32(writer, 18)
-	case *WalletErrorSeedMismatch:
 		writeInt32(writer, 19)
-	case *WalletErrorSend:
+	case *WalletErrorSeedMismatch:
 		writeInt32(writer, 20)
+	case *WalletErrorSend:
+		writeInt32(writer, 21)
 		FfiConverterStringINSTANCE.Write(writer, variantValue.Message)
 	case *WalletErrorInternal:
-		writeInt32(writer, 21)
+		writeInt32(writer, 22)
 		FfiConverterStringINSTANCE.Write(writer, variantValue.Message)
 	default:
 		_ = variantValue
@@ -5459,6 +5599,8 @@ func (_ FfiDestroyerWalletError) Destroy(value *WalletError) {
 	case WalletErrorScan:
 		variantValue.destroy()
 	case WalletErrorInsufficientFunds:
+		variantValue.destroy()
+	case WalletErrorDustChange:
 		variantValue.destroy()
 	case WalletErrorNotSynced:
 		variantValue.destroy()

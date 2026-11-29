@@ -9,6 +9,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::time::SystemTime;
 
 use rand::rand_core::Rng;
+use rusqlite::OptionalExtension;
 use sapling::{
     Diversifier, MerklePath, PaymentAddress, ProofGenerationKey, Rseed,
     bundle::GrothProofBytes,
@@ -32,7 +33,10 @@ use zcash_client_backend::{
             propose_transfer,
         },
     },
-    fees::{ChangeError, DustOutputPolicy, StandardFeeRule, zip317::SingleOutputChangeStrategy},
+    fees::{
+        ChangeError, ChangeValue, DustAction, DustOutputPolicy, StandardFeeRule,
+        zip317::SingleOutputChangeStrategy,
+    },
     proposal::{Proposal, ProposalError},
     wallet::{OvkPolicy, WalletTransparentOutput},
 };
@@ -40,6 +44,7 @@ use zcash_client_sqlite::{AccountUuid, ReceivedNoteId, util::SystemClock};
 use zcash_keys::keys::UnifiedSpendingKey;
 use zcash_primitives::transaction::{
     TxId, builder::default_tx_expiry_delta, components::orchard::bundle_version_for_branch,
+    fees::zip317::MARGINAL_FEE,
 };
 use zcash_protocol::{
     PoolType, ShieldedPool,
@@ -135,7 +140,8 @@ pub struct SendResult {
     pub fee: u64,
     /// The address the payment names, which the wallet stores as the
     /// recipient of the output: the given address, or for a unified address
-    /// without an Orchard receiver, its transparent receiver.
+    /// paid at its transparent receiver, the address of that receiver alone
+    /// (see [`Wallet::send`]).
     pub paid_address: String,
     /// The pool the payment lands in.
     pub paid_pool: PaidPool,
@@ -447,7 +453,81 @@ pub(crate) fn eligible_inputs(
     }))
 }
 
+/// The code of a status request in zcash_client_sqlite's `tx_retrieval_queue`
+/// (`TxQueryType::Status`).
+const STATUS_REQUEST: i64 = 0;
+
 impl Wallet {
+    /// Fails with [`WalletError::NotSynced`] while a transaction the wallet
+    /// created has passed its expiry at the chain tip the wallet was told,
+    /// and the wallet does not yet know whether it was mined. The caller
+    /// holds the `db` lock, and checks under the same hold in which it
+    /// selects inputs.
+    ///
+    /// zcash_client_sqlite releases the inputs of a created transaction that
+    /// is not recorded as mined once the chain tip passes its expiry. The tip
+    /// is given before the blocks up to it are scanned, and a transaction the
+    /// scan cannot see (no shielded part of the wallet's) is settled only by
+    /// its status request. In between, a transaction mined in its last valid
+    /// blocks still looks expired, and a send could spend its inputs again.
+    /// The fate is known once every block through the expiry height is
+    /// scanned and, for a transaction with a status request, once the server
+    /// has reported it unmined at a height at or above its expiry, which
+    /// closes the request; a transaction found mined is no longer unmined.
+    /// A tip given far ahead of the chain, by a server that is wrong or
+    /// lying, refuses sends until the blocks exist and are scanned.
+    ///
+    /// Nothing else is refused: without such a transaction, a tip ahead of
+    /// the scanned height does not stop a send. The refusal is wallet-wide:
+    /// such a transaction of one account refuses the sends of every account.
+    /// It lasts as long as the fate stays unknown, so a status request no
+    /// server answers, or blocks through the expiry that no server serves,
+    /// keep it refusing.
+    pub(crate) fn check_created_settled(&self, db: &Db) -> Result<(), WalletError> {
+        let Some(tip) = db.chain_height()? else {
+            return Ok(());
+        };
+        let scanned = db
+            .block_fully_scanned()?
+            .map(|meta| u32::from(meta.block_height()));
+        let reader = self.reader();
+        let pending: Option<u32> = reader
+            .query_row(
+                "SELECT t.expiry_height FROM transactions t
+                 WHERE t.created IS NOT NULL
+                   AND t.mined_height IS NULL
+                   AND t.expiry_height > 0
+                   AND t.expiry_height <= :tip
+                   AND (:scanned IS NULL
+                        OR t.expiry_height > :scanned
+                        OR EXISTS (
+                            SELECT 1 FROM tx_retrieval_queue q
+                            WHERE q.txid = t.txid
+                              AND q.query_type = :status
+                              AND (t.confirmed_unmined_at_height IS NULL
+                                   OR t.confirmed_unmined_at_height < t.expiry_height)))
+                 ORDER BY t.expiry_height
+                 LIMIT 1",
+                rusqlite::named_params! {
+                    ":tip": u32::from(tip),
+                    ":scanned": scanned,
+                    ":status": STATUS_REQUEST,
+                },
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(WalletError::database)?;
+        match pending {
+            Some(expiry) => Err(WalletError::NotSynced {
+                message: format!(
+                    "a transaction the wallet created expired at height {expiry}, and whether it \
+                     was mined is not known yet at the chain tip {tip}"
+                ),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Derives the spending key of an account from a seed, and fails with
     /// [`WalletError::SeedMismatch`] unless the seed is the one the account
     /// was derived from.
@@ -478,6 +558,13 @@ impl Wallet {
     }
 
     /// Proposes a payment from an account. Nothing is stored or locked.
+    ///
+    /// Change below the marginal fee is refused, as the default dust policy
+    /// does. Such a payment fails with [`WalletError::DustChange`]: when the
+    /// selector reports insufficient funds, the payment is proposed again
+    /// with dust change allowed, and if that succeeds, dust change was the
+    /// reason. The dust is not added to the fee, so that the fee limit of a
+    /// send keeps its meaning.
     fn propose(
         &self,
         db: &mut Db,
@@ -490,18 +577,68 @@ impl Wallet {
         if db.get_account(uuid)?.is_none() {
             return Err(WalletError::AccountNotFound);
         }
-        let payment = Payment::new(recipient.address, Some(amount), memo, None, None, vec![])
-            .map_err(|e| match e {
-                PaymentError::TransparentMemo => WalletError::MemoNotAllowed,
-                e => WalletError::invalid(format!("payment: {e}")),
-            })?;
+        self.check_created_settled(db)?;
+        let reject = DustOutputPolicy::default();
+        let err =
+            match self.propose_with(db, uuid, &recipient, amount, memo.clone(), policy, reject) {
+                Err(err @ WalletError::InsufficientFunds { .. }) => err,
+                result => return result,
+            };
+        let allow = DustOutputPolicy::new(DustAction::AllowDustChange, None);
+        match self.propose_with(db, uuid, &recipient, amount, memo, policy, allow) {
+            Ok(proposal) => {
+                let change = proposal
+                    .steps()
+                    .first()
+                    .balance()
+                    .proposed_change()
+                    .iter()
+                    .map(ChangeValue::value)
+                    .try_fold(Zatoshis::ZERO, |acc, v| acc + v)
+                    .ok_or_else(|| WalletError::Send {
+                        message: "the change overflows".into(),
+                    })?;
+                Err(WalletError::DustChange {
+                    change: change.into_u64(),
+                    threshold: MARGINAL_FEE.into_u64(),
+                })
+            }
+            Err(_) => Err(err),
+        }
+    }
+
+    /// Proposes a payment from an account under a dust policy for its
+    /// change.
+    #[allow(clippy::too_many_arguments)]
+    fn propose_with(
+        &self,
+        db: &mut Db,
+        uuid: AccountUuid,
+        recipient: &Recipient,
+        amount: Zatoshis,
+        memo: Option<MemoBytes>,
+        policy: ConfirmationsPolicy,
+        dust: DustOutputPolicy,
+    ) -> Result<Proposal<StandardFeeRule, ReceivedNoteId>, WalletError> {
+        let payment = Payment::new(
+            recipient.address.clone(),
+            Some(amount),
+            memo,
+            None,
+            None,
+            vec![],
+        )
+        .map_err(|e| match e {
+            PaymentError::TransparentMemo => WalletError::MemoNotAllowed,
+            e => WalletError::invalid(format!("payment: {e}")),
+        })?;
         let request = TransactionRequest::new(vec![payment])
             .map_err(|e| WalletError::invalid(format!("payment request: {e}")))?;
         let change = SingleOutputChangeStrategy::<StandardFeeRule, Db>::new(
             StandardFeeRule::Zip317,
             None,
             ShieldedPool::Ironwood,
-            DustOutputPolicy::default(),
+            dust,
         );
         propose_transfer::<_, _, _, _, Infallible>(
             db,
@@ -623,9 +760,14 @@ impl Wallet {
     /// broadcasts the returned transactions.
     ///
     /// A unified address is paid at its Orchard receiver, in the Ironwood
-    /// pool, if it has one, and otherwise at its transparent receiver. A
-    /// Sapling address, a TEX address and a unified address with neither
-    /// receiver fail with [`WalletError::UnsupportedRecipient`].
+    /// pool, if it has one. One without an Orchard receiver is paid at its
+    /// transparent receiver only if it has no other receiver: a unified
+    /// address with a Sapling receiver, or a receiver of a kind the wallet
+    /// does not know, and no Orchard one fails with
+    /// [`WalletError::UnsupportedRecipient`], whose message names the
+    /// address of its transparent receiver alone, which can be paid. A
+    /// Sapling address, a TEX address and a unified address with no receiver
+    /// the wallet pays fail the same way.
     ///
     /// The inputs are the account's Ironwood notes and its transparent
     /// outputs other than coinbase outputs, transparent outputs first. Change
@@ -645,10 +787,21 @@ impl Wallet {
     /// fails with [`WalletError::TooLarge`]. The send fails before anything is
     /// built if its fee exceeds `max_fee`.
     ///
-    /// The seed is erased when the call returns, and so are the shielded
-    /// spending keys derived from it. The transparent account private key is
-    /// not: zcash_keys does not erase it when it is dropped, so a copy can
-    /// remain in freed memory.
+    /// The copy of the seed this call works with is erased when the call
+    /// returns, and so are the shielded spending keys derived from it. Other
+    /// copies are not. The FFI layer reads the seed out of the buffer the
+    /// caller passed and frees that buffer without zeroing it (uniffi_core
+    /// 0.31.2, `try_lift_from_rust_buffer`), and the generated Go bindings
+    /// leave two copies in memory the garbage collector frees without zeroing
+    /// (the `bytes.Buffer` and the `io.ReadAll` result of
+    /// `LowerIntoRustBuffer`). The transparent account private key is not
+    /// erased either: zcash_keys does not erase it when it is dropped, so a
+    /// copy can remain in freed memory.
+    ///
+    /// A send fails with [`WalletError::NotSynced`] while a transaction the
+    /// wallet created has passed its expiry and the wallet does not yet know
+    /// whether it was mined, and with [`WalletError::DustChange`] when the
+    /// change would be below the marginal fee (see `propose`).
     ///
     /// Proposing and creating run under one hold of the database lock, so no
     /// other call can select the same inputs in between. Once this returns,
@@ -1034,19 +1187,23 @@ mod tests {
         let Some(Address::Transparent(t)) = Address::decode(&p, ALPHA_TRANSPARENT) else {
             panic!("not a transparent address");
         };
-        let Some(Address::Sapling(sapling)) = Address::decode(&p, ALPHA_SAPLING) else {
-            panic!("not a Sapling address");
+        let Some(Address::Unified(alpha)) = Address::decode(&p, ALPHA_UA) else {
+            panic!("not a unified address");
         };
+        // The address of the transparent receiver alone of a unified address
+        // with an expiry: what the wallet pays at a transparent receiver.
         let ua = |height: Option<u32>, time: Option<u64>| {
-            zcash_keys::address::UnifiedAddress::from_receivers(
+            let full = zcash_keys::address::UnifiedAddress::from_receivers(
+                alpha.orchard().copied(),
                 None,
-                Some(*sapling),
                 Some(t),
                 height.map(BlockHeight::from_u32),
                 time,
             )
-            .unwrap()
-            .encode(&p)
+            .unwrap();
+            crate::recipient::transparent_fallback(&p, &full, &t)
+                .unwrap()
+                .encode()
         };
         let check = |address: &str| {
             let r = to(address);

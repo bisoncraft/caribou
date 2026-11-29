@@ -1652,7 +1652,8 @@ fn the_seed_check_follows_the_account_index() {
 }
 
 /// The rebroadcast inventory against rows written straight into the
-/// transactions table. The query depends on the private schema of
+/// transactions table. Expiry is judged against the greatest scanned height,
+/// not the chain tip. The query depends on the private schema of
 /// zcash_client_sqlite, which this pins.
 #[test]
 fn rebroadcast_inventory_boundaries() {
@@ -1660,6 +1661,7 @@ fn rebroadcast_inventory_boundaries() {
     let w = &fx.wallet;
     let tip = BIRTHDAY + 20;
     w.update_chain_tip(tip).unwrap();
+    scan(w, BIRTHDAY..tip + 1, 0).unwrap();
 
     let conn = rusqlite::Connection::open(fx.db_path()).unwrap();
     // id byte, created, mined height, expiry height, raw
@@ -1704,24 +1706,30 @@ fn rebroadcast_inventory_boundaries() {
     assert_eq!(
         listed,
         vec![
-            // Mineable in the next block, tip + 1.
+            // Mineable in the next block, scanned height + 1.
             (1, b"a".to_vec(), tip + 1),
             // No expiry.
             (3, b"c".to_vec(), 0),
             (7, b"g".to_vec(), 0),
             (8, b"h".to_vec(), tip + 2),
         ],
-        "left out: expiry at the tip (2), mined (4), not created by the wallet (5), no raw \
-         bytes (6)"
+        "left out: expiry at the scanned height (2), mined (4), not created by the wallet (5), \
+         no raw bytes (6)"
     );
 
-    // One block on, the transaction expiring at tip + 1 is gone.
-    w.update_chain_tip(tip + 1).unwrap();
-    let ids: Vec<u8> = w
-        .rebroadcast_inventory()
-        .unwrap()
-        .iter()
-        .map(|tx| tx.txid[0])
-        .collect();
-    assert_eq!(ids, vec![3, 7, 8]);
+    let ids = |w: &Wallet| -> Vec<u8> {
+        w.rebroadcast_inventory()
+            .unwrap()
+            .iter()
+            .map(|tx| tx.txid[0])
+            .collect()
+    };
+    // A tip past the expiries leaves the inventory as it is while the
+    // blocks are not scanned.
+    w.update_chain_tip(tip + 10).unwrap();
+    assert_eq!(ids(w), vec![1, 3, 7, 8]);
+
+    // One block scanned on, the transaction expiring at tip + 1 is gone.
+    scan(w, tip + 1..tip + 2, 0).unwrap();
+    assert_eq!(ids(w), vec![3, 7, 8]);
 }

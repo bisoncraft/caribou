@@ -288,6 +288,98 @@ mod tests {
         assert_eq!(transparent.transparent(), alpha.transparent());
         assert_eq!(transparent.expiry_height().map(u32::from), Some(500));
         assert_eq!(transparent.expiry_time(), Some(9_000));
+        // That address is payable on its own, at its transparent receiver.
+        let receiver = p.receivers[1].address.clone().unwrap();
+        let q = parse_address(regtest(), receiver.clone()).unwrap();
+        assert!(q.payable, "{:?}", q.unpayable);
+        assert_eq!(q.paid_pool, Some(PaidPool::Transparent));
+        assert_eq!(q.paid_address, Some(receiver));
+    }
+
+    /// A unified address with a receiver of a kind the wallet does not know
+    /// and no Orchard one is not payable. Only its transparent receiver is
+    /// listed, and the reason names it.
+    #[test]
+    fn an_unknown_receiver_without_an_orchard_one_is_not_payable() {
+        use zcash_address::unified::{
+            Address as Container, Encoding, Receiver as Item, Revision, Uitem,
+        };
+        let params = regtest().params().unwrap();
+        let Some(Address::Unified(alpha)) = Address::decode(&params, ALPHA_UA) else {
+            panic!("ALPHA_UA is not a unified address");
+        };
+        let Some(transparent::address::TransparentAddress::PublicKeyHash(hash)) =
+            alpha.transparent().copied()
+        else {
+            panic!("no P2PKH receiver");
+        };
+        let container = Container::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(Item::P2pkh(hash)),
+                Uitem::Data(Item::Unknown {
+                    typecode: 0x04,
+                    data: vec![0x42; 43],
+                }),
+            ],
+        )
+        .unwrap();
+        let ua = UnifiedAddress::try_from(container).unwrap().encode(&params);
+        let p = parse_address(regtest(), ua).unwrap();
+        assert_eq!((p.kind, p.payable), (AddressKind::Unified, false));
+        assert_eq!(
+            p.receivers,
+            [Receiver {
+                kind: ReceiverKind::Transparent,
+                address: Some(ALPHA_TRANSPARENT.into()),
+            }]
+        );
+        assert!(
+            p.unpayable
+                .as_deref()
+                .is_some_and(|m| m.ends_with(ALPHA_TRANSPARENT)),
+            "{:?}",
+            p.unpayable
+        );
+    }
+
+    /// A unified address with a Sapling receiver and no Orchard one is not
+    /// payable. Its transparent receiver is listed, and the reason names it.
+    #[test]
+    fn a_sapling_receiver_without_an_orchard_one_is_not_payable() {
+        let params = regtest().params().unwrap();
+        let Some(Address::Unified(alpha)) = Address::decode(&params, ALPHA_UA) else {
+            panic!("ALPHA_UA is not a unified address");
+        };
+        let ua = UnifiedAddress::from_receivers(
+            None,
+            alpha.sapling().copied(),
+            alpha.transparent().copied(),
+            None,
+            None,
+        )
+        .unwrap()
+        .encode(&params);
+        let p = parse_address(regtest(), ua).unwrap();
+        assert!(!p.payable);
+        assert_eq!((p.paid_pool, p.paid_address), (None, None));
+        assert_eq!(
+            p.receivers
+                .iter()
+                .map(|r| (r.kind, r.address.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (ReceiverKind::Sapling, None),
+                (ReceiverKind::Transparent, Some(ALPHA_TRANSPARENT)),
+            ]
+        );
+        assert!(
+            p.unpayable
+                .as_deref()
+                .is_some_and(|m| m.ends_with(ALPHA_TRANSPARENT)),
+            "{:?}",
+            p.unpayable
+        );
     }
 
     #[test]

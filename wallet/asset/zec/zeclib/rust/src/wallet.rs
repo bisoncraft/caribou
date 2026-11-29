@@ -21,7 +21,7 @@ use zcash_client_backend::{
         self, Account as _, AccountBirthday, SeedRelevance, WalletCommitmentTrees, WalletRead,
         WalletWrite,
         chain::{CommitmentTreeRoot, scan_cached_blocks},
-        ll::LowLevelWalletRead,
+        ll::{LowLevelWalletRead, LowLevelWalletWrite},
         wallet::{ConfirmationsPolicy, decrypt_and_store_transaction},
     },
     proto::service::TreeState,
@@ -252,6 +252,32 @@ fn coinbase_candidates(reader: &rusqlite::Connection) -> Result<Vec<TxId>, Walle
     ids.iter().map(|id| parse_txid(id)).collect()
 }
 
+/// The transactions the wallet created that are not mined, can expire, and
+/// were reported unmined by a server: their ID, expiry height and the chain
+/// tip at that report. Read before a rewind, which leaves these rows as they
+/// are.
+fn unmined_observations(
+    reader: &rusqlite::Connection,
+) -> Result<Vec<(TxId, u32, u32)>, WalletError> {
+    let mut stmt = reader
+        .prepare_cached(
+            "SELECT txid, expiry_height, confirmed_unmined_at_height FROM transactions
+             WHERE created IS NOT NULL
+               AND mined_height IS NULL
+               AND expiry_height > 0
+               AND confirmed_unmined_at_height IS NOT NULL",
+        )
+        .map_err(WalletError::database)?;
+    let rows: Vec<(Vec<u8>, u32, u32)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map_err(WalletError::database)?
+        .collect::<Result<_, _>>()
+        .map_err(WalletError::database)?;
+    rows.into_iter()
+        .map(|(id, expiry, at)| Ok((parse_txid(&id)?, expiry, at)))
+        .collect()
+}
+
 fn parse_account(uuid: &str) -> Result<AccountUuid, WalletError> {
     Uuid::parse_str(uuid)
         .map(AccountUuid::from_uuid)
@@ -280,6 +306,8 @@ fn parse_txid(bytes: &[u8]) -> Result<TxId, WalletError> {
         .map_err(|_| WalletError::invalid("a transaction ID is 32 bytes"))
 }
 
+/// Wraps a seed the FFI layer lifted, so that this copy is zeroized when it
+/// is dropped. The buffer it was lifted from is freed without zeroing.
 fn secret_seed(seed: Vec<u8>) -> Result<SecretVec<u8>, WalletError> {
     // Wrap before validating so that the bytes are zeroized on every path.
     let seed = SecretVec::new(seed);
@@ -317,6 +345,10 @@ impl Wallet {
     /// `seed` is only needed when a pending migration requires it, in which
     /// case opening without it fails with [`WalletError::SeedRequired`]. A
     /// new database never needs it.
+    ///
+    /// Only the copy of the seed this call works with is erased when it
+    /// returns. The copies made in passing it are not (see
+    /// [`send`](Wallet::send)).
     #[uniffi::constructor]
     pub fn open(
         db_path: String,
@@ -383,6 +415,10 @@ impl Wallet {
     /// hold funds, to the chain tip height at the time of the restore. It
     /// separates recovery progress from ordinary sync progress in the wallet
     /// summary. It is left unset for a new account.
+    ///
+    /// Only the copy of the seed this call works with is erased when it
+    /// returns. The copies made in passing it are not (see
+    /// [`send`](Wallet::send)).
     pub fn create_account(
         &self,
         name: String,
@@ -429,6 +465,10 @@ impl Wallet {
 
     /// Reports whether `seed` is the seed of at least one account derived in
     /// this wallet. It is false for a wallet with no derived accounts.
+    ///
+    /// Only the copy of the seed this call works with is erased when it
+    /// returns. The copies made in passing it are not (see
+    /// [`send`](Wallet::send)).
     pub fn is_seed_relevant(&self, seed: Vec<u8>) -> Result<bool, WalletError> {
         guard(|| {
             let seed = secret_seed(seed)?;
@@ -742,13 +782,13 @@ impl Wallet {
         guard(|| {
             let mut db = self.db();
             let candidates = coinbase_candidates(&self.reader())?;
-            // The rewind and the repair of the coinbase marks it clears are
-            // one database transaction: if a candidate cannot be read or
-            // stored again, nothing is rewound, and a coinbase output is
-            // never left looking like a regular one, not even by a crash
+            let observed = unmined_observations(&self.reader())?;
+            // The rewind and the repairs below are one database transaction:
+            // if a repair fails, nothing is rewound, not even by a crash
             // between the two.
             let rewound = db.transactionally(|wdb| {
                 let rewound = wdb.truncate_to_height(BlockHeight::from_u32(height))?;
+                // The coinbase marks the rewind clears.
                 for txid in candidates {
                     let Some(tx) = wdb.get_transaction(txid)? else {
                         continue;
@@ -756,6 +796,34 @@ impl Wallet {
                     if tx.transparent_bundle().is_some_and(|b| b.is_coinbase()) {
                         let mined_height = wdb.get_tx_height(txid)?;
                         decrypt_and_store_transaction(&self.params, wdb, &tx, mined_height)?;
+                    }
+                }
+                // A created transaction that a server reported unmined at a
+                // tip at or above its expiry has lost its status request
+                // (zcash_client_sqlite 0.23.0 wallet.rs:4055-4085), and the
+                // rewind resets the report only for a mined transaction
+                // (wallet.rs:4484-4489). Rewound below its expiry, the
+                // transaction can be mined again on the new branch, but
+                // nothing would ask, and check_created_settled would take it
+                // as expired. The request is armed again, and the report
+                // restated at the retained height, which the rewind sets as
+                // the chain tip (wallet.rs:4459-4463): what the server
+                // reported still holds for the blocks both branches share.
+                // The library truncates only to a scanned block
+                // (wallet.rs:4208-4240), whose scan range the trim keeps, so
+                // there is always a tip for the report to be recorded at.
+                // Both are calls of the library. A transaction mined and
+                // then rewound keeps its dormant request and has its report
+                // cleared by the library itself, and needs nothing here.
+                let tip = u32::from(rewound);
+                for (txid, expiry, at) in observed {
+                    if expiry > tip && at > tip {
+                        wdb.queue_tx_status(txid)?;
+                        LowLevelWalletWrite::set_transaction_status(
+                            wdb,
+                            txid,
+                            data_api::TransactionStatus::TxidNotRecognized,
+                        )?;
                     }
                 }
                 Ok::<_, SqliteClientError>(rewound)

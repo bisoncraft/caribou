@@ -68,8 +68,18 @@ pub enum WalletError {
     #[error("insufficient funds: {available} available, {required} required")]
     InsufficientFunds { available: u64, required: u64 },
 
+    /// The funds cover the payment and its fee, but the change left over,
+    /// `change` zatoshis, is below the smallest change output the wallet
+    /// makes, `threshold` zatoshis. A smaller payment, which leaves change of
+    /// at least the threshold, or a payment of everything, which leaves none,
+    /// can be made.
+    #[error("the change of {change} zatoshis would be below the smallest change of {threshold}")]
+    DustChange { change: u64, threshold: u64 },
+
     /// The wallet has not scanned far enough to build a transaction: it lacks
-    /// a chain tip or a note commitment tree anchor. Syncing resolves it.
+    /// a chain tip or a note commitment tree anchor, or does not yet know
+    /// whether a transaction it created and whose expiry has passed was
+    /// mined. Syncing resolves it.
     #[error("the wallet is not synced far enough to send: {message}")]
     NotSynced { message: String },
 
@@ -78,8 +88,12 @@ pub enum WalletError {
     FeeTooHigh { fee: u64, max_fee: u64 },
 
     /// The recipient cannot be paid by this wallet: an address of another
-    /// network, a Sapling address, a TEX address, or a unified address
-    /// without an Orchard or a transparent receiver.
+    /// network, a Sapling address, a TEX address, or a unified address whose
+    /// shielded receivers the wallet cannot pay (a Sapling receiver, or a
+    /// receiver of a kind the wallet does not know, without an Orchard one)
+    /// or that has no receiver the wallet pays. For a
+    /// unified address with a transparent receiver, the message names the
+    /// address that pays that receiver alone.
     #[error("unsupported recipient: {message}")]
     UnsupportedRecipient { message: String },
 

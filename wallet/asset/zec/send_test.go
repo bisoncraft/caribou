@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -265,7 +266,7 @@ func TestWithdrawWithDustChange(t *testing.T) {
 			return nil, &zeclib.InsufficientFundsError{Available: input, Required: amount + fee}
 		}
 		if change := input - amount - fee; change > 0 && change < dust {
-			return nil, &zeclib.InsufficientFundsError{Available: input, Required: input + dust - change}
+			return nil, &zeclib.DustChangeError{Change: change, Threshold: dust}
 		}
 		return &zeclib.TransferEstimate{Fee: fee}, nil
 	}
@@ -276,8 +277,13 @@ func TestWithdrawWithDustChange(t *testing.T) {
 		t.Fatalf("Withdraw: %v", err)
 	}
 	s := e.c.sent[0]
-	if s.amount+s.maxFee > 99_000 || s.maxFee != 15_000 {
+	if s.amount+s.maxFee > 99_000 || s.maxFee != 15_000 || 100_000-s.amount-s.maxFee < 5_000 {
 		t.Errorf("send: %+v", s)
+	}
+	// A plain send of that amount fails, with the reason in the message.
+	if _, err := e.w.Send("ufake-other", 84_000, feeRate); !errors.Is(err, zeclib.ErrDustChange) ||
+		!strings.Contains(err.Error(), "1000 zats of change") {
+		t.Errorf("a send with dust change: %v", err)
 	}
 }
 
