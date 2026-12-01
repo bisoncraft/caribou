@@ -119,6 +119,10 @@ type Manager struct {
 	idle  map[chainhash.Hash]int
 	// refundAt is the height the refund scripts were last read at.
 	refundAt int32
+	// refundSoon is set when the next read was brought forward, and
+	// refundRetrying when the read in progress was, so it is not brought
+	// forward again. Both are guarded by syncMu.
+	refundSoon, refundRetrying bool
 	// refundSeen are the masternodes the last read was of, and refundFailed the
 	// height each refund script that a server would not give failed at.
 	refundSeen   map[chainhash.Hash]struct{}

@@ -1119,3 +1119,108 @@ func TestRefundFetchFailureIsReadAgainSoon(t *testing.T) {
 		t.Fatalf("the dissolution waited for the next read: %v", err)
 	}
 }
+
+// A dissolution whose proof failed is looked for again in a few blocks too: the
+// height a history gave is tried at every read, not on the hint's cadence.
+func TestRefundProofFailureIsReadAgainSoon(t *testing.T) {
+	e := newEnv(t)
+	e.own(map[uint32][20]byte{2: e.idB}, 0)
+	m := e.manager()
+	if err := m.Track(rawTx(t, e.txB), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	e.chain.verboseErr = errors.New("verbose not supported")
+	e.refundHistory(e.b, 0, entry(heightD, e.hashD))
+	id := e.hashD.String()
+	proof := e.chain.proofs[id]
+	delete(e.chain.proofs, id)
+	e.later()
+	if err := m.Refresh(t.Context()); err == nil {
+		t.Fatal("the failed proof is hidden")
+	}
+	e.chain.proofs[id] = proof
+	e.chain.mu.Lock()
+	e.chain.tip += refundRetry
+	e.chain.headers[e.chain.tip] = synthHeader(chainhash.Hash{byte(e.chain.tip)}, e.chain.tip)
+	e.chain.mu.Unlock()
+	_ = m.Refresh(t.Context())
+	if _, err := m.SharedMN(t.Context(), e.b.ProTxHash, false); !errors.Is(err, ErrDissolved) {
+		t.Fatalf("the dissolution waited for the next read: %v", err)
+	}
+}
+
+// An entry that never fetches brings the next read forward once, then the reads
+// are refundEvery blocks apart again.
+func TestRefundFetchFailureIsBroughtForwardOnce(t *testing.T) {
+	e := newEnv(t)
+	e.own(map[uint32][20]byte{2: e.idB}, 0)
+	m := e.manager()
+	if err := m.Track(rawTx(t, e.txB), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	e.refundHistory(e.b, 0, entry(heightD, e.hashD))
+	delete(e.chain.raws, e.hashD.String())
+	advance := func(n int32) {
+		e.chain.mu.Lock()
+		e.chain.tip += n
+		e.chain.headers[e.chain.tip] = synthHeader(chainhash.Hash{byte(e.chain.tip)}, e.chain.tip)
+		e.chain.mu.Unlock()
+	}
+	reads := func() int {
+		e.chain.histTotal = 0
+		_ = m.Refresh(t.Context())
+		return e.chain.histTotal
+	}
+	advance(refundEvery)
+	if reads() == 0 {
+		t.Fatal("not read at the regular read")
+	}
+	advance(refundRetry)
+	if reads() == 0 {
+		t.Fatal("not read again soon")
+	}
+	advance(refundRetry)
+	if reads() != 0 {
+		t.Fatal("brought forward a second time")
+	}
+	advance(refundEvery - refundRetry)
+	if reads() == 0 {
+		t.Fatal("not read at the regular read after")
+	}
+}
+
+// A failure that is not a refusal is not said to leave a script unwatched.
+func TestTransientRefundFailureIsNotSaidUnwatched(t *testing.T) {
+	e := newEnv(t)
+	e.own(map[uint32][20]byte{2: e.idB}, 0)
+	m := e.manager()
+	if err := m.Track(rawTx(t, e.txB), 0); err != nil {
+		t.Fatal(err)
+	}
+	e.chain.refundErr = map[string]error{scriptHash(e.b.Shares[0].RefundScript): errors.New("connection reset")}
+	err := m.Refresh(t.Context())
+	if err == nil || strings.Contains(err.Error(), "not watched") {
+		t.Fatalf("%v", err)
+	}
+}
+
+// A rate limit is not a refusal for size, which would be asked again.
+func TestHistoryTooLarge(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"history too large":                  true,
+		"Too many history items for script":  true,
+		"too many requests":                  false,
+		"response too large for the channel": false,
+		"connection reset":                   false,
+	} {
+		if got := historyTooLarge(errors.New(msg)); got != want {
+			t.Errorf("%q: %v, want %v", msg, got, want)
+		}
+	}
+}

@@ -354,6 +354,7 @@ func (m *Manager) refundHistory(ctx context.Context, mns map[chainhash.Hash]*Sha
 		return nil, nil
 	}
 	m.refundAt = tip
+	m.refundRetrying, m.refundSoon = m.refundSoon, false
 	m.refundSeen = make(map[chainhash.Hash]struct{}, len(mns))
 	for h := range mns {
 		m.refundSeen[h] = struct{}{}
@@ -383,11 +384,14 @@ func (m *Manager) refundHistory(ctx context.Context, mns map[chainhash.Hash]*Sha
 		if err != nil {
 			// The others are still read: one script that a server will not
 			// give does not hide the rest.
-			errs = append(errs, fmt.Errorf("refund script history of masternodes %v is not watched: %w", owners[sh], err))
-			// Only a refusal is backed off: it will be refused again. Any
-			// other failure is asked again at the next read.
+			// Only a refusal is backed off: it will be refused again, and leaves
+			// the masternodes unwatched. Any other failure is asked again at the
+			// next read.
 			if historyTooLarge(err) {
 				m.refundFailed[sh] = tip
+				errs = append(errs, fmt.Errorf("refund script history of masternodes %v is not watched: %w", owners[sh], err))
+			} else {
+				errs = append(errs, fmt.Errorf("refund script history: %w", err))
 			}
 			continue
 		}
@@ -455,9 +459,15 @@ func (m *Manager) refundHistory(ctx context.Context, mns map[chainhash.Hash]*Sha
 }
 
 // readAgainSoon brings the next read of the refund scripts forward to refundRetry
-// blocks from tip, for a dissolution found in one that could not be fetched or
-// proven, which is not seen again until the scripts are read.
+// blocks from tip, once, for a dissolution found in one that could not be
+// fetched or proven, which is not seen again until the scripts are read.
 func (m *Manager) readAgainSoon(tip int32) {
+	// A read that was itself brought forward is not brought forward again, so
+	// an entry that never fetches costs a read every refundEvery blocks.
+	if m.refundRetrying {
+		return
+	}
+	m.refundSoon = true
 	m.refundAt = min(m.refundAt, tip-refundEvery+refundRetry)
 }
 
@@ -469,15 +479,18 @@ var errBelowHeaders = errors.New("transaction is below the chain's headers")
 // merkle proof against the header the chain holds. found is false if it is not
 // mined, or its block is not among the headers yet, and then it is looked for
 // again. A height the wallet has from its own transactions or a history, given
-// or told to Track, is tried first and kept if it does not prove, and one below the headers is final: nothing
-// can be proven there, which is errBelowHeaders. Otherwise the server says which
+// or told to Track, is tried first and kept if it does not prove, and one below
+// the headers is final: nothing can be proven there, which is errBelowHeaders. Otherwise the server says which
 // block, which is its word and only says where to ask: the proof decides, and
 // a block the chain has no header for is not yet synced to, whatever the server
 // says of how deep it is, so it never gives a transaction up. A server that does
 // not know the transaction is asked again only every askAgain blocks.
 func (m *Manager) proveMined(ctx context.Context, id chainhash.Hash, raw []byte, tip, height int32) (int32, chainhash.Hash, bool, error) {
 	hint := height
-	if hint == 0 {
+	// A height from a history is tried at every read; one from Track is the
+	// only one the wallet has, and is tried again only every askAgain blocks.
+	tracked := hint == 0
+	if tracked {
 		m.mu.RLock()
 		hint = m.hints[id]
 		m.mu.RUnlock()
@@ -490,7 +503,7 @@ func (m *Manager) proveMined(ctx context.Context, id chainhash.Hash, raw []byte,
 		m.mu.RLock()
 		last, tried := m.hintTried[id]
 		m.mu.RUnlock()
-		if !tried || tip-last >= askAgain {
+		if !tracked || !tried || tip-last >= askAgain {
 			block, err := m.prove(ctx, id, raw, hint)
 			if err == nil {
 				return hint, block, true, nil
@@ -499,9 +512,11 @@ func (m *Manager) proveMined(ctx context.Context, id chainhash.Hash, raw []byte,
 			// request may have timed out, or the server be a block behind, and
 			// nothing gives the height again. It is kept and tried again after
 			// askAgain blocks, and the server is asked which block now.
-			m.mu.Lock()
-			m.hintTried[id] = tip
-			m.mu.Unlock()
+			if tracked {
+				m.mu.Lock()
+				m.hintTried[id] = tip
+				m.mu.Unlock()
+			}
 		}
 	}
 	if last, ok := m.asked[id]; ok && tip-last < askAgain {
@@ -549,7 +564,7 @@ func scriptHash(script []byte) string {
 // of a script for its size, as ElectrumX and Fulcrum do.
 func historyTooLarge(err error) bool {
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "too large") || strings.Contains(msg, "too many")
+	return strings.Contains(msg, "history too large") || strings.Contains(msg, "too many history")
 }
 
 // unknownTx reports whether err is a server saying it has no such transaction,
