@@ -32,6 +32,13 @@ import (
 //     nothing, through the other shares' scripts. A dissolution that pays a
 //     wallet address is also added with Track when the wallet records it.
 //
+// A known limit: the dissolution that the wallet's own share is the actor of
+// and pays itself nothing is found only in the other shares' refund scripts. If
+// a server always refuses the history of every one of them, as it does a script
+// that is too busy, the wallet does not see it, and the error says which
+// masternodes are not watched. Electrum has no call that gives the spender of
+// a collateral without a history.
+//
 // Discover is the only thing that reads the shared script, to restore a wallet
 // that has no transaction to give.
 
@@ -247,6 +254,10 @@ func (m *Manager) Refresh(ctx context.Context) error {
 				m.seen[c.txid] = struct{}{}
 			case err != nil:
 				errs = append(errs, err)
+				if c.height > 0 {
+					// Found in a history, which is not read again for a while.
+					m.readAgainSoon(tip)
+				}
 			case ok:
 				up.Dissolutions[h] = Spend{Height: height, Block: block, TxID: c.txid, Tx: c.raw}
 			}
@@ -403,6 +414,7 @@ func (m *Manager) refundHistory(ctx context.Context, mns map[chainhash.Hash]*Sha
 			rawHex, err := m.chain.GetRawTransaction(ctx, e.TxHash)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("transaction %s: %w", e.TxHash, err))
+				m.readAgainSoon(tip)
 				continue
 			}
 			raw, err := hex.DecodeString(rawHex)
@@ -440,6 +452,13 @@ func (m *Manager) refundHistory(ctx context.Context, mns map[chainhash.Hash]*Sha
 		}
 	}
 	return cands, errors.Join(errs...)
+}
+
+// readAgainSoon brings the next read of the refund scripts forward to refundRetry
+// blocks from tip, for a dissolution found in one that could not be fetched or
+// proven, which is not seen again until the scripts are read.
+func (m *Manager) readAgainSoon(tip int32) {
+	m.refundAt = min(m.refundAt, tip-refundEvery+refundRetry)
 }
 
 // errBelowHeaders is returned by proveMined for a transaction in a block below
@@ -556,6 +575,9 @@ const (
 	// The wallet is told of a dissolution that pays its own share, which it
 	// subscribes to, so this is for one that does not, and for a restore.
 	refundEvery = 10
+	// refundRetry is how many blocks pass before the refund scripts are read
+	// again after a dissolution in one could not be fetched or proven.
+	refundRetry = 2
 	// refundBackoff is how many blocks pass before a refund script that the
 	// server refused for its size is asked for again.
 	refundBackoff = 60

@@ -1086,3 +1086,36 @@ func TestRefusedRefundScriptNamesTheMasternode(t *testing.T) {
 		t.Fatalf("the masternode is not named: %v", err)
 	}
 }
+
+// A dissolution found in a history whose transaction could not be fetched is
+// looked for again in a few blocks, not when the scripts are next read.
+func TestRefundFetchFailureIsReadAgainSoon(t *testing.T) {
+	e := newEnv(t)
+	e.own(map[uint32][20]byte{2: e.idB}, 0)
+	m := e.manager()
+	if err := m.Track(rawTx(t, e.txB), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	e.refundHistory(e.b, 0, entry(heightD, e.hashD))
+	id := e.hashD.String()
+	raw := e.chain.raws[id]
+	delete(e.chain.raws, id)
+	e.later()
+	if err := m.Refresh(t.Context()); err == nil {
+		t.Fatal("the failed fetch is hidden")
+	}
+	e.chain.raws[id] = raw
+	e.chain.mu.Lock()
+	e.chain.tip += refundRetry
+	e.chain.headers[e.chain.tip] = synthHeader(chainhash.Hash{byte(e.chain.tip)}, e.chain.tip)
+	e.chain.mu.Unlock()
+	if err := m.Refresh(t.Context()); err != nil {
+		t.Fatalf("%v", err)
+	}
+	if _, err := m.SharedMN(t.Context(), e.b.ProTxHash, false); !errors.Is(err, ErrDissolved) {
+		t.Fatalf("the dissolution waited for the next read: %v", err)
+	}
+}
