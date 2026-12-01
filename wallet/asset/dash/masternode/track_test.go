@@ -997,3 +997,92 @@ func TestReorgedHintIsTriedOnce(t *testing.T) {
 		t.Fatalf("%d more merkle requests for a registration that is not mined", got-before)
 	}
 }
+
+// A merkle request that fails does not take the wallet's own height away: it
+// is the only one a registration gets, and a server without verbose
+// transactions cannot say where else to look.
+func TestFailedMerkleRequestKeepsTheHint(t *testing.T) {
+	e, m := trackedEnv(t)
+	e.chain.verboseErr = errors.New("verbose not supported")
+	if err := m.Track(rawTx(t, e.txA), heightA); err != nil {
+		t.Fatal(err)
+	}
+	id := e.a.ProTxHash.String()
+	proof := e.chain.proofs[id]
+	delete(e.chain.proofs, id)
+	if err := m.Refresh(t.Context()); err != nil {
+		t.Logf("refresh: %v", err)
+	}
+	e.chain.proofs[id] = proof
+	for range 3 {
+		e.later()
+		if err := m.Refresh(t.Context()); err != nil {
+			t.Logf("refresh: %v", err)
+		}
+	}
+	if m.StakedAmount() == 0 {
+		t.Fatal("the registration is not proven by the wallet's height after a failed request")
+	}
+}
+
+// A hint that does not prove is asked for again only every askAgain blocks, so
+// keeping it does not cost a request on every block.
+func TestFailedHintIsNotRetriedEveryBlock(t *testing.T) {
+	e, m := trackedEnv(t)
+	e.chain.verboseErr = errors.New("verbose not supported")
+	if err := m.Track(rawTx(t, e.txA), heightA); err != nil {
+		t.Fatal(err)
+	}
+	delete(e.chain.proofs, e.a.ProTxHash.String())
+	_ = m.Refresh(t.Context())
+	calls := e.chain.merkleCalls[e.a.ProTxHash.String()]
+	for range 5 {
+		_ = m.Refresh(t.Context())
+	}
+	if got := e.chain.merkleCalls[e.a.ProTxHash.String()]; got != calls {
+		t.Fatalf("%d merkle requests at the same height, want %d", got, calls)
+	}
+}
+
+// Only a server refusing a script for its size backs it off: a timeout is
+// asked again at the next read.
+func TestTransientRefundFailureIsNotBackedOff(t *testing.T) {
+	e := newEnv(t)
+	e.own(map[uint32][20]byte{2: e.idB}, 0)
+	if len(e.b.Shares) < 2 {
+		t.Skip("the masternode has one share")
+	}
+	m := e.manager()
+	if err := m.Track(rawTx(t, e.txB), 0); err != nil {
+		t.Fatal(err)
+	}
+	bad := scriptHash(e.b.Shares[0].RefundScript)
+	e.chain.refundErr = map[string]error{bad: errors.New("connection reset")}
+	if err := m.Refresh(t.Context()); err == nil {
+		t.Fatal("the failure is hidden")
+	}
+	e.chain.refundErr = nil
+	e.chain.histTotal = 0
+	e.later()
+	if err := m.Refresh(t.Context()); err != nil {
+		t.Fatalf("%v", err)
+	}
+	if e.chain.histTotal != len(e.b.Shares) {
+		t.Fatalf("read %d histories, want all %d", e.chain.histTotal, len(e.b.Shares))
+	}
+}
+
+// What is refused says which masternode it leaves unwatched.
+func TestRefusedRefundScriptNamesTheMasternode(t *testing.T) {
+	e := newEnv(t)
+	e.own(map[uint32][20]byte{2: e.idB}, 0)
+	m := e.manager()
+	if err := m.Track(rawTx(t, e.txB), 0); err != nil {
+		t.Fatal(err)
+	}
+	e.chain.refundErr = map[string]error{scriptHash(e.b.Shares[0].RefundScript): errors.New("history too large")}
+	err := m.Refresh(t.Context())
+	if err == nil || !strings.Contains(err.Error(), e.b.ProTxHash.String()) {
+		t.Fatalf("the masternode is not named: %v", err)
+	}
+}

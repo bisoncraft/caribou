@@ -102,6 +102,10 @@ type Manager struct {
 	// hints are heights where Track was told a transaction is mined, tried
 	// before asking the server. They are not saved.
 	hints map[chainhash.Hash]int32
+	// hintTried is the height a hint last failed to prove at, so it is tried
+	// again only every askAgain blocks. It is guarded by mu and is cleared
+	// with its hint.
+	hintTried map[chainhash.Hash]int32
 
 	// seen are the transactions of a refund script's history that a Refresh
 	// has read and that do not spend a collateral of the wallet's, so it need
@@ -125,6 +129,7 @@ type Manager struct {
 func (m *Manager) hint(id chainhash.Hash, height int32) {
 	m.mu.Lock()
 	m.hints[id] = height
+	delete(m.hintTried, id)
 	m.mu.Unlock()
 }
 
@@ -132,7 +137,7 @@ func (m *Manager) hint(id chainhash.Hash, height int32) {
 func NewManager(chain Chain, store *Store, keys KeyDeriver, coinType uint32, net *chaincfg.Params) (*Manager, error) {
 	m := &Manager{
 		chain: chain, store: store, keys: keys, coinType: coinType, net: net,
-		hints: make(map[chainhash.Hash]int32), seen: make(map[chainhash.Hash]struct{}),
+		hints: make(map[chainhash.Hash]int32), hintTried: make(map[chainhash.Hash]int32), seen: make(map[chainhash.Hash]struct{}),
 		asked: make(map[chainhash.Hash]int32), refundSeen: make(map[chainhash.Hash]struct{}), refundFailed: make(map[string]int32), idle: make(map[chainhash.Hash]int),
 	}
 	snap, err := store.Load()

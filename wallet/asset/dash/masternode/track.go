@@ -25,11 +25,12 @@ import (
 //   - A registration the wallet has the transaction of is added with Track, and
 //     proven by a merkle proof once it is mined. The wallet has it, as the
 //     registration spends its own funds.
-//   - A dissolution of a share of the wallet's pays that share's refund script,
-//     which Dash Core enforces for every share but the actor's, so Refresh reads
-//     the history of those scripts, which is the wallet's own. The actor's own
-//     output is optional, so a dissolution the wallet's actor made may pay
-//     nothing to it, and it is added with Track.
+//   - A dissolution pays the refund script of every share but the actor's,
+//     which Dash Core enforces, so Refresh reads the history of the refund
+//     scripts of the shares of the masternodes the wallet holds. That finds a
+//     dissolution that the wallet's share is the actor of and pays itself
+//     nothing, through the other shares' scripts. A dissolution that pays a
+//     wallet address is also added with Track when the wallet records it.
 //
 // Discover is the only thing that reads the shared script, to restore a wallet
 // that has no transaction to give.
@@ -78,6 +79,7 @@ func (m *Manager) Track(raw []byte, height int32) error {
 	if height > 0 {
 		m.mu.Lock()
 		m.hints[id] = height
+		delete(m.hintTried, id)
 		m.mu.Unlock()
 	}
 	return nil
@@ -115,6 +117,7 @@ func (m *Manager) TrackTxID(ctx context.Context, id chainhash.Hash) error {
 func (m *Manager) Untrack(id chainhash.Hash) error {
 	m.mu.Lock()
 	delete(m.hints, id)
+	delete(m.hintTried, id)
 	m.mu.Unlock()
 	return m.store.Save(Update{Untrack: []chainhash.Hash{id}})
 }
@@ -276,16 +279,20 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	}
 	// A hint has done its work once the transaction is proven or given up.
 	m.mu.Lock()
-	for _, id := range up.Untrack {
+	drop := func(id chainhash.Hash) {
 		delete(m.hints, id)
+		delete(m.hintTried, id)
+	}
+	for _, id := range up.Untrack {
+		drop(id)
 	}
 	for _, r := range up.Registrations {
 		if tx, err := decodeTx(r.Tx); err == nil {
-			delete(m.hints, tx.TxHash())
+			drop(tx.TxHash())
 		}
 	}
 	for _, sp := range up.Dissolutions {
-		delete(m.hints, sp.TxID)
+		drop(sp.TxID)
 	}
 	m.mu.Unlock()
 	if unprovable > 0 {
@@ -305,6 +312,9 @@ func (m *Manager) refundHistory(ctx context.Context, mns map[chainhash.Hash]*Sha
 	// of all the shares has every dissolution, including one that the wallet's
 	// share is the actor of and pays itself nothing.
 	scripts := make(map[string]struct{})
+	// owners are the masternodes each script is a share's of, to say which a
+	// refused script leaves unwatched.
+	owners := make(map[string][]chainhash.Hash)
 	// A masternode that was not held at the last read is read at once, not
 	// when the next read is due.
 	fresh := false
@@ -319,7 +329,11 @@ func (m *Manager) refundHistory(ctx context.Context, mns map[chainhash.Hash]*Sha
 	minHeight := int32(0)
 	for _, mn := range mns {
 		for i := range mn.Shares {
-			scripts[scriptHash(mn.Shares[i].RefundScript)] = struct{}{}
+			sh := scriptHash(mn.Shares[i].RefundScript)
+			scripts[sh] = struct{}{}
+			if !slices.Contains(owners[sh], mn.ProTxHash) {
+				owners[sh] = append(owners[sh], mn.ProTxHash)
+			}
 			if minHeight == 0 || mn.RegisteredHeight < minHeight {
 				minHeight = mn.RegisteredHeight
 			}
@@ -338,13 +352,19 @@ func (m *Manager) refundHistory(ctx context.Context, mns map[chainhash.Hash]*Sha
 		hashes = append(hashes, sh)
 	}
 	slices.Sort(hashes)
+	// A script of a masternode that is no longer held is not waited on.
+	for sh := range m.refundFailed {
+		if _, ok := scripts[sh]; !ok {
+			delete(m.refundFailed, sh)
+		}
+	}
 
 	var cands []*candidate
 	var errs []error
 	listed := make(map[chainhash.Hash]struct{})
 	for _, sh := range hashes {
-		// A script that a server would not give, such as one that is too busy,
-		// is not asked for again for a while.
+		// A script that a server refuses for its size is not asked for again
+		// for a while.
 		if last, ok := m.refundFailed[sh]; ok && tip-last < refundBackoff {
 			continue
 		}
@@ -352,8 +372,12 @@ func (m *Manager) refundHistory(ctx context.Context, mns map[chainhash.Hash]*Sha
 		if err != nil {
 			// The others are still read: one script that a server will not
 			// give does not hide the rest.
-			errs = append(errs, fmt.Errorf("refund script history: %w", err))
-			m.refundFailed[sh] = tip
+			errs = append(errs, fmt.Errorf("refund script history of masternodes %v is not watched: %w", owners[sh], err))
+			// Only a refusal is backed off: it will be refused again. Any
+			// other failure is asked again at the next read.
+			if historyTooLarge(err) {
+				m.refundFailed[sh] = tip
+			}
 			continue
 		}
 		delete(m.refundFailed, sh)
@@ -426,7 +450,7 @@ var errBelowHeaders = errors.New("transaction is below the chain's headers")
 // merkle proof against the header the chain holds. found is false if it is not
 // mined, or its block is not among the headers yet, and then it is looked for
 // again. A height the wallet has from its own transactions or a history, given
-// or told to Track, is tried first, and one below the headers is final: nothing
+// or told to Track, is tried first and kept if it does not prove, and one below the headers is final: nothing
 // can be proven there, which is errBelowHeaders. Otherwise the server says which
 // block, which is its word and only says where to ask: the proof decides, and
 // a block the chain has no header for is not yet synced to, whatever the server
@@ -444,14 +468,22 @@ func (m *Manager) proveMined(ctx context.Context, id chainhash.Hash, raw []byte,
 		return 0, chainhash.Hash{}, false, errBelowHeaders
 	}
 	if hint >= start && hint > 0 && hint <= tip {
-		if block, err := m.prove(ctx, id, raw, hint); err == nil {
-			return hint, block, true, nil
+		m.mu.RLock()
+		last, tried := m.hintTried[id]
+		m.mu.RUnlock()
+		if !tried || tip-last >= askAgain {
+			block, err := m.prove(ctx, id, raw, hint)
+			if err == nil {
+				return hint, block, true, nil
+			}
+			// A proof that failed does not make the wallet's height wrong: the
+			// request may have timed out, or the server be a block behind, and
+			// nothing gives the height again. It is kept and tried again after
+			// askAgain blocks, and the server is asked which block now.
+			m.mu.Lock()
+			m.hintTried[id] = tip
+			m.mu.Unlock()
 		}
-		// A hint that did not prove is tried once: the block is somewhere else,
-		// or the transaction is not in one.
-		m.mu.Lock()
-		delete(m.hints, id)
-		m.mu.Unlock()
 	}
 	if last, ok := m.asked[id]; ok && tip-last < askAgain {
 		return 0, chainhash.Hash{}, false, nil
@@ -494,6 +526,13 @@ func scriptHash(script []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// historyTooLarge reports whether err is a server refusing to give the history
+// of a script for its size, as ElectrumX and Fulcrum do.
+func historyTooLarge(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "too large") || strings.Contains(msg, "too many")
+}
+
 // unknownTx reports whether err is a server saying it has no such transaction,
 // which a transaction that was dropped or double spent is.
 func unknownTx(err error) bool {
@@ -518,7 +557,7 @@ const (
 	// subscribes to, so this is for one that does not, and for a restore.
 	refundEvery = 10
 	// refundBackoff is how many blocks pass before a refund script that the
-	// server would not give is asked for again.
+	// server refused for its size is asked for again.
 	refundBackoff = 60
 	// idleLimit is how many Refreshes a tracked dissolution spends nothing the
 	// wallet holds before it is no longer tracked.
