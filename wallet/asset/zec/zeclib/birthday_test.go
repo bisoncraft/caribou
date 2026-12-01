@@ -6,9 +6,11 @@ package zeclib
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -186,11 +188,25 @@ func TestHeightForTimeBelowTheFloor(t *testing.T) {
 	}
 }
 
+// fixtureAnchors is a fixed mainnet table for the tests of the cap and of
+// checkAnchors, kept apart from the compiled table so that appending to that
+// breaks no test: the activations of NU6.3 and NU7 as compiled, the first
+// interval anchor at exactly its expected time, and the activation of a
+// later upgrade 3,500 blocks and a day after it, which is 44 blocks more
+// than the day's expected 3,456.
+var fixtureAnchors = []birthdayAnchor{
+	{height: 3_428_143, time: 1_785_247_643, spacing: 75, upgrade: "NU6.3"},
+	{height: 3_543_405, time: 1_793_932_442, spacing: 25, upgrade: "NU7"},
+	{height: 3_858_405, time: 1_793_932_442 + 315_000*25, spacing: 25},
+	{height: 3_861_905, time: 1_793_932_442 + 315_000*25 + 86_400, spacing: 25, upgrade: "later"},
+}
+
 // The cap is the last anchor at or before the target, plus the blocks
 // expected from it to the target less the skew, less the allowance.
 func TestBirthdayCap(t *testing.T) {
 	skew := int64(capSkew / time.Second)
-	nu63, nu7 := mainnetAnchors[0], mainnetAnchors[1]
+	anchors := fixtureAnchors[:2]
+	nu63, nu7 := anchors[0], anchors[1]
 	tests := []struct {
 		name   string
 		target int64
@@ -209,7 +225,7 @@ func TestBirthdayCap(t *testing.T) {
 		{"the latest time", math.MaxInt64, nu7.height + math.MaxUint32 - (math.MaxUint32*capAllowancePercent+99)/100},
 	}
 	for _, tt := range tests {
-		got, ok := birthdayCap(mainnetAnchors, tt.target)
+		got, ok := birthdayCap(anchors, tt.target)
 		if !ok || got != tt.want {
 			t.Errorf("%s: %d %t, want %d", tt.name, got, ok, tt.want)
 		}
@@ -219,16 +235,220 @@ func TestBirthdayCap(t *testing.T) {
 	}
 }
 
-// The cap holds against the measured chain: estimated from each anchor for
-// the time of the next one, it is below the next anchor's height.
-func TestBirthdayCapBelowTheMeasuredChain(t *testing.T) {
-	for name, anchors := range map[string][]birthdayAnchor{"mainnet": mainnetAnchors, "testnet": testnetAnchors} {
-		for i := 1; i < len(anchors); i++ {
-			got, _ := birthdayCap(anchors[:i], anchors[i].time)
-			if got > anchors[i].height {
-				t.Errorf("%s: the cap %d at the time of anchor %d is above its height %d", name, got, i, anchors[i].height)
-			}
+// anchorPolicy is what checkAnchors holds a table to.
+type anchorPolicy struct {
+	// activation is the height of the first anchor, the activation of
+	// NU6.3.
+	activation uint32
+	// mainnet has interval anchors, and its heights are checked against
+	// the times between anchors.
+	mainnet bool
+	// intervalsFrom is the height of the anchor from which interval
+	// anchors are required.
+	intervalsFrom uint32
+}
+
+var (
+	// The interval policy took effect at the activation of NU7. The span
+	// from NU6.3 to NU7 predates it and has no interval anchor.
+	mainnetAnchorPolicy = anchorPolicy{activation: mainnetIronwoodActivation, mainnet: true, intervalsFrom: 3_543_405}
+	testnetAnchorPolicy = anchorPolicy{activation: testnetIronwoodActivation}
+	fixtureAnchorPolicy = anchorPolicy{activation: 3_428_143, mainnet: true, intervalsFrom: 3_543_405}
+)
+
+// fastAllowance returns how many blocks the count from one mainnet anchor to
+// the next may run above the count expected in the time between them, for
+// expected blocks at the spacing. More blocks than that make the later
+// anchor too high for its time, the unsafe direction. The allowance is set
+// under a model and catches a gross error, such as a mistyped time; it proves
+// nothing, and the time itself is checked by TestBirthdayAnchorTimes. Its
+// three terms:
+//
+//   - Chance: 4 standard deviations of the count of a Poisson process, the
+//     square root of the expected count. That is 2,245 blocks over a full
+//     interval of 315,000, and 236 over the 3,456 of a day.
+//   - Drift: 0.1%. Zcash retargets every block from an average of the 17
+//     before it, so a lasting fast drift needs a hashrate that keeps
+//     growing, and comes to about that growth over the adjustment's time
+//     constant of under a hundred blocks: some 0.03% for a hashrate that
+//     triples within an interval. The drift measured so far was slow, 0.5%
+//     before NU7 and 0.04% after, which says nothing about the drift to
+//     come.
+//   - Block times: capSkew in blocks of the spacing. An anchor's time can
+//     be up to 90 minutes ahead of the median before it, which makes the
+//     time from it to the next anchor short, and a short span is
+//     dominated by this term.
+//
+// For a full interval at the 25-second spacing the allowance is 2,848
+// blocks, and an anchor time 19 hours 41 minutes or more too early is
+// rejected. An error smaller than that passes and is left to the live test.
+func fastAllowance(expected, spacing int64) int64 {
+	return int64(math.Ceil(4*math.Sqrt(float64(expected)))) + expected/1000 + int64(capSkew/time.Second)/spacing
+}
+
+// checkAnchors returns what is wrong with an anchor table under the policy:
+//
+//   - heights and times that do not ascend, or a time or spacing that is not
+//     positive;
+//   - a first anchor that is not the activation of NU6.3;
+//   - on mainnet, an anchor that is neither an activation nor exactly
+//     anchorInterval above the anchor before it with the same spacing, and
+//     from intervalsFrom on, an activation above an interval anchor that was
+//     due before it (an activation that falls on the interval is the one
+//     entry);
+//   - on testnet, an anchor that is not an activation;
+//   - an anchor below the cap from the anchor before it, at its time;
+//   - on mainnet, an anchor above the count expected from the anchor before
+//     it by more than fastAllowance. Testnet's minimum-difficulty blocks
+//     come about three times faster than its target spacing, so its heights
+//     cannot be checked that way.
+//
+// Whether an upgrade activates where an anchor says is checked by
+// TestBirthdayAnchorActivations. The spacing after an activation is checked
+// against the consensus parameters by the release checklist.
+func checkAnchors(anchors []birthdayAnchor, policy anchorPolicy) []error {
+	var errs []error
+	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
+	if len(anchors) == 0 {
+		fail("no anchors")
+		return errs
+	}
+	if a := anchors[0]; a.height != policy.activation || a.upgrade != "NU6.3" {
+		fail("the first anchor is %q at %d, not NU6.3 at %d", a.upgrade, a.height, policy.activation)
+	}
+	for i, a := range anchors {
+		if a.time <= 0 || a.spacing <= 0 {
+			fail("anchor %d at %d has the time %d and the spacing %d", i, a.height, a.time, a.spacing)
 		}
+	}
+	if len(errs) > 0 {
+		return errs
+	}
+	for i := 1; i < len(anchors); i++ {
+		a, prev := anchors[i], anchors[i-1]
+		if a.height <= prev.height || a.time <= prev.time {
+			fail("anchor %d at %d, time %d, does not follow anchor %d at %d, time %d",
+				i, a.height, a.time, i-1, prev.height, prev.time)
+			continue
+		}
+		interval := anchorIntervalBlocks(prev.spacing)
+		switch {
+		case !policy.mainnet:
+			if a.upgrade == "" {
+				fail("anchor %d at %d is not an activation", i, a.height)
+			}
+		case a.upgrade != "":
+			if prev.height >= policy.intervalsFrom && a.height-prev.height > interval {
+				fail("an interval anchor was due at %d, before the activation of %s at %d",
+					prev.height+interval, a.upgrade, a.height)
+			}
+		case a.height != prev.height+interval || a.spacing != prev.spacing:
+			fail("anchor %d at %d with the spacing %d is neither an activation nor %d blocks above anchor %d with its spacing of %d",
+				i, a.height, a.spacing, interval, i-1, prev.spacing)
+		}
+		if limit, _ := birthdayCap(anchors[:i], a.time); limit > a.height {
+			fail("the cap %d at the time of anchor %d is above its height %d", limit, i, a.height)
+		}
+		if !policy.mainnet {
+			continue
+		}
+		expected := (a.time - prev.time) / prev.spacing
+		if blocks := int64(a.height - prev.height); blocks > expected+fastAllowance(expected, prev.spacing) {
+			fail("anchor %d at %d is %d blocks above anchor %d, more than the %d expected in the time between them allow",
+				i, a.height, blocks, i-1, expected)
+		}
+	}
+	return errs
+}
+
+// The compiled tables follow the maintenance policy, and each anchor is
+// consistent with the one before it.
+func TestBirthdayAnchorTables(t *testing.T) {
+	if anchorInterval%(25*time.Second) != 0 || anchorIntervalBlocks(25) != 315_000 {
+		t.Errorf("the interval is %d blocks at 25 seconds", anchorIntervalBlocks(25))
+	}
+	for _, err := range checkAnchors(mainnetAnchors, mainnetAnchorPolicy) {
+		t.Errorf("mainnet: %v", err)
+	}
+	for _, err := range checkAnchors(testnetAnchors, testnetAnchorPolicy) {
+		t.Errorf("testnet: %v", err)
+	}
+}
+
+// spacingChange returns the first three fixture anchors followed by an
+// activation that changes the spacing to spacing, 3,500 blocks and a day
+// after the interval anchor, and the interval anchor after it, interval
+// blocks higher at exactly its expected time.
+func spacingChange(spacing int64, interval uint32) []birthdayAnchor {
+	a := slices.Clone(fixtureAnchors[:3])
+	activation := birthdayAnchor{height: a[2].height + 3_500, time: a[2].time + 86_400, spacing: spacing, upgrade: "later"}
+	next := birthdayAnchor{height: activation.height + interval, time: activation.time + int64(interval)*spacing, spacing: spacing}
+	return append(a, activation, next)
+}
+
+// Well-formed tables pass checkAnchors, and a mistyped or misplaced entry
+// fails it.
+func TestBirthdayAnchorTablesCatchMistypedEntries(t *testing.T) {
+	const day = 86_400
+	nu7 := fixtureAnchors[1]
+	for name, table := range map[string][]birthdayAnchor{
+		"the fixture": fixtureAnchors,
+		"an activation on the interval": {fixtureAnchors[0], nu7,
+			{height: nu7.height + 315_000, time: nu7.time + 315_000*25, spacing: 25, upgrade: "later"}},
+		// An activation that changes the spacing sets the interval in
+		// blocks of the new spacing for the anchor after it.
+		"a slower spacing": spacingChange(75, 105_000),
+		"a faster spacing": spacingChange(15, 525_000),
+		"an interval anchor's time 19 hours early": func() []birthdayAnchor {
+			a := slices.Clone(fixtureAnchors[:3])
+			a[2].time -= 19 * 3_600
+			return a
+		}(),
+	} {
+		if errs := checkAnchors(table, fixtureAnchorPolicy); len(errs) > 0 {
+			t.Errorf("%s: %v", name, errs)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func([]birthdayAnchor) []birthdayAnchor
+		want   string
+	}{
+		{"an interval anchor a block high", func(a []birthdayAnchor) []birthdayAnchor { a[2].height++; return a }, "neither"},
+		{"an interval anchor a block low", func(a []birthdayAnchor) []birthdayAnchor { a[2].height--; return a }, "neither"},
+		{"an interval anchor with another spacing", func(a []birthdayAnchor) []birthdayAnchor { a[2].spacing = 75; return a }, "neither"},
+		{"an interval anchor's time 20 hours early", func(a []birthdayAnchor) []birthdayAnchor { a[2].time -= 20 * 3_600; return a[:3] }, "expected"},
+		{"an interval anchor's time a month late", func(a []birthdayAnchor) []birthdayAnchor { a[2].time += 30 * day; return a }, "the cap"},
+		{"an activation's time two days early", func(a []birthdayAnchor) []birthdayAnchor { a[1].time -= 2 * day; return a }, "expected"},
+		{"an activation's time a month late", func(a []birthdayAnchor) []birthdayAnchor { a[1].time += 30 * day; return a }, "the cap"},
+		{"a short span's time 4 hours early", func(a []birthdayAnchor) []birthdayAnchor { a[3].time -= 4 * 3_600; return a }, "expected"},
+		{"an activation's height with a digit dropped", func(a []birthdayAnchor) []birthdayAnchor { a[1].height = 354_340; return a }, "does not follow"},
+		{"an activation's height with a digit added", func(a []birthdayAnchor) []birthdayAnchor { a[1].height = 35_434_050; return a }, "expected"},
+		{"a time with a digit dropped", func(a []birthdayAnchor) []birthdayAnchor { a[1].time = 179_393_244; return a }, "does not follow"},
+		{"the anchors out of order", func(a []birthdayAnchor) []birthdayAnchor { a[1], a[2] = a[2], a[1]; return a }, "does not follow"},
+		{"an activation past a due interval anchor", func(a []birthdayAnchor) []birthdayAnchor {
+			return []birthdayAnchor{a[0], a[1], {height: nu7.height + 315_001, time: nu7.time + 315_001*25, spacing: 25, upgrade: "later"}}
+		}, "was due at 3858405"},
+		{"the old spacing's interval after a spacing change", func([]birthdayAnchor) []birthdayAnchor { return spacingChange(75, 315_000) }, "neither"},
+		{"no first activation", func(a []birthdayAnchor) []birthdayAnchor { a[0].upgrade = ""; return a }, "not NU6.3"},
+		{"no spacing", func(a []birthdayAnchor) []birthdayAnchor { a[1].spacing = 0; return a }, "the spacing 0"},
+	} {
+		errs := checkAnchors(tc.mutate(slices.Clone(fixtureAnchors)), fixtureAnchorPolicy)
+		if !slices.ContainsFunc(errs, func(err error) bool { return strings.Contains(err.Error(), tc.want) }) {
+			t.Errorf("%s: %v, want an error with %q", tc.name, errs, tc.want)
+		}
+	}
+	testnet := []birthdayAnchor{
+		{height: 4_134_000, time: 1_783_188_510, spacing: 75, upgrade: "NU6.3"},
+		{height: 4_465_026, time: 1_791_138_105, spacing: 25, upgrade: "NU7"},
+		{height: 4_900_000, time: 1_791_138_105 + 100*day, spacing: 25},
+	}
+	policy := anchorPolicy{activation: 4_134_000}
+	if errs := checkAnchors(testnet[:2], policy); len(errs) > 0 {
+		t.Errorf("the testnet activations: %v", errs)
+	}
+	if errs := checkAnchors(testnet, policy); len(errs) != 1 || !strings.Contains(errs[0].Error(), "not an activation") {
+		t.Errorf("an interval anchor on testnet: %v", errs)
 	}
 }
 

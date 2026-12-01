@@ -168,6 +168,40 @@ func TestOpenNetworks(t *testing.T) {
 	}
 }
 
+// Every birthday anchor named as an activation is where the library's
+// consensus branch changes, and no upgrade activates between two anchors.
+// Branch IDs do not recur, so a branch that is the same at both ends of a
+// range is the same throughout it. An upgrade the library schedules above
+// the last anchor has no block time yet and is not checked.
+func TestBirthdayAnchorActivations(t *testing.T) {
+	for _, network := range []Network{Mainnet, Testnet} {
+		be, err := openBackend(filepath.Join(t.TempDir(), "wallet.sqlite"), network, nil)
+		if err != nil {
+			t.Fatalf("openBackend on %s: %v", network, err)
+		}
+		branch := func(height uint32) uint32 {
+			id, err := be.consensusBranchID(height)
+			if err != nil {
+				t.Fatalf("consensusBranchID(%d) on %s: %v", height, network, err)
+			}
+			return id
+		}
+		anchors := network.birthdayAnchors()
+		for i, a := range anchors {
+			if a.upgrade != "" && branch(a.height-1) == branch(a.height) {
+				t.Errorf("%s: anchor %d names %s, which does not activate at %d", network, i, a.upgrade, a.height)
+			}
+			if i > 0 && branch(anchors[i-1].height) != branch(a.height-1) {
+				t.Errorf("%s: an upgrade activates between anchors %d and %d, at %d and %d",
+					network, i-1, i, anchors[i-1].height, a.height)
+			}
+		}
+		if err := be.close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+	}
+}
+
 func TestFFIAccountsAndAddresses(t *testing.T) {
 	srv := newFakeLwd(t, 150)
 	be := openTestBackend(t, nil)

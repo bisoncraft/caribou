@@ -36,21 +36,58 @@ const (
 	capAllowancePercent = 3
 )
 
-// birthdayAnchor is a block whose height and time are compiled in: the
-// activation of a network upgrade, with the target spacing of the blocks
-// after it.
+// birthdayAnchor is a block whose height and time are compiled in, with the
+// target spacing of the blocks after it: the activation of a network
+// upgrade, or a block a whole anchorInterval after the anchor before it.
 type birthdayAnchor struct {
 	height  uint32
 	time    int64 // Unix seconds
 	spacing int64 // seconds
+	// upgrade is the network upgrade that activates at height, or empty
+	// for an anchor at an interval.
+	upgrade string
 }
 
+// anchorInterval is the time between mainnet anchors after the latest
+// activation: 315,000 blocks at the 25-second spacing, about three months.
+// The interval in blocks follows the spacing, so an upgrade that changes the
+// spacing sets a new one. Zcash retargets every block, so there is no
+// retarget period to align it to.
+const anchorInterval = 7_875_000 * time.Second
+
+// anchorIntervalBlocks is anchorInterval in blocks of the spacing.
+func anchorIntervalBlocks(spacing int64) uint32 {
+	return uint32(int64(anchorInterval/time.Second) / spacing)
+}
+
+// The anchor tables are kept up to date by the release checklist
+// (docs/release-checklist.md). Mainnet has an anchor at the activation of
+// every network upgrade, which a change of the target spacing requires
+// anyway, and one every anchorInterval after the latest activation. An
+// activation that falls on an interval is the one entry. The policy took
+// effect at NU7, so the span from NU6.3 to NU7 has no interval anchor. The
+// first interval anchor is due at height 3,858,405, around 2027-02-05.
+// Testnet has the activations only.
+//
+// An anchor bounds the scan that the cap costs. The cap leaves out
+// capAllowancePercent of the blocks since the last anchor, and capSkew, so
+// the extra scan of a new wallet grows with the anchor's age: about 9,700
+// blocks, under three days of the chain, a full interval after it. An anchor
+// that is too high for its time is the failure the cap exists to prevent: a
+// wallet made soon after it gets a birthday above its first funds, which it
+// has no rescan to recover. A spacing that is too small raises the cap too
+// fast in the same way. Each entry is therefore checked: against the one
+// before it by TestBirthdayAnchorTables, which catches gross errors only;
+// its activation against the library by TestBirthdayAnchorActivations; its
+// block time against the public servers by TestBirthdayAnchorTimes; and the
+// spacing after an activation against the consensus parameters by the
+// release checklist.
 var (
 	// mainnetAnchors are the activations of NU6.3 (2026-07-28T14:07:23Z)
 	// and NU7 (2026-11-06T02:34:02Z), in height order.
 	mainnetAnchors = []birthdayAnchor{
-		{height: mainnetIronwoodActivation, time: 1_785_247_643, spacing: 75},
-		{height: 3_543_405, time: 1_793_932_442, spacing: 25},
+		{height: mainnetIronwoodActivation, time: 1_785_247_643, spacing: 75, upgrade: "NU6.3"},
+		{height: 3_543_405, time: 1_793_932_442, spacing: 25, upgrade: "NU7"},
 	}
 	// testnetAnchors are the activations of NU6.3 (2026-07-04T18:08:30Z)
 	// and NU7 (2026-10-04T18:21:45Z). Testnet's minimum-difficulty blocks
@@ -60,8 +97,8 @@ var (
 	// anyway: a measured rate would make the cap unsafe if testnet slowed
 	// down.
 	testnetAnchors = []birthdayAnchor{
-		{height: testnetIronwoodActivation, time: 1_783_188_510, spacing: 75},
-		{height: 4_465_026, time: 1_791_138_105, spacing: 25},
+		{height: testnetIronwoodActivation, time: 1_783_188_510, spacing: 75, upgrade: "NU6.3"},
+		{height: 4_465_026, time: 1_791_138_105, spacing: 25, upgrade: "NU7"},
 	}
 )
 
