@@ -202,9 +202,10 @@ func (dw *dashWallet) requestRefresh() {
 // ends. A change in the staked amount is pushed as a balance.
 //
 // A Refresh proves the transactions the track loop gave the Manager and reads
-// the history of the refund scripts of the wallet's shares, which is the
-// wallet's own. It does not read the shared collateral script, so it needs no
-// key, and runs while the wallet is locked.
+// the history of the refund scripts of every share of the masternodes the
+// wallet holds, which finds a dissolution that pays the wallet's own share
+// nothing. It does not read the shared collateral script, so it needs no key,
+// and runs while the wallet is locked.
 func (dw *dashWallet) refreshLoop(ctx context.Context, mgr *masternode.Manager) {
 	defer dw.mn.CompareAndSwap(mgr, nil)
 	run := func() {
