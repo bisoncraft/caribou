@@ -34,6 +34,9 @@ var (
 	// own transactions, by transaction id, as opposed to those a reorg put back
 	// or that were added by id, which the wallet has no record of.
 	walletBucket = []byte("fromwallet")
+	// heightsBucket holds the heights tracked transactions are thought to be
+	// mined at, by transaction id.
+	heightsBucket = []byte("heights")
 )
 
 // storeVersion is the layout of the store. Once a store has shipped, a record
@@ -98,7 +101,7 @@ func NewStore(db walletdb.DB) (*Store, error) {
 		if err := checkVersion(v); err != nil {
 			return err
 		}
-		for _, name := range [][]byte{ownersBucket, regsBucket, dissolvedBucket, trackedBucket, walletBucket} {
+		for _, name := range [][]byte{ownersBucket, regsBucket, dissolvedBucket, trackedBucket, walletBucket, heightsBucket} {
 			if _, err := b.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -162,6 +165,8 @@ type Snapshot struct {
 	Tracked map[chainhash.Hash][]byte
 	// FromWallet are the tracked ones the wallet had.
 	FromWallet map[chainhash.Hash]struct{}
+	// TrackHeights are the heights known for tracked transactions.
+	TrackHeights map[chainhash.Hash]int32
 }
 
 // Update is a change to the store, applied together or not at all.
@@ -200,6 +205,9 @@ type Update struct {
 	// Wallet marks tracked transactions as the wallet's own, which it may
 	// stop tracking once the wallet no longer has them.
 	Wallet []chainhash.Hash
+	// TrackHeights puts the heights tracked transactions are thought to be
+	// mined at. A height goes when its transaction is no longer tracked.
+	TrackHeights map[chainhash.Hash]int32
 	// Cursor, if not nil, replaces the discovery cursor.
 	Cursor *Cursor
 	// TxRead, if not nil, replaces the height the wallet's transactions have
@@ -348,7 +356,8 @@ func (s *Store) Save(u Update) error {
 		owners := b.NestedReadWriteBucket(ownersBucket)
 		trk := b.NestedReadWriteBucket(trackedBucket)
 		wl := b.NestedReadWriteBucket(walletBucket)
-		if owners == nil || trk == nil || wl == nil || b.NestedReadWriteBucket(regsBucket) == nil || b.NestedReadWriteBucket(dissolvedBucket) == nil {
+		heights := b.NestedReadWriteBucket(heightsBucket)
+		if owners == nil || trk == nil || wl == nil || heights == nil || b.NestedReadWriteBucket(regsBucket) == nil || b.NestedReadWriteBucket(dissolvedBucket) == nil {
 			return errors.New("masternode store is missing a bucket")
 		}
 		for idx, id := range u.OwnerKeyIDs {
@@ -404,6 +413,9 @@ func (s *Store) Save(u Update) error {
 			if err := wl.Delete(h); err != nil {
 				return err
 			}
+			if err := heights.Delete(h); err != nil {
+				return err
+			}
 			return trk.Delete(h)
 		}
 		for _, h := range u.Untrack {
@@ -425,6 +437,16 @@ func (s *Store) Save(u Update) error {
 				return errors.New("wallet mark of a transaction that is not tracked")
 			}
 			if err := wl.Put(h[:], []byte{1}); err != nil {
+				return err
+			}
+		}
+		for h, height := range u.TrackHeights {
+			if trk.Get(h[:]) == nil {
+				return errors.New("height of a transaction that is not tracked")
+			}
+			var v [4]byte
+			binary.BigEndian.PutUint32(v[:], uint32(height))
+			if err := heights.Put(h[:], v[:]); err != nil {
 				return err
 			}
 		}
@@ -478,6 +500,7 @@ func (s *Store) Load() (Snapshot, error) {
 		Dissolutions:  make(map[chainhash.Hash]Spend),
 		Tracked:       make(map[chainhash.Hash][]byte),
 		FromWallet:    make(map[chainhash.Hash]struct{}),
+		TrackHeights:  make(map[chainhash.Hash]int32),
 	}
 	err := walletdb.View(s.db, func(tx walletdb.ReadTx) error {
 		b := tx.ReadBucket(storeBucket)
@@ -491,7 +514,7 @@ func (s *Store) Load() (Snapshot, error) {
 		if err := checkVersion(v); err != nil {
 			return err
 		}
-		for _, name := range [][]byte{ownersBucket, regsBucket, dissolvedBucket, trackedBucket, walletBucket} {
+		for _, name := range [][]byte{ownersBucket, regsBucket, dissolvedBucket, trackedBucket, walletBucket, heightsBucket} {
 			if b.NestedReadBucket(name) == nil {
 				return errors.New("masternode store is missing a bucket")
 			}
@@ -563,6 +586,18 @@ func (s *Store) Load() (Snapshot, error) {
 			var h chainhash.Hash
 			copy(h[:], k)
 			snap.FromWallet[h] = struct{}{}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		err = b.NestedReadBucket(heightsBucket).ForEach(func(k, v []byte) error {
+			if len(k) != chainhash.HashSize || len(v) != 4 {
+				return errors.New("malformed height record")
+			}
+			var h chainhash.Hash
+			copy(h[:], k)
+			snap.TrackHeights[h] = int32(binary.BigEndian.Uint32(v))
 			return nil
 		})
 		if err != nil {

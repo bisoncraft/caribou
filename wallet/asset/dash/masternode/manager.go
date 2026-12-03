@@ -115,7 +115,7 @@ type Manager struct {
 	dissolved map[chainhash.Hash]Spend
 	owned     map[[protx.KeyIDSize]byte]uint32 // the wallet's owner key ids by index
 	// hints are heights where Track was told a transaction is mined, tried
-	// before asking the server. They are not saved.
+	// before asking the server. Those of tracked transactions are saved.
 	hints map[chainhash.Hash]int32
 	// hintTried is the height a hint last failed to prove at, so it is tried
 	// again only every askAgain blocks. It is guarded by mu and is cleared
@@ -137,14 +137,18 @@ type Manager struct {
 	unknownSince map[chainhash.Hash]int32
 	// refundAt is the height the refund scripts were last read at.
 	refundAt int32
-	// refundSoon is set when the next read was brought forward, and
-	// refundRetrying when the read in progress was, so it is not brought
-	// forward again. Both are guarded by syncMu.
-	refundSoon, refundRetrying bool
+	// refundFailing is set when something in the last read of the refund
+	// scripts failed, and refundWasFailing when it had in the read before, so
+	// only the first of a run of failing reads brings the next one forward.
+	// Both are guarded by syncMu.
+	refundFailing, refundWasFailing bool
 	// refundSeen are the masternodes the last read was of, and refundFailed the
 	// height each refund script that a server would not give failed at.
 	refundSeen   map[chainhash.Hash]struct{}
 	refundFailed map[string]int32
+	// maybeDissolved are the masternodes whose dissolution the refund scripts
+	// may not show and that the server does not know. It is guarded by mu.
+	maybeDissolved map[chainhash.Hash]struct{}
 }
 
 // hint remembers the height a transaction was in, to try first.
@@ -161,6 +165,7 @@ func NewManager(chain Chain, store *Store, keys KeyDeriver, coinType uint32, net
 		chain: chain, store: store, keys: keys, coinType: coinType, net: net,
 		hints: make(map[chainhash.Hash]int32), hintTried: make(map[chainhash.Hash]int32), seen: make(map[chainhash.Hash]struct{}),
 		asked: make(map[chainhash.Hash]int32), refundSeen: make(map[chainhash.Hash]struct{}), refundFailed: make(map[string]int32), idle: make(map[chainhash.Hash]int), unknownSince: make(map[chainhash.Hash]int32),
+		maybeDissolved: make(map[chainhash.Hash]struct{}),
 	}
 	snap, err := store.Load()
 	if err != nil {
@@ -168,6 +173,9 @@ func NewManager(chain Chain, store *Store, keys KeyDeriver, coinType uint32, net
 	}
 	if err := m.install(snap); err != nil {
 		return nil, err
+	}
+	for id, height := range snap.TrackHeights {
+		m.hints[id] = height
 	}
 	return m, nil
 }
@@ -290,10 +298,12 @@ func (m *Manager) reconcile(snap Snapshot, stored map[chainhash.Hash]*SharedMN, 
 			m.hint(h, r.Height)
 			up.Drop = append(up.Drop, h)
 			up.Track = append(up.Track, r.Tx)
+			up.TrackHeights[h] = r.Height
 			// Its spend goes with it, and is proven again with it.
 			if sp, ok := snap.Dissolutions[h]; ok && len(sp.Tx) > 0 {
 				m.hint(sp.TxID, sp.Height)
 				up.Track = append(up.Track, sp.Tx)
+				up.TrackHeights[sp.TxID] = sp.Height
 			}
 			continue
 		}
@@ -305,6 +315,7 @@ func (m *Manager) reconcile(snap Snapshot, stored map[chainhash.Hash]*SharedMN, 
 				up.DropDissolutions = append(up.DropDissolutions, h)
 				if len(sp.Tx) > 0 {
 					up.Track = append(up.Track, sp.Tx)
+					up.TrackHeights[sp.TxID] = sp.Height
 				}
 				continue
 			}
@@ -689,6 +700,10 @@ type Owned struct {
 	Shares []int
 	// Dissolution is the proven spend of the collateral, or nil.
 	Dissolution *Spend
+	// MaybeDissolved is set for a masternode with no proven spend that the
+	// server does not know, while it refuses the histories that would show a
+	// dissolution by the wallet's own share. It is the server's word.
+	MaybeDissolved bool
 }
 
 // List returns copies of the wallet's masternodes, oldest first, as registered
@@ -706,6 +721,8 @@ func (m *Manager) List() []Owned {
 		}
 		if sp, ok := m.dissolved[h]; ok {
 			o.Dissolution = &sp
+		} else {
+			_, o.MaybeDissolved = m.maybeDissolved[h]
 		}
 		out = append(out, o)
 	}

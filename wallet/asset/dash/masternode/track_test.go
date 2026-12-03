@@ -6,6 +6,7 @@ package masternode
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1248,7 +1249,7 @@ func TestTransientRefundFailureIsNotSaidUnwatched(t *testing.T) {
 func TestHistoryTooLarge(t *testing.T) {
 	for msg, want := range map[string]bool{
 		"history too large":                  true,
-		"Too many history items for script":  true,
+		"History Too Large":                  true,
 		"too many requests":                  false,
 		"response too large for the channel": false,
 		"connection reset":                   false,
@@ -1310,5 +1311,195 @@ func TestUntrackedRegistrationIsNotRemembered(t *testing.T) {
 	defer m.syncMu.Unlock()
 	if len(m.asked) != 0 || len(m.unknownSince) != 0 {
 		t.Fatalf("%d asked, %d unknown remembered", len(m.asked), len(m.unknownSince))
+	}
+}
+
+// The wallet's height is kept with the tracked registration, so a restart does
+// not lose the only height a server without verbose transactions can use.
+func TestTrackHeightSurvivesARestart(t *testing.T) {
+	e, m := trackedEnv(t)
+	e.chain.verboseErr = errors.New("verbose not supported")
+	if err := m.Track(rawTx(t, e.txA), heightA); err != nil {
+		t.Fatal(err)
+	}
+	id := e.a.ProTxHash.String()
+	proof := e.chain.proofs[id]
+	delete(e.chain.proofs, id)
+	if err := m.Refresh(t.Context()); err == nil {
+		t.Fatal("the failed proof is hidden")
+	}
+	e.chain.proofs[id] = proof
+	restarted := e.manager()
+	if err := restarted.Refresh(t.Context()); err != nil || restarted.StakedAmount() == 0 {
+		t.Fatalf("%v, staked %d", err, restarted.StakedAmount())
+	}
+	if got := e.snapshot().TrackHeights; len(got) != 0 {
+		t.Fatalf("the height outlived the tracked entry: %v", got)
+	}
+}
+
+// A masternode whose every other share's refund script is refused cannot show a
+// dissolution by the wallet's own share, so one the server no longer knows is
+// said to be maybe dissolved. The server's word never unstakes it.
+func TestUnwatchedMasternodeTheServerDoesNotKnow(t *testing.T) {
+	e := newEnv(t)
+	e.own(map[uint32][20]byte{2: e.idB}, 0)
+	m := e.manager()
+	if err := m.Track(rawTx(t, e.txB), 0); err != nil {
+		t.Fatal(err)
+	}
+	e.chain.refundErr = make(map[string]error)
+	for _, sh := range e.b.Shares {
+		if sh.KeyIDOwner != e.idB {
+			e.chain.refundErr[scriptHash(sh.RefundScript)] = errors.New("history too large")
+		}
+	}
+	e.chain.info = loadInfo(t, "protx_info_shared.json")
+	maybe := func() bool {
+		t.Helper()
+		list := m.List()
+		if len(list) != 1 {
+			t.Fatalf("%d masternodes", len(list))
+		}
+		return list[0].MaybeDissolved
+	}
+	refresh := func(infoErr error) error {
+		e.chain.infoErr = infoErr
+		e.later()
+		return m.Refresh(t.Context())
+	}
+
+	_ = refresh(nil)
+	if maybe() {
+		t.Fatal("a masternode the server knows")
+	}
+	err := refresh(electrum.ErrProTxNotFound)
+	if err == nil || !strings.Contains(err.Error(), "may be dissolved") || !maybe() {
+		t.Fatalf("%v, maybe %v", err, maybe())
+	}
+	if m.StakedAmount() == 0 {
+		t.Fatal("unstaked on the server's word")
+	}
+	// It is said once: the mark carries it from then on.
+	if err := refresh(electrum.ErrProTxNotFound); err != nil && strings.Contains(err.Error(), "may be dissolved") || !maybe() {
+		t.Fatalf("said again: %v, maybe %v", err, maybe())
+	}
+	// A server without protx never will answer, so it is not reported.
+	if err := refresh(electrum.ErrProTxUnsupported); err != nil && strings.Contains(err.Error(), "protx") || !maybe() {
+		t.Fatalf("%v, maybe %v", err, maybe())
+	}
+	if err := refresh(errors.New("connection reset")); err == nil || !maybe() {
+		t.Fatalf("a failed request changed the answer: %v", err)
+	}
+	_ = refresh(nil)
+	if maybe() {
+		t.Fatal("not cleared once the server knows it")
+	}
+}
+
+// Another share's script that can be read would show the dissolution, so the
+// server is not asked.
+func TestWatchedMasternodeIsNotSaidMaybeDissolved(t *testing.T) {
+	e := newEnv(t)
+	e.own(map[uint32][20]byte{2: e.idB}, 0)
+	m := e.manager()
+	if err := m.Track(rawTx(t, e.txB), 0); err != nil {
+		t.Fatal(err)
+	}
+	// Only the wallet's own script is refused.
+	for _, sh := range e.b.Shares {
+		if sh.KeyIDOwner == e.idB {
+			e.chain.refundErr = map[string]error{scriptHash(sh.RefundScript): errors.New("history too large")}
+		}
+	}
+	e.chain.infoErr = electrum.ErrProTxNotFound
+	_ = m.Refresh(t.Context())
+	if len(m.List()) != 1 || e.chain.infoCalls != 0 || m.List()[0].MaybeDissolved {
+		t.Fatalf("%d info calls", e.chain.infoCalls)
+	}
+}
+
+// While reads keep failing they are refundEvery blocks apart: only the first of
+// them brings the next one forward.
+func TestRefundFailuresDoNotKeepBringingTheReadForward(t *testing.T) {
+	e := newEnv(t)
+	e.own(map[uint32][20]byte{2: e.idB}, 0)
+	m := e.manager()
+	if err := m.Track(rawTx(t, e.txB), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	e.refundHistory(e.b, 0, entry(heightD, e.hashD))
+	delete(e.chain.raws, e.hashD.String())
+	start := e.chain.tip
+	var read []int32
+	for n := int32(1); n <= refundEvery*4; n++ {
+		e.chain.mu.Lock()
+		e.chain.tip = start + n
+		e.chain.headers[e.chain.tip] = synthHeader(chainhash.Hash{byte(n)}, e.chain.tip)
+		e.chain.histTotal = 0
+		e.chain.mu.Unlock()
+		_ = m.Refresh(t.Context())
+		if e.chain.histTotal > 0 {
+			read = append(read, n)
+		}
+	}
+	first := int32(refundEvery)
+	want := []int32{first, first + refundRetry, first + refundRetry + refundEvery, first + refundRetry + 2*refundEvery}
+	if !slices.Equal(read, want) {
+		t.Fatalf("read at %v, want %v", read, want)
+	}
+}
+
+// A history that could not be read is read again soon, as a transaction that
+// could not be fetched is.
+func TestRefundHistoryFailureIsReadAgainSoon(t *testing.T) {
+	e := newEnv(t)
+	e.own(map[uint32][20]byte{2: e.idB}, 0)
+	m := e.manager()
+	if err := m.Track(rawTx(t, e.txB), 0); err != nil {
+		t.Fatal(err)
+	}
+	e.chain.refundErr = map[string]error{scriptHash(e.b.Shares[0].RefundScript): errors.New("connection reset")}
+	if err := m.Refresh(t.Context()); err == nil {
+		t.Fatal("the failure is hidden")
+	}
+	e.chain.refundErr = nil
+	e.chain.mu.Lock()
+	e.chain.tip += refundRetry
+	e.chain.headers[e.chain.tip] = synthHeader(chainhash.Hash{byte(e.chain.tip)}, e.chain.tip)
+	e.chain.histTotal = 0
+	e.chain.mu.Unlock()
+	if err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if e.chain.histTotal == 0 {
+		t.Fatal("waited for the next regular read")
+	}
+}
+
+// A registration a reorg dropped keeps the height it had across a restart, as
+// the block that replaced its own can hold it at the same height.
+func TestReorgedHeightSurvivesARestart(t *testing.T) {
+	e, m := trackedEnv(t)
+	if err := m.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	e.chain.verboseErr = errors.New("verbose not supported")
+	replaced := *e.chain.headers[heightA]
+	replaced.Nonce++
+	e.chain.headers[heightA] = &replaced
+	id := e.a.ProTxHash.String()
+	proof := e.chain.proofs[id]
+	delete(e.chain.proofs, id)
+	if err := m.Refresh(t.Context()); err == nil {
+		t.Fatal("the failed proof is hidden")
+	}
+	e.chain.proofs[id] = proof
+	restarted := e.manager()
+	if err := restarted.Refresh(t.Context()); err != nil || restarted.StakedAmount() == 0 {
+		t.Fatalf("%v, staked %d", err, restarted.StakedAmount())
 	}
 }
