@@ -35,17 +35,18 @@ import (
 // A known limit: the dissolution that the wallet's own share is the actor of
 // and pays itself nothing is found only in the other shares' refund scripts. If
 // a server always refuses the history of every one of them, as it does a script
-// that is too busy, the wallet does not see it, and the error says which
+// that is too busy, the wallet cannot prove it, and the error says which
 // masternodes are not watched. Electrum has no call that gives the spender of
-// a collateral without a history.
+// a collateral without a history. Such a masternode that the server does not
+// know is listed as MaybeDissolved, and stays staked.
 //
 // Discover is the only thing that reads the shared script, to restore a wallet
 // that has no transaction to give.
 
 // Track adds a transaction of the wallet's, a shared registration or a
 // dissolution, to be proven by Refresh once it is mined. height is the height
-// of its block if it is known, and 0 if not. It is not saved, and a wrong one
-// costs a request. It makes no network call.
+// of its block if it is known, and 0 if not. It is saved while the transaction
+// is tracked, and a wrong one costs a request. It makes no network call.
 //
 // A registration is kept only if one of its share owner keys is the wallet's,
 // which may derive keys, so it can fail on a locked wallet that has not cached
@@ -94,6 +95,9 @@ func (m *Manager) track(raw []byte, height int32, fromWallet bool) error {
 			return ErrNotOurs
 		}
 		up.OwnerKeyIDs, up.MinNextOwner = newIDs, minNext
+	}
+	if height > 0 {
+		up.TrackHeights = map[chainhash.Hash]int32{id: height}
 	}
 	if err := m.store.Save(up); err != nil {
 		return err
@@ -174,7 +178,7 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	up := Update{Dissolutions: make(map[chainhash.Hash]Spend)}
+	up := Update{Dissolutions: make(map[chainhash.Hash]Spend), TrackHeights: make(map[chainhash.Hash]int32)}
 	live, known := m.reconcile(snap, stored, &up)
 
 	// What is waiting to be proven: the stored ones, and those just dropped.
@@ -409,7 +413,7 @@ func (m *Manager) refundHistory(ctx context.Context, mns map[chainhash.Hash]*Sha
 		return nil, nil
 	}
 	m.refundAt = tip
-	m.refundRetrying, m.refundSoon = m.refundSoon, false
+	m.refundWasFailing, m.refundFailing = m.refundFailing, false
 	m.refundSeen = make(map[chainhash.Hash]struct{}, len(mns))
 	for h := range mns {
 		m.refundSeen[h] = struct{}{}
@@ -447,6 +451,7 @@ func (m *Manager) refundHistory(ctx context.Context, mns map[chainhash.Hash]*Sha
 				errs = append(errs, fmt.Errorf("refund script history of masternodes %v is not watched: %w", owners[sh], err))
 			} else {
 				errs = append(errs, fmt.Errorf("refund script history: %w", err))
+				m.readAgainSoon(tip)
 			}
 			continue
 		}
@@ -510,19 +515,88 @@ func (m *Manager) refundHistory(ctx context.Context, mns map[chainhash.Hash]*Sha
 			cands = append(cands, &candidate{height: e.Height, txid: *id, raw: raw, tx: tx})
 		}
 	}
+	// A masternode whose spend was just found is not in doubt.
+	unspent := make(map[chainhash.Hash]*SharedMN, len(mns))
+	for h, mn := range mns {
+		if !slices.ContainsFunc(cands, func(c *candidate) bool { return mn.SpendsCollateral(c.tx) }) {
+			unspent[h] = mn
+		}
+	}
+	errs = append(errs, m.checkUnwatched(ctx, unspent))
 	return cands, errors.Join(errs...)
 }
 
+// checkUnwatched asks the server about each masternode of mns whose dissolution
+// by the wallet's own share could go unseen: one whose other shares' refund
+// scripts are all refused, or all of its scripts if every share is the
+// wallet's. One the server does not know is marked as maybe dissolved, and
+// reported when it is first marked. A request that fails otherwise leaves the
+// mark as it was, and a server without protx is not reported.
+func (m *Manager) checkUnwatched(ctx context.Context, mns map[chainhash.Hash]*SharedMN) error {
+	var unwatched []chainhash.Hash
+	m.mu.Lock()
+	for h, mn := range mns {
+		others, othersRefused, refused := 0, 0, 0
+		for i := range mn.Shares {
+			_, failed := m.refundFailed[scriptHash(mn.Shares[i].RefundScript)]
+			if failed {
+				refused++
+			}
+			if _, ours := m.owned[mn.Shares[i].KeyIDOwner]; !ours {
+				others++
+				if failed {
+					othersRefused++
+				}
+			}
+		}
+		if (others > 0 && othersRefused == others) || refused == len(mn.Shares) {
+			unwatched = append(unwatched, h)
+		}
+	}
+	for h := range m.maybeDissolved {
+		if !slices.Contains(unwatched, h) {
+			delete(m.maybeDissolved, h)
+		}
+	}
+	m.mu.Unlock()
+	slices.SortFunc(unwatched, func(a, b chainhash.Hash) int { return slices.Compare(a[:], b[:]) })
+
+	var errs []error
+	for _, h := range unwatched {
+		_, err := m.chain.ProTxInfo(ctx, h)
+		switch {
+		case err == nil:
+			m.mu.Lock()
+			delete(m.maybeDissolved, h)
+			m.mu.Unlock()
+		case errors.Is(err, electrum.ErrProTxNotFound):
+			m.mu.Lock()
+			_, marked := m.maybeDissolved[h]
+			m.maybeDissolved[h] = struct{}{}
+			m.mu.Unlock()
+			if !marked {
+				errs = append(errs, fmt.Errorf("masternode %s may be dissolved: the server does not know it, and refuses the history that would prove it", h))
+			}
+		case errors.Is(err, electrum.ErrProTxUnsupported):
+			// The server cannot say, and never will.
+		default:
+			errs = append(errs, fmt.Errorf("protx info of unwatched masternode %s: %w", h, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // readAgainSoon brings the next read of the refund scripts forward to refundRetry
-// blocks from tip, once, for a dissolution found in one that could not be
-// fetched or proven, which is not seen again until the scripts are read.
+// blocks from tip, for a history that could not be read, or a dissolution found
+// in one that could not be fetched or proven, which is not seen again until the
+// scripts are read.
 func (m *Manager) readAgainSoon(tip int32) {
-	// A read that was itself brought forward is not brought forward again, so
+	m.refundFailing = true
+	// Only the first of a run of failing reads is followed by an early one, so
 	// an entry that never fetches costs a read every refundEvery blocks.
-	if m.refundRetrying {
+	if m.refundWasFailing {
 		return
 	}
-	m.refundSoon = true
 	m.refundAt = min(m.refundAt, tip-refundEvery+refundRetry)
 }
 
@@ -535,11 +609,12 @@ var errBelowHeaders = errors.New("transaction is below the chain's headers")
 // mined, or its block is not among the headers yet, and then it is looked for
 // again. A height the wallet has from its own transactions or a history, given
 // or told to Track, is tried first and kept if it does not prove, and one below
-// the headers is final: nothing can be proven there, which is errBelowHeaders. Otherwise the server says which
-// block, which is its word and only says where to ask: the proof decides, and
-// a block the chain has no header for is not yet synced to, whatever the server
-// says of how deep it is, so it never gives a transaction up. A server that does
-// not know the transaction is asked again only every askAgain blocks.
+// the headers is final: nothing can be proven there, which is errBelowHeaders.
+// Otherwise the server says which block, which is its word and only says where
+// to ask: the proof decides, and a block the chain has no header for is not yet
+// synced to, whatever the server says of how deep it is, so it never gives a
+// transaction up. A server that does not know the transaction is asked again
+// only every askAgain blocks.
 func (m *Manager) proveMined(ctx context.Context, id chainhash.Hash, raw []byte, tip, height int32) (int32, chainhash.Hash, bool, error) {
 	hint := height
 	// A height from a history is tried at every read; one from Track is the
@@ -616,10 +691,9 @@ func scriptHash(script []byte) string {
 }
 
 // historyTooLarge reports whether err is a server refusing to give the history
-// of a script for its size, as ElectrumX and Fulcrum do.
+// of a script for its size, as ElectrumX does.
 func historyTooLarge(err error) bool {
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "history too large") || strings.Contains(msg, "too many history")
+	return strings.Contains(strings.ToLower(err.Error()), "history too large")
 }
 
 // unknownTx reports whether err is a server saying it has no such transaction,
