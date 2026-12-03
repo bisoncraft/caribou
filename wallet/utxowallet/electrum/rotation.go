@@ -447,12 +447,12 @@ func (n *Network) attachNode(node *Node, tip *HeadersTip) error {
 			more, err = n.catchUpWithin(tip.Height, fetch, &budget)
 			disc = append(disc, more...)
 		}
-		// Disconnects here come only from swaps and from discards of an
-		// unauthenticated span (see reorgOnce), and are delivered before
-		// any error return: a swap that succeeded stays applied when a later
-		// step fails, and a swap whose append failed after its rewind
-		// returns its disconnects with the error. An undelivered rollback
-		// permanently diverges the consumer's view from the store.
+		// Disconnects here come only from swaps (see reorgOnce), and are
+		// delivered before any error return: a swap that succeeded stays
+		// applied when a later step fails, and a swap whose append failed
+		// after its rewind returns its disconnects with the error. An
+		// undelivered rollback permanently diverges the consumer's view
+		// from the store.
 		if len(disc) > 0 && !n.deliverTipChange(&TipChange{Disconnected: disc}) {
 			return errors.New("electrum: shutdown during reconciliation")
 		}

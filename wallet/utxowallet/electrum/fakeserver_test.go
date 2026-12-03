@@ -66,6 +66,9 @@ type fakeServer struct {
 	// countSkew is added to the count every blockchain.block.headers reply
 	// reports, leaving the payload as served.
 	countSkew int
+	// headersFloor, when non-zero, makes every blockchain.block.headers
+	// request starting below it return no headers.
+	headersFloor int
 	// tls marks a fake behind TLS (newFakeTLSServer).
 	tls bool
 }
@@ -442,7 +445,7 @@ func (f *fakeServer) handle(cs *fakeConnState, method string, params []json.RawM
 		}
 		var buf bytes.Buffer
 		n := 0
-		for h := start; h < len(f.chain) && n < count; h++ {
+		for h := start; h < len(f.chain) && n < count && start >= f.headersFloor; h++ {
 			f.chain[h].Serialize(&buf) //nolint:errcheck
 			n++
 		}
@@ -1667,13 +1670,14 @@ func TestSyncRequiresNewestCheckpoint(t *testing.T) {
 	}
 }
 
-// TestSyncDiscardsForgedSpanBelowCheckpoint: a server forks from just above
+// TestSyncReplacesForgedSpanBelowCheckpoint: a server forks from just above
 // the anchor and stops short of the newest checkpoint, leaving a forged span
 // deeper than the fork search reaches. Those headers lie below the newest
 // checkpoint and were never hashed. An honest server's sync then shares no
-// header with the store within the search, discards the span back to the
-// highest held checkpoint, and syncs through the newest checkpoint.
-func TestSyncDiscardsForgedSpanBelowCheckpoint(t *testing.T) {
+// header with the store within the search, supplies its chain from the
+// highest held checkpoint through the newest one, and that chain replaces the
+// forged span.
+func TestSyncReplacesForgedSpanBelowCheckpoint(t *testing.T) {
 	resetServerHealth()
 	const cpHeight, forkAt, badTip = 350, 5, 255
 	honest, params := newFakeServer(t, 400)
@@ -1706,6 +1710,86 @@ func TestSyncDiscardsForgedSpanBelowCheckpoint(t *testing.T) {
 	}
 	if !net_.Synced() || net_.Tip() != 399 || net_.TipHash() != honest.chain[399].BlockHash() {
 		t.Fatalf("synced %v at tip %d, want synced on the honest chain at 399", net_.Synced(), net_.Tip())
+	}
+}
+
+// TestUnsyncedStoreKeepsItsHeaders: a store whose initial sync stopped below
+// the newest checkpoint gives up none of its headers to a server that cannot
+// link the held checkpoint to the next one. Three servers try: one on a fork
+// that stops short of the checkpoint, one on a fork that passes its height,
+// and one that answers the fork search with empty responses. Each fails the
+// sync and leaves the store as it was, with nothing disconnected, and the
+// honest server then finishes the sync from where it stopped.
+func TestUnsyncedStoreKeepsItsHeaders(t *testing.T) {
+	resetServerHealth()
+	const cpHeight, stopped, forkAt = 350, 340, 5
+	honest, params := newFakeServer(t, 400)
+	params.Checkpoints = []netparams.Checkpoint{
+		{Height: 0, Hash: ptrHash(honest.chain[0].BlockHash())},
+		{Height: cpHeight, Hash: ptrHash(honest.chain[cpHeight].BlockHash())},
+	}
+	honest.mtx.Lock()
+	full := honest.chain
+	honest.chain = full[:stopped+1]
+	honest.mtx.Unlock()
+
+	net_ := newUnstartedNetwork(t, honest, params)
+	events := collectTipEvents(net_)
+	syncWith := func(f *fakeServer) error {
+		node, err := NewNode(net_.ctx, f.addr(), "", params.GenesisHash.String(), bisonwire.ChainBTC)
+		if err != nil {
+			t.Fatalf("NewNode: %v", err)
+		}
+		defer node.Close()
+		return net_.syncHeaders(net_.ctx, node)
+	}
+	if err := syncWith(honest); err == nil || net_.Tip() != stopped {
+		t.Fatalf("interrupted sync: err %v, tip %d; want an error at tip %d", err, net_.Tip(), stopped)
+	}
+
+	short, _ := newFakeServer(t, 400)
+	short.Fork(forkAt, 345-forkAt) // ends at 345, below the checkpoint
+	long, _ := newFakeServer(t, 400)
+	long.Fork(forkAt, 399-forkAt) // passes the checkpoint height on its own branch
+	silent, _ := newFakeServer(t, 400)
+	silent.Fork(forkAt, 399-forkAt)
+	silent.mtx.Lock()
+	silent.headersFloor = stopped + 1 // serves its tip, and nothing the fork search asks for
+	silent.mtx.Unlock()
+
+	for _, tc := range []struct {
+		name string
+		f    *fakeServer
+		want serverPenalty
+	}{
+		{"fork ending below the checkpoint", short, penaltyFailure},
+		{"fork passing the checkpoint height", long, penaltyQuarantine},
+		{"empty fork search", silent, penaltyFailure},
+	} {
+		err := syncWith(tc.f)
+		if err == nil {
+			t.Fatalf("%s: sync succeeded", tc.name)
+		}
+		if got := net_.headerErrorPenalty(err, penaltyFailure); got != tc.want {
+			t.Fatalf("%s: penalty %d for %v, want %d", tc.name, got, err, tc.want)
+		}
+		if net_.Tip() != stopped || net_.TipHash() != full[stopped].BlockHash() {
+			t.Fatalf("%s: store at tip %d after the failed sync, want the honest headers through %d",
+				tc.name, net_.Tip(), stopped)
+		}
+	}
+
+	honest.mtx.Lock()
+	honest.chain = full
+	honest.mtx.Unlock()
+	if err := syncWith(honest); err != nil {
+		t.Fatalf("honest sync: %v", err)
+	}
+	if !net_.Synced() || net_.Tip() != 399 || net_.TipHash() != full[399].BlockHash() {
+		t.Fatalf("synced %v at tip %d, want synced on the honest chain at 399", net_.Synced(), net_.Tip())
+	}
+	if disc := events.disconnected(); len(disc) != 0 {
+		t.Fatalf("%d blocks disconnected; the store's headers were honest throughout", len(disc))
 	}
 }
 
@@ -2587,11 +2671,13 @@ func TestAttachRuleErrorQuarantines(t *testing.T) {
 	}
 }
 
-// TestInitialSyncCheckpointMismatchDiscards: a store synced from a server on
+// TestInitialSyncCheckpointMismatchKeepsStore: a store synced from a server on
 // another branch is reopened under a checkpoint above its tip that the server
-// contradicts. The sync discards back to the highest checkpoint the store
-// holds, publishes the discard as one TipChange, and quarantines the server.
-func TestInitialSyncCheckpointMismatchDiscards(t *testing.T) {
+// contradicts. The sync quarantines the server and changes nothing in the
+// store: the mismatch convicts the server, not the stored span. An honest
+// server then swaps the store onto the checkpointed chain, and only that swap
+// disconnects anything.
+func TestInitialSyncCheckpointMismatchKeepsStore(t *testing.T) {
 	resetServerHealth()
 	honest, params := newFakeServer(t, 20)
 	fBad, _ := newFakeServer(t, 20)
@@ -2601,18 +2687,18 @@ func TestInitialSyncCheckpointMismatchDiscards(t *testing.T) {
 	fBad.Fork(6, 6) // tip 12 on its own branch from 7
 	dataDir := t.TempDir()
 
-	run := func(p *netparams.ChainParams) *Network {
+	run := func(p *netparams.ChainParams, f *fakeServer) *Network {
 		chainCfg, err := NewChainConfig(bisonwire.ChainBTC, p)
 		if err != nil {
 			t.Fatalf("NewChainConfig: %v", err)
 		}
-		net_, err := NewNetwork(&Config{Chain: chainCfg, Servers: []*ServerAddr{fBad.addr()}, DataDir: dataDir})
+		net_, err := NewNetwork(&Config{Chain: chainCfg, Servers: []*ServerAddr{f.addr()}, DataDir: dataDir})
 		if err != nil {
 			t.Fatalf("NewNetwork: %v", err)
 		}
 		return net_
 	}
-	first := run(params)
+	first := run(params, fBad)
 	if err := first.Start(t.Context()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -2632,7 +2718,7 @@ func TestInitialSyncCheckpointMismatchDiscards(t *testing.T) {
 		TargetTimePerBlock: params.TargetTimePerBlock,
 		Checkpoints:        []netparams.Checkpoint{{Height: 0, Hash: &genesis}, {Height: 15, Hash: &cp15}},
 	}
-	second := run(upgraded)
+	second := run(upgraded, fBad)
 	events := collectTipEvents(second)
 	if err := second.Start(t.Context()); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -2645,22 +2731,38 @@ func TestInitialSyncCheckpointMismatchDiscards(t *testing.T) {
 	if !isQuarantined(fBad.addr().Addr) {
 		t.Fatal("server contradicting a checkpoint not quarantined")
 	}
-	if second.Tip() != 0 {
-		t.Fatalf("store tip %d after the discard, want the genesis checkpoint", second.Tip())
+	if !second.Quarantined(fBad.addr().Addr) || second.Quarantined(honest.addr().Addr) {
+		t.Fatalf("Quarantined reports %v for the quarantined server and %v for another, want true and false",
+			second.Quarantined(fBad.addr().Addr), second.Quarantined(honest.addr().Addr))
 	}
-	var discards int
-	for _, tc := range events.snapshot() {
-		if len(tc.Disconnected) > 0 {
-			discards++
-			// The batch crossing the checkpoint is refused whole, so the
-			// store still ends at 12 and discards 12 down to 1.
-			if lowest, _ := tc.LowestDisconnected(); len(tc.Disconnected) != 12 || lowest != 1 {
-				t.Fatalf("discard of %d blocks down to %d, want 12 down to 1", len(tc.Disconnected), lowest)
-			}
-		}
+	// The batch crossing the checkpoint is refused whole, and the store
+	// keeps what it had.
+	if second.Tip() != 12 || second.Synced() {
+		t.Fatalf("store at tip %d (synced %v) after the mismatch, want 12 unsynced",
+			second.Tip(), second.Synced())
 	}
-	if discards != 1 {
-		t.Fatalf("%d discard events, want one", discards)
+	if disc := events.disconnected(); len(disc) != 0 {
+		t.Fatalf("%d blocks disconnected on a server's checkpoint mismatch", len(disc))
+	}
+	stopAndWait(second)
+
+	third := run(upgraded, honest)
+	events = collectTipEvents(third)
+	if err := third.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer stopAndWait(third)
+	honest.mtx.Lock()
+	tip := honest.chain[19].BlockHash()
+	honest.mtx.Unlock()
+	waitFor(t, "sync onto the checkpointed chain", func() bool {
+		return third.Synced() && third.Tip() == 19 && third.TipHash() == tip
+	})
+	// The honest branch forks from the stored one at 6, so the swap
+	// disconnects 12 down to 7.
+	waitFor(t, "the swap's disconnects", func() bool { return len(events.disconnected()) == 6 })
+	if disc := events.disconnected(); disc[0] != 12 || disc[5] != 7 {
+		t.Fatalf("disconnected %v, want 12 down to 7", disc)
 	}
 }
 

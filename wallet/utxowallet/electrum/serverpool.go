@@ -171,13 +171,14 @@ type poolEntry struct {
 	QuarantinedUntil time.Time `json:"quarantinedUntil,omitempty"`
 	QuarantineReason string    `json:"quarantineReason,omitempty"`
 
-	// CertSPKISHA256, CertNotAfter and CertPinnedAt are the server's learned
-	// certificate pin (see certPin), recorded by address and never on the
-	// ServerAddr, so a shipped server's current configuration and its
-	// learned identity stay separate. Empty when nothing is pinned.
+	// CertSPKISHA256, CertNotAfter, CertPinnedAt and CertSeenAt are the
+	// server's learned certificate pin (see certPin), recorded by address and
+	// never on the ServerAddr, so a shipped server's current configuration
+	// and its learned identity stay separate. Empty when nothing is pinned.
 	CertSPKISHA256 string    `json:"certSpkiSha256,omitempty"`
 	CertNotAfter   time.Time `json:"certNotAfter,omitempty"`
 	CertPinnedAt   time.Time `json:"certPinnedAt,omitempty"`
+	CertSeenAt     time.Time `json:"certSeenAt,omitempty"`
 
 	// CertCAUntil is the server's CA mark: until then, a connection where
 	// learned pins apply must present a CA-verified certificate (see
@@ -195,22 +196,24 @@ func (e *poolEntry) pin() certPin {
 	if err != nil {
 		return certPin{}
 	}
-	return certPin{spki: spki, notAfter: e.CertNotAfter, pinnedAt: e.CertPinnedAt}
+	return certPin{spki: spki, notAfter: e.CertNotAfter, pinnedAt: e.CertPinnedAt, seenAt: e.CertSeenAt}
 }
 
 // setPin stores c as the entry's learned pin; a zero c clears it.
 func (e *poolEntry) setPin(c certPin) {
 	if c.isZero() {
-		e.CertSPKISHA256, e.CertNotAfter, e.CertPinnedAt = "", time.Time{}, time.Time{}
+		e.CertSPKISHA256, e.CertNotAfter, e.CertPinnedAt, e.CertSeenAt = "", time.Time{}, time.Time{}, time.Time{}
 		return
 	}
 	e.CertSPKISHA256 = encodePinHex(c.spki)
 	e.CertNotAfter = c.notAfter
 	e.CertPinnedAt = c.pinnedAt
+	e.CertSeenAt = c.seenAt
 }
 
 // validatePin reports whether a loaded record's pin fields form a pin: all
-// empty, or a 32-byte hex key with non-zero expiry and pin times.
+// empty, or a 32-byte hex key with non-zero expiry and pin times. The time
+// the key was last seen is optional (see certPin.lastSeen).
 func (e *poolEntry) validatePin() error {
 	if e.CertSPKISHA256 == "" && e.CertNotAfter.IsZero() && e.CertPinnedAt.IsZero() {
 		return nil
@@ -413,10 +416,11 @@ func newServerPool(dir string, shipped []*ServerAddr) (*serverPool, error) {
 
 // mergeEntries combines two stored records for one normalized address. A
 // pinned record's pin wins. Two pins for the same key merge to the latest
-// expiry and the earliest pin time. Between pins for different keys, the one
-// pinned earlier wins (the later one was learned while the earlier was
-// already established under another spelling), and both are logged. A quarantine is kept,
-// counters add, and the time bounds widen.
+// expiry, the earliest pin time and the latest time the key was seen. Between
+// pins for different keys, the one pinned earlier wins (the later one was
+// learned while the earlier was already established under another spelling),
+// and both are logged. A quarantine is kept, counters add, and the time
+// bounds widen.
 func mergeEntries(a, b *poolEntry) *poolEntry {
 	out := *a
 	if b.CertCAUntil.After(out.CertCAUntil) {
@@ -428,15 +432,22 @@ func mergeEntries(a, b *poolEntry) *poolEntry {
 		out.setPin(pb)
 	case pb.isZero():
 	case pa.spki == pb.spki:
-		// One key under two spellings: the latest expiry seen and the
-		// first pin time both stand.
+		// One key under two spellings: the latest expiry seen, the first
+		// pin time and the latest sighting of the key all stand.
+		// The sighting is taken before the pin time moves: a record
+		// without one counts as seen when it was pinned.
 		merged := pa
+		seen := pa.lastSeen()
+		if s := pb.lastSeen(); s.After(seen) {
+			seen = s
+		}
 		if pb.notAfter.After(merged.notAfter) {
 			merged.notAfter = pb.notAfter
 		}
 		if pb.pinnedAt.Before(merged.pinnedAt) {
 			merged.pinnedAt = pb.pinnedAt
 		}
+		merged.seenAt = seen
 		out.setPin(merged)
 	default:
 		if pb.pinnedAt.Before(pa.pinnedAt) {
@@ -678,7 +689,7 @@ func (p *serverPool) tlsPolicyLocked(sv *ServerAddr, learnable bool, now time.Ti
 	case !caUntil.IsZero() && !now.After(caUntil):
 		pol.mode, pol.wantNotAfter = pinCA, caUntil
 	case learned.activeAt(now):
-		pol.mode, pol.want, pol.wantNotAfter = pinLearned, learned.spki, learned.notAfter
+		pol.mode, pol.want, pol.wantNotAfter = pinLearned, learned.spki, learned.until()
 	default:
 		pol.mode = pinEnroll
 	}
@@ -692,12 +703,13 @@ func (p *serverPool) tlsPolicyLocked(sv *ServerAddr, learnable bool, now time.Ti
 // that drops or replaces it leaves no older key behind. Once a shipped pin
 // expires on a learnable endpoint, the next connection is first use.
 //
-// A CA-verified certificate under pinEnroll or pinCA records or extends the
-// server's CA mark to the later of its own expiry and the certificate's, and
-// clears any learned pin: CA verification wins over a first-use pin a
-// concurrent dial committed (see certpin.go). The connection is already
-// authenticated, so a failed write keeps it, holds the mark in memory and
-// retries on the next connection.
+// A CA-verified certificate under pinLearned, pinEnroll or pinCA records or
+// extends the server's CA mark to the later of its own expiry and the
+// certificate's, and clears any learned pin: CA verification wins over a
+// learned pin, whether a concurrent dial just committed it or it has been
+// active (see certpin.go). The connection is already authenticated, so a
+// failed write keeps it, holds the mark in memory and retries on the next
+// connection.
 //
 // Otherwise a first-use pin is refused while a CA mark is active at commit
 // time, and the commit is a compare-and-set against the pin state the dial
@@ -706,10 +718,11 @@ func (p *serverPool) tlsPolicyLocked(sv *ServerAddr, learnable bool, now time.Ti
 //   - the pinned key, whether the state is unchanged or a concurrent
 //     connection pinned the same key meanwhile: a continuation. The pin's
 //     expiry becomes the later of its own and the certificate's, never
-//     earlier;
+//     earlier, and the key counts as seen now, which restarts the idle
+//     period (learnedPinIdle) and revives a pin that had lapsed;
 //   - unchanged state and a new key (first use, or a replacement once the
-//     pinned expiry has passed): the key is pinned and written before the
-//     connection is accepted, and a failed write refuses the connection;
+//     pin has lapsed): the key is pinned and written before the connection
+//     is accepted, and a failed write refuses the connection;
 //   - state changed by a concurrent connection to a different key, or to a
 //     pin no longer active: errCertPinMismatch.
 //
@@ -747,7 +760,7 @@ func (p *serverPool) recordPin(addr string, pol *tlsPolicy, leaf *x509.Certifica
 		return fmt.Errorf("%w: %s presented key %x, but a concurrent connection pinned %x",
 			errCertPinMismatch, addr, got, cur.spki)
 	case cur.isZero() || cur.spki != got:
-		e.setPin(certPin{spki: got, notAfter: leaf.NotAfter, pinnedAt: now})
+		e.setPin(certPin{spki: got, notAfter: leaf.NotAfter, pinnedAt: now, seenAt: now})
 		if err := p.saveLocked(); err != nil {
 			e.setPin(cur)
 			return fmt.Errorf("electrum: pin certificate key for %s: %w", addr, err)
@@ -756,20 +769,25 @@ func (p *serverPool) recordPin(addr string, pol *tlsPolicy, leaf *x509.Certifica
 			log.Infof("electrum: pinned %s to certificate key %x (certificate valid until %s)",
 				addr, got, leaf.NotAfter.UTC().Format(time.RFC3339))
 		} else {
-			log.Warnf("electrum: %s presented a new certificate key after its pinned "+
-				"certificate expired; re-pinned from %x (expired %s) to %x (valid until %s)",
-				addr, cur.spki, cur.notAfter.UTC().Format(time.RFC3339), got,
+			log.Warnf("electrum: %s presented a new certificate key after its pin lapsed; "+
+				"re-pinned from %x (lapsed %s) to %x (certificate valid until %s)",
+				addr, cur.spki, cur.until().UTC().Format(time.RFC3339), got,
 				leaf.NotAfter.UTC().Format(time.RFC3339))
 		}
 		return nil
 	}
-	// The pinned key: extend the expiry, never shorten it.
+	// The pinned key: extend the expiry, never shorten it, and note the
+	// sighting once the recorded one is stale enough to be worth a write.
 	if leaf.NotAfter.After(cur.notAfter) {
 		cur.notAfter = leaf.NotAfter
-		e.setPin(cur)
 		p.pinsDirty = true
 	}
-	return p.persistContinuation(addr, cur.notAfter)
+	if now.Sub(cur.lastSeen()) >= pinSeenGranularity {
+		cur.seenAt = now
+		p.pinsDirty = true
+	}
+	e.setPin(cur)
+	return p.persistContinuation(addr, cur.until())
 }
 
 // recordCAMarkLocked records or extends e's CA mark after a CA-verified
@@ -794,9 +812,10 @@ func (p *serverPool) recordCAMarkLocked(addr string, e *poolEntry, leaf *x509.Ce
 	return p.persistContinuation(addr, e.CertCAUntil)
 }
 
-// persistContinuation writes the pool when a pin's expiry is held only in
-// memory. A failure is logged and retried on the next connection; the
-// connection that extended the pin stands. Must be called with mtx held.
+// persistContinuation writes the pool when a pin's or CA mark's extension is
+// held only in memory. A failure is logged and retried on the next
+// connection; the connection that extended it stands. Must be called with
+// mtx held.
 func (p *serverPool) persistContinuation(addr string, notAfter time.Time) error {
 	if !p.pinsDirty {
 		return nil
@@ -1035,6 +1054,15 @@ func firstRec(e *poolEntry) string {
 		return e.Recommenders[0]
 	}
 	return ""
+}
+
+// quarantined reports whether the server at the normalized endpoint addr is
+// currently excluded for misbehavior (see quarantinedLocked).
+func (p *serverPool) quarantined(addr string) bool {
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
+	e := p.entries[addr]
+	return e != nil && quarantinedLocked(e, time.Now())
 }
 
 // notQuarantinedLocked filters servers currently excluded for misbehavior.

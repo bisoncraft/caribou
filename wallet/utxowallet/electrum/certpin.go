@@ -44,20 +44,22 @@ import (
 // pinned in its place. Peer discovery marks every discovered server
 // SkipVerify, and many of them carry CA certificates whose key changes on
 // each renewal (the certbot default); pinning those by key would refuse each
-// server from its renewal until the old certificate expired. A CA mark wins
-// over a first-use pin committed concurrently, since CA verification is the
-// stronger evidence. An active learned pin is not overridden by a CA
-// certificate: the server must present its pinned key until the pin lapses.
+// server from its renewal until the old certificate expired. CA verification
+// is the stronger evidence, so a CA-verified certificate also replaces a
+// learned pin with a CA mark, whether the pin was committed by a concurrent
+// dial or has been active for years: an operator who moves from a self-signed
+// certificate to a CA-issued one is accepted on the next connection.
 //
 // Pins compare the SHA-256 of the leaf's SubjectPublicKeyInfo, so a server
 // that renews its certificate with the same key keeps its identity. A
 // connection that presents the pinned key and completes the handshake proves
 // possession of the key; its certificate's expiry extends the pin's (never
-// shortens it). A different key is accepted only once local time is past the
-// pinned expiry, and then is pinned in turn. A learned pin authenticates
-// continuity with the first connection, not an operator: a man in the middle
-// at first contact, or at the first contact after a pin expires, is pinned
-// like the real server.
+// shortens it). A pin lapses at that expiry, or once no connection has
+// presented its key for learnedPinIdle, whichever comes first. A different
+// self-signed key is accepted only after the pin lapses, and then is pinned
+// in turn. A learned pin authenticates continuity with the first connection,
+// not an operator: a man in the middle at first contact, or at the first
+// contact after a pin lapses, is pinned like the real server.
 //
 // Testnet SkipVerify servers stay unauthenticated (their coins carry no
 // value), and loopback endpoints are always exempt, since a local test
@@ -72,24 +74,62 @@ var errCertPinMismatch = errors.New("electrum: server certificate key does not m
 // off for these servers, so the check is explicit.
 var errCertNotCurrent = errors.New("electrum: server certificate is not currently valid")
 
+// learnedPinIdle is how long a learned pin binds a server without a
+// connection presenting the pinned key. The certificate's own expiry is not
+// enough of a bound: whoever answers first contact chooses it. Self-signed
+// certificates commonly run ten years, so an operator who reinstalls with a
+// new key would be refused for the rest of that term, and a man in the middle
+// at first contact could present a certificate that never expires and lock
+// the real server out for good. With the idle bound, a server that stops
+// presenting the pinned key is first use again after this long, and each
+// connection that does present it starts the period over.
+const learnedPinIdle = 90 * 24 * time.Hour
+
+// pinSeenGranularity is how stale a pin's seenAt gets before a connection
+// presenting the key advances it, so a busy server costs one database write a
+// day instead of one per connection.
+const pinSeenGranularity = 24 * time.Hour
+
 // certPin is a learned TLS identity: the SHA-256 of a leaf certificate's
 // SubjectPublicKeyInfo, the latest NotAfter seen on a certificate carrying
-// that key, and when the key was first pinned.
+// that key, when the key was first pinned, and when a connection last
+// presented it (to within pinSeenGranularity).
 type certPin struct {
 	spki     [sha256.Size]byte
 	notAfter time.Time
 	pinnedAt time.Time
+	seenAt   time.Time
 }
 
 func (c certPin) isZero() bool { return c.pinnedAt.IsZero() }
 
+// lastSeen returns when a connection last presented the pinned key. A record
+// stored before seenAt existed counts from when it was pinned.
+func (c certPin) lastSeen() time.Time {
+	if c.seenAt.IsZero() {
+		return c.pinnedAt
+	}
+	return c.seenAt
+}
+
+// until returns when the pin lapses: the latest certificate expiry seen for
+// its key, or learnedPinIdle after the key was last presented, whichever
+// comes first.
+func (c certPin) until() time.Time {
+	if idle := c.lastSeen().Add(learnedPinIdle); idle.Before(c.notAfter) {
+		return idle
+	}
+	return c.notAfter
+}
+
 // activeAt reports whether the pin binds the server at now.
 func (c certPin) activeAt(now time.Time) bool {
-	return !c.isZero() && !now.After(c.notAfter)
+	return !c.isZero() && !now.After(c.until())
 }
 
 func (c certPin) equal(o certPin) bool {
-	return c.spki == o.spki && c.notAfter.Equal(o.notAfter) && c.pinnedAt.Equal(o.pinnedAt)
+	return c.spki == o.spki && c.notAfter.Equal(o.notAfter) && c.pinnedAt.Equal(o.pinnedAt) &&
+		c.seenAt.Equal(o.seenAt)
 }
 
 // spkiHash returns the pin value for cert.
@@ -150,7 +190,8 @@ const (
 	pinNone pinMode = iota
 	// pinShipped requires the key of the server's shipped certificate.
 	pinShipped
-	// pinLearned requires the key of the server's active learned pin.
+	// pinLearned requires the key of the server's active learned pin, or a
+	// CA-verified certificate, which replaces the pin with a CA mark.
 	pinLearned
 	// pinEnroll accepts a CA-verified certificate, or else any currently
 	// valid certificate, and records a CA mark or pins its key once the
@@ -171,8 +212,8 @@ type tlsPolicy struct {
 	snapshot     certPin
 	now          time.Time
 	// caVerified is set by the verify hook when the dial presented a
-	// CA-verified certificate under pinEnroll or pinCA, so recordPin
-	// records or extends a CA mark instead of a key.
+	// CA-verified certificate under pinLearned, pinEnroll or pinCA, so
+	// recordPin records or extends a CA mark instead of a key.
 	caVerified atomic.Bool
 }
 
@@ -221,7 +262,7 @@ func (p *tlsPolicy) verify(addr string) func(tls.ConnectionState) error {
 			return fmt.Errorf("electrum: %s presented no certificate", addr)
 		}
 		leaf := cs.PeerCertificates[0]
-		if p.mode == pinEnroll || p.mode == pinCA {
+		if p.mode == pinLearned || p.mode == pinEnroll || p.mode == pinCA {
 			host, _, err := net.SplitHostPort(addr)
 			if err != nil {
 				host = addr

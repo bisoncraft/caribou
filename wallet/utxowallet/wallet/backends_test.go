@@ -5,6 +5,7 @@ package wallet
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -257,5 +258,36 @@ func TestNewElectrumBackendAnchor(t *testing.T) {
 				t.Fatalf("EarliestBlockHeight = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestNewElectrumBackendDifficultyRule: every shipped mainnet builds an
+// electrum backend, which requires its params to carry a difficulty rule, and
+// a copy of mainnet params without the rule is refused.
+func TestNewElectrumBackendDifficultyRule(t *testing.T) {
+	for chain, np := range map[string]*netparams.ChainParams{
+		"btc":  assets.BTCParams["mainnet"],
+		"ltc":  assets.LTCParams["mainnet"],
+		"dash": assets.DashParams["mainnet"],
+	} {
+		if _, err := newElectrumBackend(np, nil, t.TempDir(), ""); err != nil {
+			t.Errorf("%s mainnet: %v", chain, err)
+		}
+		// The fields a backend needs, without the rule: what a params
+		// value copied before the rule was installed would look like.
+		unruled := &netparams.ChainParams{
+			Name:            np.Name,
+			Chain:           np.Chain,
+			Net:             np.Net,
+			GenesisBlock:    np.GenesisBlock,
+			GenesisHash:     np.GenesisHash,
+			PowLimit:        np.PowLimit,
+			Checkpoints:     np.Checkpoints,
+			ElectrumServers: np.ElectrumServers,
+		}
+		_, err := newElectrumBackend(unruled, nil, t.TempDir(), "")
+		if err == nil || !strings.Contains(err.Error(), "no difficulty rule") {
+			t.Errorf("%s mainnet without a rule: got %v, want a refusal", chain, err)
+		}
 	}
 }

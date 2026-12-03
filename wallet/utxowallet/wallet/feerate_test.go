@@ -11,18 +11,22 @@ import (
 	"github.com/bisoncraft/caribou/wallet/utxowallet/netparams"
 )
 
-// fakeFeeNetwork is an electrum network that answers only EstimateFee.
+// fakeFeeNetwork is an electrum network that answers only EstimateFee and
+// Quarantined.
 type fakeFeeNetwork struct {
 	chain.ElectrumNetwork
-	satsPerKB int64
-	err       error
-	calls     int
+	satsPerKB   int64
+	err         error
+	calls       int
+	quarantined map[string]bool
 }
 
 func (n *fakeFeeNetwork) EstimateFee(context.Context, int32) (int64, error) {
 	n.calls++
 	return n.satsPerKB, n.err
 }
+
+func (n *fakeFeeNetwork) Quarantined(addr string) bool { return n.quarantined[addr] }
 
 // fakeElectrumBackend is an electrum wallet backend that answers only
 // Connected and Network.
@@ -124,6 +128,30 @@ func TestFeeRateFallbackSkipsUnauthenticated(t *testing.T) {
 	}
 	if proxy.Accepted() != 1 {
 		t.Fatalf("%d proxied connection(s), want 1 to the CA-verified server", proxy.Accepted())
+	}
+	proxycanary.AssertViaProxy(t, proxy, direct)
+}
+
+// TestFeeRateFallbackSkipsQuarantined: the short-lived connections leave out
+// a server the electrum backend's pool has quarantined, and dial it once the
+// quarantine is gone.
+func TestFeeRateFallbackSkipsQuarantined(t *testing.T) {
+	net := &fakeFeeNetwork{err: errors.New("no estimate")}
+	w, proxy, direct := feeTestWallet(t, &fakeElectrumBackend{net: net, connected: true})
+	net.quarantined = map[string]bool{direct.Addr: true}
+	if _, err := w.FeeRate(t.Context()); err == nil {
+		t.Fatal("FeeRate succeeded with its only server quarantined")
+	}
+	if n := proxy.Accepted() + direct.Accepted(); n != 0 {
+		t.Fatalf("%d connection(s) opened to a quarantined server", n)
+	}
+
+	net.quarantined = nil
+	if _, err := w.FeeRate(t.Context()); err == nil {
+		t.Fatal("FeeRate succeeded through a proxy that closes every connection")
+	}
+	if proxy.Accepted() != 1 {
+		t.Fatalf("%d proxied connection(s), want 1 once the quarantine is gone", proxy.Accepted())
 	}
 	proxycanary.AssertViaProxy(t, proxy, direct)
 }

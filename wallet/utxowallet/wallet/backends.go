@@ -135,6 +135,14 @@ func newElectrumBackend(np *netparams.ChainParams, anchor *netparams.Checkpoint,
 	if err != nil {
 		return nil, fmt.Errorf("electrum: chain id %q: %w", np.Chain, err)
 	}
+	// Every mainnet carries a difficulty rule, which the header store
+	// skips when it is absent. The assets package installs the rule on its
+	// shared params at init, so a params value copied before that ran would
+	// arrive here without one and sync headers at any difficulty a server
+	// claims. Refuse it instead.
+	if np.Name == "mainnet" && np.NextBits == nil {
+		return nil, fmt.Errorf("electrum: %s mainnet params carry no difficulty rule", np.Chain)
+	}
 	chainCfg, err := electrum.NewChainConfig(bwChain, np)
 	if err != nil {
 		return nil, fmt.Errorf("electrum: chain config: %w", err)

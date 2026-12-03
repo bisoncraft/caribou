@@ -51,6 +51,19 @@ func NewChainConfig(chain bisonwire.Chain, params *netparams.ChainParams) (*Chai
 	if params.GenesisHash == nil {
 		return nil, fmt.Errorf("electrum: chain params missing genesis hash")
 	}
+	// A store anchored at a checkpoint reads that checkpoint's difficulty
+	// record in place of the blocks below it. A record of the wrong length
+	// would leave the rule without its inputs and stall every sync above the
+	// checkpoint, so it is refused here, where the cause is still named.
+	if params.NextBits != nil {
+		for i := range params.Checkpoints {
+			cp := &params.Checkpoints[i]
+			if len(cp.Difficulty) != params.DifficultyLookback {
+				return nil, fmt.Errorf("electrum: checkpoint %d carries %d difficulty entries, "+
+					"the difficulty rule reads %d", cp.Height, len(cp.Difficulty), params.DifficultyLookback)
+			}
+		}
+	}
 	// Anchor the header store at the first checkpoint by default. The
 	// header at StartHeight is accepted without linkage and then
 	// authenticated against the checkpoint hash, so a non-zero StartHeight

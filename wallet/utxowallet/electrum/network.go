@@ -764,6 +764,14 @@ func (n *Network) EstimateFee(ctx context.Context, confTarget int32) (int64, err
 	return node.EstimateFee(ctx, confTarget)
 }
 
+// Quarantined reports whether the server pool currently excludes the server
+// at addr (host:port, in any spelling) for misbehavior, such as breaking a
+// header rule. Callers that dial the chain's servers outside the pool use it
+// to leave out the servers the pool has refused.
+func (n *Network) Quarantined(addr string) bool {
+	return n.pool.quarantined(normalizeAddr(addr))
+}
+
 // ----------------------------------------------------------------------------
 // Internals
 // ----------------------------------------------------------------------------
@@ -796,10 +804,14 @@ func (n *Network) getNode() (*Node, error) {
 // chain fail identically after an ordinary one-block reorg, leaving rotation
 // degraded forever and Start unable to open the wallet until the header file
 // was deleted by hand. The reorg attempts of one call share a budget of
-// maxReorgAttempts. A server chain that contradicts a checkpoint makes the
-// store discard back to the highest checkpoint it holds (see
-// discardOnCheckpointMismatch). The caller penalizes the server for the
-// returned error.
+// maxReorgAttempts.
+//
+// Nothing a server sends makes the store drop headers without a validated
+// replacement. A server whose chain contradicts a checkpoint fails the sync
+// and leaves the store as it was: the contradiction shows that server is
+// wrong, not that the stored span is. If the stored span is the forged one,
+// the next server's chain does not link to it, and reorg replaces it. The
+// caller penalizes the server for the returned error.
 func (n *Network) syncHeaders(ctx context.Context, node *Node) error {
 	budget := maxReorgAttempts
 	fetch := n.nodeFetcher(ctx, node)
@@ -814,7 +826,7 @@ func (n *Network) syncHeaders(ctx context.Context, node *Node) error {
 		}
 		if _, err := n.headers.AppendBatch(nextHeight, raw); err != nil {
 			if !errors.Is(err, errHeaderDoesNotConnect) {
-				return n.discardOnCheckpointMismatch(err)
+				return err
 			}
 			// The server's tip is only a point to stop fetching the
 			// branch at; acceptance rests on the branch itself.
@@ -826,8 +838,7 @@ func (n *Network) syncHeaders(ctx context.Context, node *Node) error {
 				return ctx.Err()
 			}
 			if rerr != nil {
-				return n.discardOnCheckpointMismatch(
-					fmt.Errorf("electrum: reorg near height %d: %w", nextHeight, rerr))
+				return fmt.Errorf("electrum: reorg near height %d: %w", nextHeight, rerr)
 			}
 			continue
 		}
@@ -836,13 +847,10 @@ func (n *Network) syncHeaders(ctx context.Context, node *Node) error {
 		if count < n.cfg.HeaderBatchSize {
 			break
 		}
-		// Brief breather between back-to-back batches. We're a polite
-		// client; the public electrumx servers throttle aggressive
-		// pullers and this keeps us comfortably under any soft limit.
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(headerBatchPause):
 		}
 	}
 	if n.headers.Tip() < n.cfg.Chain.StartHeight {
@@ -1099,6 +1107,11 @@ func (n *Network) catchUp(targetHeight int32, reorgFirst bool) ([]DisconnectedBl
 // no more). It's the seam catchUpFrom is tested through.
 type headerFetcher func(startHeight, count int32) (raw []byte, n int, err error)
 
+// headerBatchPause is the wait between back-to-back full header requests.
+// Public electrumx servers throttle aggressive pullers, and the pause keeps a
+// long sync under any soft limit.
+const headerBatchPause = 100 * time.Millisecond
+
 // errMalformedHeaders is wrapped in the RuleError returned for a
 // blockchain.block.headers response that breaks the protocol's shape: more
 // headers than requested, or a hex payload whose length is not count headers.
@@ -1174,12 +1187,12 @@ const maxReorgAttempts = 4
 //
 // It returns the disconnected blocks (newest-first) of a successful swap. While
 // the store does not hold the newest checkpoint, a server chain sharing no
-// header with the store within the fork search discards the stored span
-// above the highest held checkpoint instead (see reorgOnce), and returns
-// those disconnects with no error so the caller's catch-up resyncs.
-// When SwapBranch's append fails after its rewind, those disconnects come
-// back with the error, and the caller must publish them: the store no longer
-// holds the blocks.
+// header with the store within the fork search replaces the stored span
+// above the highest held checkpoint instead, once the server has supplied its
+// chain up to the next checkpoint (see reorgOnce); the caller's catch-up
+// continues from that checkpoint. When a swap's append fails after its
+// rewind, those disconnects come back with the error, and the caller must
+// publish them: the store no longer holds the blocks.
 func (n *Network) reorg(fetch headerFetcher, target int32, budget *int) ([]DisconnectedBlock, error) {
 	var lastErr error
 	for *budget > 0 {
@@ -1211,21 +1224,13 @@ func (n *Network) reorgOnce(fetch headerFetcher, target int32) ([]DisconnectedBl
 		// While the store does not hold the newest checkpoint, its
 		// headers above the highest held checkpoint are not known to
 		// have been hashed, so a server can have supplied a forged span
-		// there at no cost.
-		// Deeper than the search reaches, that span would refuse every
-		// honest server on every start. The checkpoint is the authority
-		// for it: the span is discarded, and the caller's catch-up
-		// resyncs from the held checkpoint.
-		disc, derr := n.headers.discardUnauthenticated()
-		if lowest, ok := lowestDisconnected(disc); ok {
-			log.Warnf("electrum: server chain shares no recent header with the unauthenticated "+
-				"stored span; discarded %d headers back to height %d", len(disc), lowest-1)
-		}
-		if derr != nil {
-			return disc, errors.Join(err, fmt.Errorf("electrum: discard unauthenticated span: %w", derr))
-		}
-		if len(disc) > 0 {
-			return disc, nil
+		// there at no cost. Deeper than the search reaches, that span
+		// would refuse every honest server on every start. The next
+		// checkpoint is the authority for it, and the server has to
+		// produce the chain that reaches it before the store gives
+		// anything up.
+		if gap, ok := n.headers.checkpointGap(); ok {
+			return n.swapToCheckpoint(fetch, tipHash, gap)
 		}
 	}
 	if err != nil {
@@ -1239,6 +1244,54 @@ func (n *Network) reorgOnce(fetch headerFetcher, target int32) ([]DisconnectedBl
 	if err == nil {
 		log.Debugf("electrum: reorg: swapped in %d headers above fork %d, "+
 			"disconnecting %d", len(branch), fork, len(disc))
+	}
+	return disc, err
+}
+
+// swapToCheckpoint fetches the server's headers across gap, from the highest
+// checkpoint the store holds through the next one, and swaps them in for the
+// stored span above that floor (see Headers.SwapToCheckpoint). The store
+// changes only when the fetched headers link the two checkpoints, so a server
+// on another chain, or one that stops short, costs the store nothing.
+//
+// The headers are the ones a sync from the floor fetches anyway, in the same
+// requests of at most HeaderBatchSize with the same pause between them, and
+// the catch-up continues above the checkpoint, so nothing is fetched twice.
+// They are held in memory until the swap: one checkpoint interval, a few
+// megabytes at most on the shipped tables.
+func (n *Network) swapToCheckpoint(fetch headerFetcher, tipHash chainhash.Hash,
+	gap checkpointGap) ([]DisconnectedBlock, error) {
+
+	total := int(gap.next - gap.floor)
+	branch := make([]*wire.BlockHeader, 0, total)
+	for len(branch) < total {
+		start := gap.floor + 1 + int32(len(branch))
+		raw, count, err := fetch(start, int32(min(total-len(branch), n.cfg.HeaderBatchSize)))
+		if err != nil {
+			return nil, fmt.Errorf("electrum: checkpoint branch fetch at %d: %w", start, err)
+		}
+		if count == 0 {
+			return nil, fmt.Errorf("electrum: server chain ends at %d without the checkpoint at %d",
+				start-1, gap.next)
+		}
+		hdrs, err := n.headers.parseBatch(raw)
+		if err != nil {
+			return nil, fmt.Errorf("electrum: checkpoint branch batch at %d: %w", start, err)
+		}
+		branch = append(branch, hdrs...)
+		if len(branch) < total && n.ctx != nil {
+			select {
+			case <-n.ctx.Done():
+				return nil, n.ctx.Err()
+			case <-time.After(headerBatchPause):
+			}
+		}
+	}
+	disc, err := n.headers.SwapToCheckpoint(tipHash, branch)
+	if err == nil {
+		log.Warnf("electrum: server chain shares no recent header with the stored span below "+
+			"the checkpoint at %d; replaced %d stored headers above height %d with the "+
+			"server's chain through that checkpoint", gap.next, len(disc), gap.floor)
 	}
 	return disc, err
 }

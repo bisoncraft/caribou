@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -955,11 +956,102 @@ func TestHeadersAnchorMove(t *testing.T) {
 	}
 }
 
+// TestNewChainConfigDifficultyRecords: every shipped network builds a chain
+// config, and params whose difficulty rule would find a checkpoint record of
+// the wrong length are refused instead of stalling the sync above it.
+func TestNewChainConfigDifficultyRecords(t *testing.T) {
+	for _, tc := range []struct {
+		chain bisonwire.Chain
+		nets  map[string]*netparams.ChainParams
+	}{
+		{bisonwire.ChainBTC, assets.BTCParams},
+		{bisonwire.ChainLTC, assets.LTCParams},
+		{bisonwire.ChainDASH, assets.DashParams},
+	} {
+		for net, p := range tc.nets {
+			if _, err := NewChainConfig(tc.chain, p); err != nil {
+				t.Errorf("%s %s: %v", tc.chain, net, err)
+			}
+		}
+		// A mainnet copy whose newest checkpoint carries one entry too
+		// many: no shipped lookback is negative, so this is wrong for all.
+		src := tc.nets["mainnet"]
+		broken := &netparams.ChainParams{
+			GenesisHash:        src.GenesisHash,
+			NextBits:           src.NextBits,
+			DifficultyLookback: src.DifficultyLookback,
+			Checkpoints:        slices.Clone(src.Checkpoints),
+		}
+		last := &broken.Checkpoints[len(broken.Checkpoints)-1]
+		last.Difficulty = append(slices.Clone(last.Difficulty), netparams.BlockDifficulty{})
+		_, err := NewChainConfig(tc.chain, broken)
+		if err == nil || !strings.Contains(err.Error(), "difficulty entries") {
+			t.Errorf("%s mainnet with a miscounted record: got %v, want a refusal", tc.chain, err)
+		}
+		// Without a rule nothing reads the record.
+		broken.NextBits = nil
+		if _, err := NewChainConfig(tc.chain, broken); err != nil {
+			t.Errorf("%s params without a rule: %v", tc.chain, err)
+		}
+	}
+}
+
 func TestHeadersFilePathLayout(t *testing.T) {
 	_, dir := newTestHeaders(t)
-	want := filepath.Join(dir, "electrum", "btc", "blockchain_headers")
+	want := filepath.Join(dir, "electrum", "btc", headerFileName)
 	if _, err := os.Stat(filepath.Dir(want)); err != nil {
 		t.Fatalf("expected directory %s: %v", filepath.Dir(want), err)
+	}
+}
+
+// TestHeadersLegacyFileRemoved: a header file written under an earlier name,
+// and so under earlier validation rules, is removed without being loaded, and
+// the store starts empty.
+func TestHeadersLegacyFileRemoved(t *testing.T) {
+	chain := synthChain(8, 91)
+	// The name every install before the difficulty rule wrote to. It must
+	// stay in the list, and the current name must never join it.
+	const preRuleName = "blockchain_headers"
+	if !slices.Contains(legacyHeaderFileNames, preRuleName) {
+		t.Fatalf("%q is not treated as a legacy header file", preRuleName)
+	}
+	if slices.Contains(legacyHeaderFileNames, headerFileName) {
+		t.Fatalf("the current header file name %q is listed as legacy", headerFileName)
+	}
+	for _, name := range legacyHeaderFileNames {
+		dir := t.TempDir()
+		chainDir := filepath.Join(dir, "electrum", "btc")
+		if err := os.MkdirAll(chainDir, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		legacy := filepath.Join(chainDir, name)
+		if err := os.WriteFile(legacy, serializeBatch(t, chain), 0o600); err != nil {
+			t.Fatalf("write legacy file: %v", err)
+		}
+		h, err := NewHeaders(testChainConfig(), dir)
+		if err != nil {
+			t.Fatalf("NewHeaders: %v", err)
+		}
+		if h.Tip() != -1 {
+			t.Fatalf("%s: loaded to tip %d, want an empty store", name, h.Tip())
+		}
+		if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: legacy file still present (stat error %v)", name, err)
+		}
+		if _, err := h.AppendBatch(0, serializeBatch(t, chain)); err != nil {
+			t.Fatalf("sync after removal: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(chainDir, headerFileName)); err != nil {
+			t.Fatalf("current header file: %v", err)
+		}
+		// The headers synced under the current rules survive a restart.
+		reloaded, err := NewHeaders(testChainConfig(), dir)
+		if err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		if reloaded.Tip() != int32(len(chain)-1) {
+			t.Fatalf("%s: reloaded to tip %d, want %d", name, reloaded.Tip(), len(chain)-1)
+		}
 	}
 }
 

@@ -26,8 +26,13 @@ const (
 	proxiedFeeEstimateTimeout = 25 * time.Second
 	// walletServerFeeTimeout bounds the request over the wallet's existing
 	// server connection, so a slow wallet server leaves time for the
-	// short-lived connections.
-	walletServerFeeTimeout = 3 * time.Second
+	// short-lived connections. A round trip on an existing Tor circuit can
+	// take longer than a direct one, and giving up on it means building
+	// new circuits, so a proxied request gets
+	// proxiedWalletServerFeeTimeout, which still leaves the proxied total
+	// room for two short-lived connections.
+	walletServerFeeTimeout        = 3 * time.Second
+	proxiedWalletServerFeeTimeout = 5 * time.Second
 	// fallbackServerFeeTimeout bounds each short-lived connection, dial
 	// included, so one hanging server leaves time for the next. A proxied
 	// connection builds an isolated Tor circuit first and gets
@@ -49,7 +54,9 @@ const (
 // certificate pins but are outside the server pool, so learned pins do not
 // apply there. On mainnet, servers those connections cannot authenticate
 // (plain tcp other than onion, or SkipVerify without a shipped pin) are
-// skipped.
+// skipped. So are servers the electrum backend's pool has quarantined, when
+// that backend exists: a server refused for breaking a header rule is not
+// asked for a fee rate either.
 //
 // The wallet-server request and each short-lived connection have their own
 // time limits within the overall one, so no single slow server uses up the
@@ -61,9 +68,10 @@ const (
 // can provide an estimate, in which case the caller has no rate and
 // fee-dependent operations must error rather than substitute a default.
 func (w *Wallet) FeeRate(ctx context.Context) (uint64, error) {
-	total, perServer := feeEstimateTimeout, fallbackServerFeeTimeout
+	total, walletServer, perServer := feeEstimateTimeout, walletServerFeeTimeout, fallbackServerFeeTimeout
 	if w.torProxy != "" {
-		total, perServer = proxiedFeeEstimateTimeout, proxiedFallbackServerFeeTimeout
+		total, walletServer, perServer = proxiedFeeEstimateTimeout,
+			proxiedWalletServerFeeTimeout, proxiedFallbackServerFeeTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, total)
 	defer cancel()
@@ -73,8 +81,14 @@ func (w *Wallet) FeeRate(ctx context.Context) (uint64, error) {
 	client := w.ChainClient()
 	eb, isElectrum := client.(chain.ElectrumBackend)
 	cb, canReport := client.(connectionReporter)
+	var quarantined func(addr string) bool
+	if isElectrum {
+		if q, ok := eb.Network().(quarantineReporter); ok {
+			quarantined = q.Quarantined
+		}
+	}
 	if isElectrum && canReport && cb.Connected() {
-		wctx, wcancel := context.WithTimeout(ctx, walletServerFeeTimeout)
+		wctx, wcancel := context.WithTimeout(ctx, walletServer)
 		rate, err := feeRateFrom(wctx, eb.Network())
 		wcancel()
 		if err == nil {
@@ -102,6 +116,9 @@ func (w *Wallet) FeeRate(ctx context.Context) (uint64, error) {
 			break
 		}
 		if mainnet && !dialAuthenticates(srv) {
+			continue
+		}
+		if quarantined != nil && quarantined(srv.Addr) {
 			continue
 		}
 		sctx, scancel := context.WithTimeout(ctx, perServer)
@@ -137,6 +154,13 @@ func dialAuthenticates(srv *electrum.ServerAddr) bool {
 // hold a live server connection, as the electrum wallet backend does.
 type connectionReporter interface {
 	Connected() bool
+}
+
+// quarantineReporter is implemented by the electrum network: it reports
+// whether its server pool currently excludes the server at addr for
+// misbehavior.
+type quarantineReporter interface {
+	Quarantined(addr string) bool
 }
 
 // feeEstimator is the electrum fee-estimate call shared by a single

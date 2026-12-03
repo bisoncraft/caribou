@@ -6,7 +6,6 @@ package electrum
 
 import (
 	"errors"
-	"fmt"
 )
 
 // serverPenalty is what a header-path error costs the server that caused it.
@@ -117,30 +116,4 @@ func (n *Network) walletServerFault(node *Node, err error, what string) {
 		defer n.wg.Done()
 		n.rotate(node, hint, reason)
 	}()
-}
-
-// discardOnCheckpointMismatch handles an error from syncing: when err is a
-// checkpoint mismatch, the server's chain contradicts a checkpoint above the
-// store's tip, and every header the store took above the highest checkpoint
-// it holds may have come from that server. None of those headers was hashed
-// for PoW (they lie below the newest checkpoint), and a span deeper than
-// maxReorgDepth could never be reorged out, so the store discards back to
-// that checkpoint and publishes the disconnects as one TipChange. It returns
-// err, with any discard failure joined. The caller penalizes the server.
-func (n *Network) discardOnCheckpointMismatch(err error) error {
-	if !errors.Is(err, errCheckpointMismatch) {
-		return err
-	}
-	disc, derr := n.headers.discardToHeldCheckpoint()
-	if lowest, ok := lowestDisconnected(disc); ok {
-		log.Warnf("electrum: server chain contradicts a checkpoint; discarded %d "+
-			"headers back to height %d", len(disc), lowest-1)
-		if !n.deliverTipChange(&TipChange{Disconnected: disc}) {
-			return errors.Join(err, n.ctx.Err())
-		}
-	}
-	if derr != nil {
-		return errors.Join(err, fmt.Errorf("electrum: discard to held checkpoint: %w", derr))
-	}
-	return err
 }

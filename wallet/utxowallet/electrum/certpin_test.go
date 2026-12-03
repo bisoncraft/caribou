@@ -217,6 +217,123 @@ func TestTOFURotation(t *testing.T) {
 	}
 }
 
+// TestLearnedPinIdleLapse: a learned pin binds only while its key keeps being
+// presented. A certificate that runs for ten years does not hold the pin that
+// long: a new key is refused until the pinned key has gone unseen for
+// learnedPinIdle, each connection presenting the pinned key starts that
+// period over, and a pin that lapsed is revived by its own key.
+func TestLearnedPinIdleLapse(t *testing.T) {
+	enableLoopbackTOFU(t)
+	resetServerHealth()
+	now := time.Now()
+	clock := now
+	const day = 24 * time.Hour
+	tenYears := now.Add(3650 * day)
+	a := newTestCert(t, newTestKey(t), now.Add(-time.Hour), tenYears)
+	b := newTestCert(t, newTestKey(t), now.Add(-time.Hour), tenYears)
+	pres := &presenter{cert: a}
+	f, params := newFakeTLSServer(t, 3, pres.get)
+	dataDir := t.TempDir()
+	sv := f.addr()
+	n := pinnedNetwork(t, params, sv, dataDir, &clock)
+
+	if err := dialOnce(t, n, sv); err != nil {
+		t.Fatalf("first use: %v", err)
+	}
+	pinned := n.pinFor(sv.Addr)
+	if want := now.Add(learnedPinIdle); !pinned.until().Equal(want) {
+		t.Fatalf("pin lapses %s, want %s: the idle period, not the certificate's ten years",
+			pinned.until(), want)
+	}
+
+	// Seen again on day 60, so the period runs from there.
+	clock = now.Add(60 * day)
+	if err := dialOnce(t, n, sv); err != nil {
+		t.Fatalf("pinned key on day 60: %v", err)
+	}
+	if got := storedPin(t, dataDir, sv.Addr); !got.seenAt.Equal(clock) || !got.pinnedAt.Equal(pinned.pinnedAt) {
+		t.Fatalf("stored pin seen %s pinned %s, want seen %s with the pin time unchanged",
+			got.seenAt, got.pinnedAt, clock)
+	}
+	pres.set(b)
+	clock = now.Add(120 * day) // past the first period, inside the second
+	if err := dialOnce(t, n, sv); !errors.Is(err, errCertPinMismatch) {
+		t.Fatalf("new key 60 days after the pinned key was seen: got %v, want errCertPinMismatch", err)
+	}
+
+	// A lapsed pin is revived by its own key and binds again.
+	pres.set(a)
+	clock = now.Add(60*day + learnedPinIdle + time.Hour)
+	if n.pinFor(sv.Addr).activeAt(clock) {
+		t.Fatal("pin still active past the idle period")
+	}
+	if err := dialOnce(t, n, sv); err != nil {
+		t.Fatalf("pinned key after its pin lapsed: %v", err)
+	}
+	if got := n.pinFor(sv.Addr); got.spki != spkiHash(a.leaf) || !got.pinnedAt.Equal(pinned.pinnedAt) ||
+		!got.activeAt(clock) {
+		t.Fatalf("revived pin %+v, want the first key, pinned when it first was, active", got)
+	}
+	pres.set(b)
+	if err := dialOnce(t, n, sv); !errors.Is(err, errCertPinMismatch) {
+		t.Fatalf("new key against the revived pin: got %v, want errCertPinMismatch", err)
+	}
+
+	// Unseen for the whole period, the pin lapses and the new key is pinned.
+	clock = clock.Add(learnedPinIdle + time.Hour)
+	if err := dialOnce(t, n, sv); err != nil {
+		t.Fatalf("new key after the pin lapsed: %v", err)
+	}
+	if got := storedPin(t, dataDir, sv.Addr); got.spki != spkiHash(b.leaf) || !got.pinnedAt.Equal(clock) {
+		t.Fatal("new key not pinned after the old pin lapsed")
+	}
+
+	// A record stored without the sighting time counts from its pin time.
+	old := certPin{spki: [32]byte{1}, notAfter: tenYears, pinnedAt: now}
+	if !old.activeAt(now.Add(learnedPinIdle)) || old.activeAt(now.Add(learnedPinIdle+time.Second)) {
+		t.Fatal("a pin without a sighting time does not lapse learnedPinIdle after it was pinned")
+	}
+	// The certificate's expiry still ends a pin that is seen every day.
+	short := certPin{spki: [32]byte{2}, notAfter: now.Add(day), pinnedAt: now, seenAt: now.Add(day)}
+	if short.activeAt(now.Add(day + time.Second)) {
+		t.Fatal("pin active past its certificate's expiry")
+	}
+}
+
+// TestPinSightingWrites: connections presenting the pinned key write the
+// database at most once per pinSeenGranularity.
+func TestPinSightingWrites(t *testing.T) {
+	now := time.Now()
+	clock := now
+	c := newTestCert(t, newTestKey(t), now.Add(-time.Hour), now.Add(3650*24*time.Hour))
+	sv := &ServerAddr{Proto: "ssl", Addr: "a:1", SkipVerify: true}
+	p := mustServerPool(t, t.TempDir(), []*ServerAddr{sv})
+	p.now = func() time.Time { return clock }
+	dial := func() {
+		t.Helper()
+		if err := p.recordPin("a:1", p.tlsPolicy(sv, true), c.leaf); err != nil {
+			t.Fatalf("recordPin: %v", err)
+		}
+	}
+	dial() // first use
+	saves := p.saveCount
+	clock = now.Add(pinSeenGranularity - time.Minute)
+	dial()
+	if p.saveCount != saves {
+		t.Fatal("a sighting inside the granularity wrote the database")
+	}
+	clock = now.Add(pinSeenGranularity)
+	dial()
+	if p.saveCount != saves+1 || !p.entries["a:1"].pin().seenAt.Equal(clock) {
+		t.Fatalf("%d writes with the pin seen %s, want one write recording %s",
+			p.saveCount-saves, p.entries["a:1"].pin().seenAt, clock)
+	}
+	dial()
+	if p.saveCount != saves+1 {
+		t.Fatal("a second sighting at the same time wrote the database again")
+	}
+}
+
 // TestTOFUConcurrentEnrollment: two dials that both start unpinned and
 // handshake with different keys commit as a compare-and-set. Exactly one key
 // is pinned; the other dial is refused and its node never handed out.
@@ -489,6 +606,8 @@ func TestTLSPolicyPrecedence(t *testing.T) {
 	shippedDead := newTestCert(t, key, now.Add(-2*time.Hour), now.Add(-time.Hour))
 	active := certPin{spki: [32]byte{1}, notAfter: now.Add(time.Hour), pinnedAt: now.Add(-time.Hour)}
 	expired := certPin{spki: [32]byte{2}, notAfter: now.Add(-time.Minute), pinnedAt: now.Add(-time.Hour)}
+	idle := certPin{spki: [32]byte{3}, notAfter: now.Add(3650 * 24 * time.Hour),
+		pinnedAt: now.Add(-2 * learnedPinIdle), seenAt: now.Add(-learnedPinIdle - time.Minute)}
 	for _, tc := range []struct {
 		name      string
 		sv        ServerAddr
@@ -501,6 +620,7 @@ func TestTLSPolicyPrecedence(t *testing.T) {
 		{"skip, testnet or loopback", ServerAddr{Proto: "ssl", Addr: "a:1", SkipVerify: true}, active, false, pinNone},
 		{"skip, active pin", ServerAddr{Proto: "ssl", Addr: "a:1", SkipVerify: true}, active, true, pinLearned},
 		{"skip, expired pin", ServerAddr{Proto: "ssl", Addr: "a:1", SkipVerify: true}, expired, true, pinEnroll},
+		{"skip, pin unseen too long", ServerAddr{Proto: "ssl", Addr: "a:1", SkipVerify: true}, idle, true, pinEnroll},
 		{"skip, first use", ServerAddr{Proto: "ssl", Addr: "a:1", SkipVerify: true}, certPin{}, true, pinEnroll},
 		{"shipped, unexpired", ServerAddr{Proto: "ssl", Addr: "a:1", Cert: shippedLive.tls.Certificate[0]}, active, true, pinShipped},
 		{"shipped, expired, active pin", ServerAddr{Proto: "ssl", Addr: "a:1", Cert: shippedDead.tls.Certificate[0]}, active, true, pinLearned},
@@ -641,6 +761,10 @@ func TestServerPoolRecordsAndMerge(t *testing.T) {
 		entry("merge.example:50002", early, 3, 0, now.Add(time.Hour)),
 		entry("Same.Example:1", certPin{spki: [32]byte{9}, notAfter: now.Add(2 * time.Hour), pinnedAt: now}, 0, 0, time.Time{}),
 		entry("same.example.:1", certPin{spki: [32]byte{9}, notAfter: now.Add(time.Hour), pinnedAt: now.Add(-time.Hour)}, 0, 0, time.Time{}),
+		entry("Seen.Example:1", certPin{spki: [32]byte{10}, notAfter: now.Add(time.Hour),
+			pinnedAt: now.Add(-3 * time.Hour), seenAt: now.Add(-time.Hour)}, 0, 0, time.Time{}),
+		entry("seen.example.:1", certPin{spki: [32]byte{10}, notAfter: now.Add(time.Hour),
+			pinnedAt: now.Add(-2 * time.Hour), seenAt: now.Add(-30 * time.Minute)}, 0, 0, time.Time{}),
 	}
 	raw, err := json.Marshal(records)
 	if err != nil {
@@ -657,12 +781,18 @@ func TestServerPoolRecordsAndMerge(t *testing.T) {
 		t.Fatal("malformed pin must be dropped and the record kept")
 	}
 	merged := p.entries["merge.example:50002"]
-	if merged == nil || len(p.entries) != 4 {
-		t.Fatalf("entries %v, want four with the spellings merged", len(p.entries))
+	if merged == nil || len(p.entries) != 5 {
+		t.Fatalf("entries %v, want five with the spellings merged", len(p.entries))
 	}
+	// Neither record carries a sighting time, so each counts as seen when it
+	// was pinned and the later of the two stands.
 	if same := p.entries["same.example:1"].pin(); !same.notAfter.Equal(now.Add(2*time.Hour)) ||
-		!same.pinnedAt.Equal(now.Add(-time.Hour)) {
-		t.Fatalf("same-key merge %+v, want the later expiry and the earlier pin time", same)
+		!same.pinnedAt.Equal(now.Add(-time.Hour)) || !same.lastSeen().Equal(now) {
+		t.Fatalf("same-key merge %+v, want the later expiry, the earlier pin time and the later sighting", same)
+	}
+	if seen := p.entries["seen.example:1"].pin(); !seen.pinnedAt.Equal(now.Add(-3*time.Hour)) ||
+		!seen.seenAt.Equal(now.Add(-30*time.Minute)) {
+		t.Fatalf("same-key merge %+v, want the earlier pin time and the later sighting", seen)
 	}
 	if merged.pin().spki != early.spki || merged.Successes != 3 || merged.Failures != 2 ||
 		!merged.QuarantinedUntil.Equal(now.Add(time.Hour)) {
@@ -778,8 +908,9 @@ func newCASignedCert(t *testing.T, caCert *x509.Certificate, caKey *ecdsa.Privat
 // and gets a CA mark, extended by a renewal under a new key even when the
 // write fails. While the mark is active, across a restart, a self-signed
 // certificate is refused instead of pinned. Once it lapses, a self-signed
-// certificate is pinned on first use, and that active pin then refuses a CA
-// certificate for another key.
+// certificate is pinned on first use. A CA-verified certificate under another
+// key then replaces that active pin with a CA mark: the operator moved to a
+// CA-issued certificate.
 func TestSkipVerifyCAVerifiedFirst(t *testing.T) {
 	enableLoopbackTOFU(t)
 	resetServerHealth()
@@ -867,9 +998,24 @@ func TestSkipVerifyCAVerifiedFirst(t *testing.T) {
 	if got := restarted.pinFor(addr); got.spki != spkiHash(impostor.leaf) {
 		t.Fatal("self-signed certificate not pinned on first use after the CA mark lapsed")
 	}
-	pres.set(newCASignedCert(t, caCert, caKey, clock.Add(-time.Hour), clock.Add(48*time.Hour)))
+	if !restarted.pinFor(addr).activeAt(clock) {
+		t.Fatal("fixture: the learned pin is not active")
+	}
+	moved := newCASignedCert(t, caCert, caKey, clock.Add(-time.Hour), clock.Add(48*time.Hour))
+	pres.set(moved)
+	if err := dialOnce(t, restarted, sv); err != nil {
+		t.Fatalf("CA-verified certificate under an active learned pin: %v", err)
+	}
+	if !restarted.pinFor(addr).isZero() || !caUntil(restarted).Equal(moved.leaf.NotAfter) {
+		t.Fatal("CA-verified certificate did not replace the learned pin with a CA mark")
+	}
+	if got := storedPin(t, dataDir, addr); !got.isZero() {
+		t.Fatal("replaced learned pin still in the database")
+	}
+	// The mark now binds: the old self-signed key is refused.
+	pres.set(impostor)
 	if err := dialOnce(t, restarted, sv); !errors.Is(err, errCertPinMismatch) {
-		t.Fatalf("CA certificate under an active learned pin: got %v, want errCertPinMismatch", err)
+		t.Fatalf("replaced self-signed key under the CA mark: got %v, want errCertPinMismatch", err)
 	}
 }
 

@@ -100,7 +100,18 @@ func (e *RuleError) Error() string {
 func (e *RuleError) Unwrap() error { return e.Err }
 
 // headerFileName is the on-disk header file relative to the chain data dir.
-const headerFileName = "blockchain_headers"
+// The name carries the version of the rules its headers were stored under:
+// loading re-checks checkpoints only, so the name changes whenever the append
+// path starts enforcing a rule that an existing store may not satisfy, and a
+// store under an older name is removed and synced again (see
+// legacyHeaderFileNames).
+const headerFileName = "blockchain_headers_v2"
+
+// legacyHeaderFileNames are the names of header files written under earlier
+// rules. "blockchain_headers" predates the difficulty rule and the PoW check
+// on every header above the newest checkpoint, so a server could have stored
+// unmined headers there.
+var legacyHeaderFileNames = []string{"blockchain_headers"}
 
 // Headers is a chain of block headers synced from an electrumx server,
 // persisted to disk and indexed in-memory by both height and block hash.
@@ -124,7 +135,7 @@ const headerFileName = "blockchain_headers"
 // a read lock.
 type Headers struct {
 	cfg *ChainConfig
-	// dir is the directory in which blockchain_headers lives.
+	// dir is the directory in which the header file lives.
 	dir string
 	// filePath is the absolute path to the header file.
 	filePath string
@@ -201,6 +212,17 @@ func NewHeaders(cfg *ChainConfig, dataDir string) (*Headers, error) {
 		}
 	}
 	h.tip.Store(cfg.StartHeight - 1) // pre-genesis if StartHeight == 0
+	for _, name := range legacyHeaderFileNames {
+		switch err := os.Remove(filepath.Join(dir, name)); {
+		case err == nil:
+			log.Infof("electrum: removed the %s header file %s, stored under earlier "+
+				"validation rules; headers sync again from height %d", cfg.Chain, name, cfg.StartHeight)
+		case !errors.Is(err, os.ErrNotExist):
+			// The file is never read, so one that cannot be removed only
+			// wastes space.
+			log.Warnf("electrum: remove header file %s: %v", name, err)
+		}
+	}
 	if err := h.loadFromDisk(); err != nil {
 		return nil, err
 	}
@@ -760,51 +782,109 @@ func (h *Headers) truncateLocked(depth int32) ([]DisconnectedBlock, error) {
 	return disc, nil
 }
 
-// discardToHeldCheckpoint rewinds the store to the highest checkpoint it
-// holds by hash, or to StartHeight when it holds none, and returns the
-// disconnected blocks (newest-first). See
-// Network.discardOnCheckpointMismatch.
-func (h *Headers) discardToHeldCheckpoint() ([]DisconnectedBlock, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.discardToHeldCheckpointLocked()
+// checkpointGap describes the stored span that no checkpoint authenticates
+// yet: the headers above floor in a store that does not hold the checkpoint
+// at next.
+type checkpointGap struct {
+	// floor is the highest checkpoint the store holds below next, or
+	// StartHeight when it holds none.
+	floor int32
+	// next is the height of the lowest checkpoint the store does not hold.
+	next int32
 }
 
-// discardUnauthenticated discards the stored headers above the highest
-// checkpoint the store holds, as discardToHeldCheckpoint does, but only while
-// the store does not hold the newest checkpoint. In that state no stored
-// header above the highest held checkpoint is known to have been hashed for
-// PoW (a store synced under an earlier release may have hashed some, but
-// nothing records that), so the span is disposable: any server can have
-// supplied it at no cost. The check and
-// the discard happen under one lock. It returns the disconnected blocks
-// (newest-first), none when the newest checkpoint is held.
-func (h *Headers) discardUnauthenticated() ([]DisconnectedBlock, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+// checkpointGap returns the store's checkpoint gap, and false when the store
+// holds the newest checkpoint or stores nothing above the gap's floor. See
+// SwapToCheckpoint.
+func (h *Headers) checkpointGap() (checkpointGap, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.checkpointGapLocked()
+}
+
+// checkpointGapLocked is checkpointGap for a caller holding h.mu.
+func (h *Headers) checkpointGapLocked() (checkpointGap, bool) {
 	if h.holdsCheckpointLocked(h.newestCheckpoint()) {
-		return nil, nil
+		return checkpointGap{}, false
 	}
-	return h.discardToHeldCheckpointLocked()
-}
-
-// discardToHeldCheckpointLocked is discardToHeldCheckpoint for a caller
-// holding h.mu.
-func (h *Headers) discardToHeldCheckpointLocked() ([]DisconnectedBlock, error) {
-	tip := h.tip.Load()
-	floor := h.cfg.StartHeight
-	if h.cfg.Params != nil {
-		for i := range h.cfg.Params.Checkpoints {
-			cp := &h.cfg.Params.Checkpoints[i]
-			if cp.Hash != nil && cp.Height > floor && cp.Height <= tip && h.holdsCheckpointLocked(cp) {
-				floor = cp.Height
-			}
+	// The newest checkpoint is not held, so the params carry at least one
+	// checkpoint above StartHeight that the store does not hold.
+	gap := checkpointGap{floor: h.cfg.StartHeight, next: -1}
+	for i := range h.cfg.Params.Checkpoints {
+		cp := &h.cfg.Params.Checkpoints[i]
+		if cp.Hash != nil && cp.Height > h.cfg.StartHeight && !h.holdsCheckpointLocked(cp) &&
+			(gap.next < 0 || cp.Height < gap.next) {
+			gap.next = cp.Height
 		}
 	}
-	if tip <= floor {
-		return nil, nil
+	for i := range h.cfg.Params.Checkpoints {
+		cp := &h.cfg.Params.Checkpoints[i]
+		if cp.Hash != nil && cp.Height > gap.floor && cp.Height < gap.next && h.holdsCheckpointLocked(cp) {
+			gap.floor = cp.Height
+		}
 	}
-	return h.rewindLocked(tip - floor)
+	return gap, gap.next > gap.floor && h.tip.Load() > gap.floor
+}
+
+// SwapToCheckpoint replaces the stored headers above the checkpoint gap's
+// floor with branch, the server's headers from floor+1 through the gap's next
+// checkpoint, and returns the disconnected blocks (newest-first). It is how a
+// store that does not hold the newest checkpoint gives up a span the fork
+// search cannot reconcile with a server's chain (see Network.reorgOnce): the
+// stored span is dropped only for a replacement that links the held
+// checkpoint below it to the shipped checkpoint above it, which no server can
+// forge. A server that cannot supply that changes nothing.
+//
+// Everything is checked before the store changes: the tip hash still equals
+// wantTip (else errStoreMoved), branch covers the gap exactly, and it
+// validates from floor (validateBranchLocked), which includes the hash of the
+// checkpoint it ends at. No header is hashed for PoW: linkage to that
+// checkpoint authenticates every header in the branch, as it does for headers
+// appended below the newest checkpoint.
+//
+// A first header that does not extend the stored header at floor is not the
+// reorg signal here. When a checkpoint pins that header the server's chain
+// contradicts the checkpoint, a *RuleError wrapping errCheckpointMismatch.
+// Otherwise (a store rooted at an unpinned genesis) nothing says which side
+// is wrong, and the error is plain.
+//
+// As in SwapBranch, the rewind and the append are separate file operations,
+// and an append that fails after the rewind returns the disconnected blocks
+// with the error.
+func (h *Headers) SwapToCheckpoint(wantTip chainhash.Hash, branch []*wire.BlockHeader) ([]DisconnectedBlock, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	tip := h.tip.Load()
+	if hdr := h.byHeight[tip]; hdr == nil || h.headerHash(hdr) != wantTip {
+		return nil, errStoreMoved
+	}
+	gap, ok := h.checkpointGapLocked()
+	if !ok {
+		return nil, errors.New("electrum: the store has no span below an unheld checkpoint to replace")
+	}
+	if int32(len(branch)) != gap.next-gap.floor {
+		return nil, fmt.Errorf("electrum: branch of %d headers does not span heights %d through "+
+			"the checkpoint at %d", len(branch), gap.floor+1, gap.next)
+	}
+	if _, err := h.validateBranchLocked(gap.floor, branch, h.clock()); err != nil {
+		if !errors.Is(err, errHeaderDoesNotConnect) {
+			return nil, err
+		}
+		if gap.floor > h.cfg.StartHeight || h.anchorCheckpoint() != nil {
+			return nil, &RuleError{Height: gap.floor + 1, Err: fmt.Errorf(
+				"%w: header does not extend the checkpoint at %d", errCheckpointMismatch, gap.floor)}
+		}
+		return nil, fmt.Errorf("electrum: server chain does not extend the stored header at %d", gap.floor)
+	}
+	disc, err := h.rewindLocked(tip - gap.floor)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.appendLocked(gap.floor+1, branch); err != nil {
+		return disc, err
+	}
+	return disc, nil
 }
 
 // retainOrphanLocked records a rewound header for ByHash lookups, evicting

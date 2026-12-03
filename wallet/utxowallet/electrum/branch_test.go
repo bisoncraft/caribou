@@ -379,6 +379,132 @@ func TestSwapBranchBelowNewestCheckpoint(t *testing.T) {
 	}
 }
 
+// TestSwapToCheckpoint: a store that does not hold the newest checkpoint
+// replaces its span above the highest checkpoint it holds only with a branch
+// that runs from that checkpoint through the next one. Anything else is
+// refused and changes nothing, and no branch header is hashed for PoW.
+func TestSwapToCheckpoint(t *testing.T) {
+	// The stored chain and the canonical one share heights 0-7. Checkpoints
+	// at 0 and 6 are held; 14 and 18 are canonical only.
+	const forkAt, floor, next, newest = 8, 6, 14, 18
+	stored, canonical := forkedChain(forkAt, 16, 20)
+	var hashed int
+	open := func(t *testing.T) *Headers {
+		t.Helper()
+		p := paramsWithCheckpoints([]netparams.Checkpoint{
+			{Height: 0, Hash: ptrHash(stored[0].BlockHash())},
+			{Height: floor, Hash: ptrHash(stored[floor].BlockHash())},
+			{Height: next, Hash: ptrHash(canonical[next].BlockHash())},
+			{Height: newest, Hash: ptrHash(canonical[newest].BlockHash())},
+		})
+		h := storeWith(t, p, stored[:12])
+		hashed = 0
+		p.CheckPoW = func(*wire.BlockHeader) error { hashed++; return nil }
+		return h
+	}
+	refused := func(t *testing.T, h *Headers, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("swap accepted")
+		}
+		if h.Tip() != 11 || h.TipHash() != stored[11].BlockHash() {
+			t.Fatalf("refused swap moved the store to tip %d", h.Tip())
+		}
+	}
+
+	t.Run("gap", func(t *testing.T) {
+		h := open(t)
+		if gap, ok := h.checkpointGap(); !ok || gap.floor != floor || gap.next != next {
+			t.Fatalf("gap %+v (ok %v), want %d to %d", gap, ok, floor, next)
+		}
+	})
+
+	t.Run("branch through the next checkpoint", func(t *testing.T) {
+		h := open(t)
+		disc, err := h.SwapToCheckpoint(h.TipHash(), canonical[floor+1:next+1])
+		if err != nil {
+			t.Fatalf("SwapToCheckpoint: %v", err)
+		}
+		if len(disc) != 11-floor || disc[0].Height != 11 || disc[len(disc)-1].Height != floor+1 {
+			t.Fatalf("disconnected %d blocks, want 11 down to %d", len(disc), floor+1)
+		}
+		if h.Tip() != next || h.TipHash() != canonical[next].BlockHash() {
+			t.Fatalf("tip %d, want the checkpoint at %d", h.Tip(), next)
+		}
+		if hashed != 0 {
+			t.Fatalf("%d headers hashed for PoW below a checkpoint", hashed)
+		}
+		// The store now stores nothing above the highest checkpoint it
+		// holds, so there is no span left to replace.
+		if _, ok := h.checkpointGap(); ok {
+			t.Fatal("gap reported with the tip at the held checkpoint")
+		}
+		if _, err := h.AppendBatch(next+1, serializeBatch(t, canonical[next+1:])); err != nil {
+			t.Fatalf("sync through the newest checkpoint: %v", err)
+		}
+		if _, err := h.SwapToCheckpoint(h.TipHash(), canonical[newest+1:]); err == nil {
+			t.Fatal("swap accepted by a store holding the newest checkpoint")
+		}
+	})
+
+	t.Run("stale tip", func(t *testing.T) {
+		h := open(t)
+		_, err := h.SwapToCheckpoint(stored[10].BlockHash(), canonical[floor+1:next+1])
+		if !errors.Is(err, errStoreMoved) {
+			t.Fatalf("got %v, want errStoreMoved", err)
+		}
+		refused(t, h, err)
+	})
+
+	t.Run("branch short of the checkpoint", func(t *testing.T) {
+		h := open(t)
+		_, err := h.SwapToCheckpoint(h.TipHash(), canonical[floor+1:next])
+		refused(t, h, err)
+		if _, ok := isRuleError(err); ok {
+			t.Fatalf("short branch was a RuleError: %v", err)
+		}
+	})
+
+	t.Run("branch on another chain through the checkpoint height", func(t *testing.T) {
+		h := open(t)
+		_, err := h.SwapToCheckpoint(h.TipHash(), stored[floor+1:next+1])
+		refused(t, h, err)
+		if height, ok := isRuleError(err); !ok || height != next || !errors.Is(err, errCheckpointMismatch) {
+			t.Fatalf("got %v, want a RuleError at %d wrapping errCheckpointMismatch", err, next)
+		}
+	})
+
+	t.Run("branch not extending the held checkpoint", func(t *testing.T) {
+		h := open(t)
+		other := synthChain(next+1, 777)
+		_, err := h.SwapToCheckpoint(h.TipHash(), other[floor+1:])
+		refused(t, h, err)
+		if height, ok := isRuleError(err); !ok || height != floor+1 || !errors.Is(err, errCheckpointMismatch) {
+			t.Fatalf("got %v, want a RuleError at %d wrapping errCheckpointMismatch", err, floor+1)
+		}
+		if errors.Is(err, errHeaderDoesNotConnect) {
+			t.Fatal("a branch off the held checkpoint read as the reorg signal")
+		}
+	})
+
+	t.Run("unpinned genesis", func(t *testing.T) {
+		// No checkpoint pins the stored genesis, so a branch that does not
+		// extend it proves nothing about the server.
+		p := paramsWithCheckpoints([]netparams.Checkpoint{
+			{Height: next, Hash: ptrHash(canonical[next].BlockHash())},
+		})
+		other := synthChain(6, 778)
+		h := storeWith(t, p, other)
+		_, err := h.SwapToCheckpoint(h.TipHash(), canonical[1:next+1])
+		if err == nil || h.Tip() != 5 {
+			t.Fatalf("err %v, tip %d; want a refusal at tip 5", err, h.Tip())
+		}
+		if _, ok := isRuleError(err); ok || errors.Is(err, errHeaderDoesNotConnect) {
+			t.Fatalf("got %v, want a plain error", err)
+		}
+	})
+}
+
 // TestSwapBranchDifficultyFromBranch: across a retarget boundary, the swapped
 // branch's boundary header is judged by the branch's own ancestors. Bits that
 // are correct for the stored chain's ancestors at that height are refused.
