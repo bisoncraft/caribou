@@ -115,7 +115,7 @@ type Manager struct {
 	dissolved map[chainhash.Hash]Spend
 	owned     map[[protx.KeyIDSize]byte]uint32 // the wallet's owner key ids by index
 	// hints are heights where Track was told a transaction is mined, tried
-	// before asking the server. They are not saved.
+	// before asking the server. Those of tracked transactions are saved.
 	hints map[chainhash.Hash]int32
 	// hintTried is the height a hint last failed to prove at, so it is tried
 	// again only every askAgain blocks. It is guarded by mu and is cleared
@@ -137,14 +137,18 @@ type Manager struct {
 	unknownSince map[chainhash.Hash]int32
 	// refundAt is the height the refund scripts were last read at.
 	refundAt int32
-	// refundSoon is set when the next read was brought forward, and
-	// refundRetrying when the read in progress was, so it is not brought
-	// forward again. Both are guarded by syncMu.
-	refundSoon, refundRetrying bool
+	// refundFailing is set when something in the last read of the refund
+	// scripts failed, and refundWasFailing when it had in the read before, so
+	// only the first of a run of failing reads brings the next one forward.
+	// Both are guarded by syncMu.
+	refundFailing, refundWasFailing bool
 	// refundSeen are the masternodes the last read was of, and refundFailed the
 	// height each refund script that a server would not give failed at.
 	refundSeen   map[chainhash.Hash]struct{}
 	refundFailed map[string]int32
+	// maybeDissolved are the masternodes whose dissolution the refund scripts
+	// may not show and that the server does not know. It is guarded by mu.
+	maybeDissolved map[chainhash.Hash]struct{}
 }
 
 // hint remembers the height a transaction was in, to try first.
@@ -161,6 +165,7 @@ func NewManager(chain Chain, store *Store, keys KeyDeriver, coinType uint32, net
 		chain: chain, store: store, keys: keys, coinType: coinType, net: net,
 		hints: make(map[chainhash.Hash]int32), hintTried: make(map[chainhash.Hash]int32), seen: make(map[chainhash.Hash]struct{}),
 		asked: make(map[chainhash.Hash]int32), refundSeen: make(map[chainhash.Hash]struct{}), refundFailed: make(map[string]int32), idle: make(map[chainhash.Hash]int), unknownSince: make(map[chainhash.Hash]int32),
+		maybeDissolved: make(map[chainhash.Hash]struct{}),
 	}
 	snap, err := store.Load()
 	if err != nil {
@@ -168,6 +173,9 @@ func NewManager(chain Chain, store *Store, keys KeyDeriver, coinType uint32, net
 	}
 	if err := m.install(snap); err != nil {
 		return nil, err
+	}
+	for id, height := range snap.TrackHeights {
+		m.hints[id] = height
 	}
 	return m, nil
 }
@@ -290,10 +298,12 @@ func (m *Manager) reconcile(snap Snapshot, stored map[chainhash.Hash]*SharedMN, 
 			m.hint(h, r.Height)
 			up.Drop = append(up.Drop, h)
 			up.Track = append(up.Track, r.Tx)
+			up.TrackHeights[h] = r.Height
 			// Its spend goes with it, and is proven again with it.
 			if sp, ok := snap.Dissolutions[h]; ok && len(sp.Tx) > 0 {
 				m.hint(sp.TxID, sp.Height)
 				up.Track = append(up.Track, sp.Tx)
+				up.TrackHeights[sp.TxID] = sp.Height
 			}
 			continue
 		}
@@ -305,6 +315,7 @@ func (m *Manager) reconcile(snap Snapshot, stored map[chainhash.Hash]*SharedMN, 
 				up.DropDissolutions = append(up.DropDissolutions, h)
 				if len(sp.Tx) > 0 {
 					up.Track = append(up.Track, sp.Tx)
+					up.TrackHeights[sp.TxID] = sp.Height
 				}
 				continue
 			}
@@ -537,26 +548,35 @@ func (m *Manager) matchOwners(snap Snapshot, cands []*candidate) (map[[protx.Key
 // wallet's tip is ErrStale. A reply that contradicts the registration, which a
 // reorg can cause, is retried once after a Refresh.
 func (m *Manager) SharedMN(ctx context.Context, hash chainhash.Hash, fresh bool) (*SharedMN, error) {
+	if !fresh {
+		return m.copyOf(hash)
+	}
+	c, _, err := m.Reported(ctx, hash)
+	return c, err
+}
+
+// Reported is SharedMN with the server's data applied. It also returns the
+// reply that was checked against the registration, for what only the server
+// knows: banned state and the last paid height. The reply is untrusted beyond
+// the fields ApplyInfo matched.
+func (m *Manager) Reported(ctx context.Context, hash chainhash.Hash) (*SharedMN, *electrum.ProTxInfo, error) {
 	c, err := m.copyOf(hash)
 	if err != nil {
-		return nil, err
-	}
-	if !fresh {
-		return c, nil
+		return nil, nil, err
 	}
 	for attempt := 0; ; attempt++ {
-		err := m.applyFresh(ctx, c)
+		info, err := m.applyFresh(ctx, c)
 		if err == nil {
-			return c, nil
+			return c, info, nil
 		}
 		if !errors.Is(err, ErrInfoMismatch) || attempt > 0 {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := m.Refresh(ctx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if c, err = m.copyOf(hash); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 }
@@ -574,17 +594,20 @@ func (m *Manager) copyOf(hash chainhash.Hash) (*SharedMN, error) {
 	return mn.clone(), nil
 }
 
-func (m *Manager) applyFresh(ctx context.Context, c *SharedMN) error {
+func (m *Manager) applyFresh(ctx context.Context, c *SharedMN) (*electrum.ProTxInfo, error) {
 	info, err := m.chain.ProTxInfo(ctx, c.ProTxHash)
 	if err != nil {
-		return fmt.Errorf("protx info: %w", err)
+		return nil, fmt.Errorf("protx info: %w", err)
 	}
 	// The reply's confirmations count from the block that registered the
 	// masternode, so they say which tip the server answered for.
 	if int64(info.State.RegisteredHeight)+int64(info.Confirmations)-1 != int64(m.chain.Tip()) {
-		return ErrStale
+		return nil, ErrStale
 	}
-	return c.ApplyInfo(info, m.net)
+	if err := c.ApplyInfo(info, m.net); err != nil {
+		return nil, err
+	}
+	return info, nil
 }
 
 // StakedAmount is the total of the wallet's shares in masternodes that are not
@@ -605,6 +628,10 @@ func (m *Manager) StakedAmount() int64 {
 	}
 	return total
 }
+
+// Store is the store the Manager keeps its state in, which also holds the
+// offers.
+func (m *Manager) Store() *Store { return m.store }
 
 // OwnerIndex returns the owner index of one of the wallet's owner key ids. It
 // knows only the ids that have been derived and cached.
@@ -689,6 +716,38 @@ type Owned struct {
 	Shares []int
 	// Dissolution is the proven spend of the collateral, or nil.
 	Dissolution *Spend
+	// MaybeDissolved is set for a masternode with no proven spend that the
+	// server does not know, while it refuses the histories that would show a
+	// dissolution by the wallet's own share. It is the server's word.
+	MaybeDissolved bool
+}
+
+// ownedOf is the Owned of the masternode mn with hash h. The caller holds mu.
+func (m *Manager) ownedOf(h chainhash.Hash, mn *SharedMN) Owned {
+	o := Owned{MN: mn.clone()}
+	for i := range mn.Shares {
+		if _, ok := m.owned[mn.Shares[i].KeyIDOwner]; ok {
+			o.Shares = append(o.Shares, i)
+		}
+	}
+	if sp, ok := m.dissolved[h]; ok {
+		o.Dissolution = &sp
+	} else {
+		_, o.MaybeDissolved = m.maybeDissolved[h]
+	}
+	return o
+}
+
+// Owned returns a copy of the masternode with hash, as List does, and whether
+// the wallet has it.
+func (m *Manager) Owned(hash chainhash.Hash) (Owned, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	mn, ok := m.mns[hash]
+	if !ok {
+		return Owned{}, false
+	}
+	return m.ownedOf(hash, mn), true
 }
 
 // List returns copies of the wallet's masternodes, oldest first, as registered
@@ -698,16 +757,7 @@ func (m *Manager) List() []Owned {
 	defer m.mu.RUnlock()
 	out := make([]Owned, 0, len(m.mns))
 	for h, mn := range m.mns {
-		o := Owned{MN: mn.clone()}
-		for i := range mn.Shares {
-			if _, ok := m.owned[mn.Shares[i].KeyIDOwner]; ok {
-				o.Shares = append(o.Shares, i)
-			}
-		}
-		if sp, ok := m.dissolved[h]; ok {
-			o.Dissolution = &sp
-		}
-		out = append(out, o)
+		out = append(out, m.ownedOf(h, mn))
 	}
 	slices.SortFunc(out, func(a, b Owned) int {
 		if c := cmp.Compare(a.MN.RegisteredHeight, b.MN.RegisteredHeight); c != 0 {
