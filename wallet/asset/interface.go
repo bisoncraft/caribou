@@ -1084,7 +1084,7 @@ type MasternodeShare struct {
 }
 
 // Masternode is a shared masternode the wallet owns a share of, as registered
-// on chain. It holds nothing the server reported.
+// on chain. Apart from MaybeDissolved, it holds nothing the server reported.
 type Masternode struct {
 	ProTxHash string `json:"proTxHash"`
 	// Collateral is the collateral outpoint as txid:vout.
@@ -1098,6 +1098,10 @@ type Masternode struct {
 	EarlyPenalty      uint64 `json:"earlyPenalty"`
 	// DissolvedHeight is the height that spent the collateral, or 0.
 	DissolvedHeight int32 `json:"dissolvedHeight"`
+	// MaybeDissolved is set when the server does not know the masternode and
+	// refuses the histories that would show a dissolution by the wallet's own
+	// share. It is unproven, so the shares are still staked.
+	MaybeDissolved bool `json:"maybeDissolved,omitempty"`
 }
 
 // MasternodeKeys are the operator key and voting address of a masternode.

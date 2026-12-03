@@ -299,3 +299,49 @@ func TestManagerOwnedDissolution(t *testing.T) {
 		t.Fatal("Owned returned the stored dissolution")
 	}
 }
+
+// refusingChain refuses every history for its size and does not know the
+// masternode. Its headers start above the registration, which is then final.
+type refusingChain struct{ infoChain }
+
+func (c *refusingChain) StartHeight() int32 { return 900 }
+func (c *refusingChain) HeaderByHeight(int32) *wire.BlockHeader {
+	return &wire.BlockHeader{}
+}
+func (c *refusingChain) GetHistory(context.Context, string) ([]electrum.HistoryEntry, error) {
+	return nil, errors.New("history too large")
+}
+
+// A masternode the Manager marks as maybe dissolved is listed and reported as
+// such, and stays staked.
+func TestMasternodesMaybeDissolved(t *testing.T) {
+	chain := &refusingChain{infoChain: *newInfoChain(t, "protx_info_shared.json")}
+	chain.err = electrum.ErrProTxNotFound
+	dw := openDashSharedWallet(&asset.WalletConfig{DataDir: t.TempDir()}, RegressionNetParams, util.Disabled)
+	mgr, amount := stakedManager(t, chain, seqKeys{})
+	dw.mn.Store(mgr)
+	list := func() *asset.Masternode {
+		t.Helper()
+		mns, err := dw.Masternodes(t.Context())
+		if err != nil || len(mns) != 1 {
+			t.Fatalf("%v, %+v", err, mns)
+		}
+		return mns[0]
+	}
+	if list().MaybeDissolved {
+		t.Fatal("marked before a refresh")
+	}
+	if err := mgr.Refresh(t.Context()); err == nil {
+		t.Fatal("the refusal is hidden")
+	}
+	if mn := list(); !mn.MaybeDissolved || mn.Staked != uint64(amount) || mn.DissolvedHeight != 0 {
+		t.Fatalf("%+v", mn)
+	}
+	st, err := dw.MasternodeStatus(t.Context(), chain.info.ProTxHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.MaybeDissolved || st.State != "unknown" {
+		t.Fatalf("%+v", st)
+	}
+}

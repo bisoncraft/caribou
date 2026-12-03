@@ -47,6 +47,7 @@ func toAssetMN(o *masternode.Owned) *asset.Masternode {
 		EarlyPeriodBlocks: o.MN.EarlyPeriodBlocks,
 		EarlyPenalty:      uint64(o.MN.EarlyPenalty),
 		Shares:            make([]*asset.MasternodeShare, len(o.MN.Shares)),
+		MaybeDissolved:    o.MaybeDissolved,
 	}
 	for i, s := range o.MN.Shares {
 		mn.Shares[i] = &asset.MasternodeShare{
