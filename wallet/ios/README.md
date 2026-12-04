@@ -152,8 +152,9 @@ It realistically runs in a macOS CI job with Apple credentials.
 
 ## Release (TestFlight / App Store)
 
-A release is cut from a tag with `release/package-ios.sh vX.Y.Z [--upload]`
-(see `release/README.md`). It exports the tag, checks the toolchain versions
+A release is cut from a tag with
+`release/package-ios.sh vX.Y.Z [--upload | --upload-only]` (see
+`release/README.md`). It exports the tag, checks the toolchain versions
 and the XMR libraries, runs the three steps below with the tag's version and
 build number, and checks the signed `.ipa` before any upload. The steps by
 hand, on the working tree:

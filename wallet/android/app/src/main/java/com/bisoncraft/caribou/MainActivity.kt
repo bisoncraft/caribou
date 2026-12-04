@@ -10,7 +10,6 @@ import android.content.IntentFilter
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -296,7 +295,8 @@ class MainActivity : AppCompatActivity() {
         // the navigation bar, any display cutout and the on-screen keyboard.
         // With edge-to-edge the system no longer resizes the window for the
         // keyboard, so the ime inset is what keeps a focused field visible.
-        // The insets are consumed here: the WebView sees none, so the SPA's
+        // Below API 30 that inset is reported only under adjustResize, which
+        // the manifest sets for this activity. The insets are consumed here: the WebView sees none, so the SPA's
         // env(safe-area-inset-*) values stay zero and it does not pad twice.
         root.setBackgroundColor(Color.BLACK)
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->

@@ -52,6 +52,9 @@ $(common_usage)
                      every one it has seen, so a rebuild of an uploaded
                      commit, or a build from a branch with fewer commits
                      than the last upload, needs this.
+  --check            check the options and the signing configuration, then
+                     stop without building (release.sh runs this before the
+                     desktop builds)
 USAGE
 }
 
@@ -102,12 +105,21 @@ sign_bundle() {
 	local ks="/secrets/${ANDROID_UPLOAD_KEYSTORE:-}"
 	[[ -n "${ANDROID_UPLOAD_KEYSTORE:-}" && -f "$ks" ]] ||
 		die "ANDROID_UPLOAD_KEYSTORE is not set or not found under release/.env (see env.example), or pass --no-sign"
+	# jarsigner adds its signature next to any the input already carries, and
+	# the input comes from the build stage.
+	local entries
+	entries="$(unzip -Z1 "$in")" || die "cannot list $(basename "$in")"
+	if grep -Eiq '^META-INF/([^/]+\.(SF|RSA|DSA|EC)|SIG-[^/]+)$' <<<"$entries"; then
+		die "$(basename "$in") from the build stage is already signed"
+	fi
 	log "signing $(basename "$out") with the upload key"
 	jarsigner -keystore "$ks" -storetype PKCS12 -storepass:env ANDROID_UPLOAD_KEYSTORE_PASSWORD \
 		-sigalg SHA256withRSA -digestalg SHA-256 -signedjar "$out" "$in" "$ANDROID_UPLOAD_KEY_ALIAS" >/dev/null
 	jarsigner -verify "$out" | grep -q '^jar verified\.' || die "jarsigner rejected $(basename "$out")"
-	local got want
-	got="$(keytool -printcert -jarfile "$out" | sed -n 's/^[[:space:]]*SHA256: //p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')"
+	local certs got want
+	certs="$(keytool -printcert -jarfile "$out")" || die "keytool cannot read the signature of $(basename "$out")"
+	[[ "$(grep -c '^Signer #' <<<"$certs")" == 1 ]] || die "$(basename "$out") does not have exactly one signer"
+	got="$(sed -n 's/^[[:space:]]*SHA256: //p' <<<"$certs" | head -1 | tr -d ':' | tr 'A-F' 'a-f')"
 	want="$(pinned_cert upload-cert.sha256)"
 	[[ "$got" == "$want" ]] || die "$(basename "$out") is signed by ${got:-nothing},
 not by the pinned upload certificate ${want}"
@@ -162,6 +174,11 @@ check_apk() {
 		die "unexpected package line in $(basename "$apk"): $(grep '^package:' <<<"$badging")"
 	log "$(basename "$apk"): $(grep -E "^(minSdkVersion|targetSdkVersion)" <<<"$badging" | tr -d "'" | tr '\n' ' ')"
 	zipalign -c -P 16 4 "$apk" || die "$(basename "$apk") is not zip-aligned to 16 KB"
+	# zipalign accepts compressed entries, and a compressed library cannot be
+	# mapped from the archive. unzip -v lists the method in the second column.
+	local compressed
+	compressed="$(unzip -v "$apk" | awk '$NF ~ /^lib\/.*\.so$/ && $2 != "Stored" { print $NF }')"
+	[[ -z "$compressed" ]] || die "$(basename "$apk") stores native libraries compressed: ${compressed//$'\n'/ }"
 	tmp="$(mktemp -d)"
 	extract_libs "$apk" lib "$tmp"
 	check_libs "${tmp}/lib/${ANDROID_ABI}" "$(basename "$apk")"
@@ -207,7 +224,7 @@ android_tools() {
 stage_build() {
 	local out=/work/android-unsigned
 	android_tools
-	export GRADLE_USER_HOME=/cache/gradle
+	export GRADLE_USER_HOME=/gradle
 
 	log "building mobile web UI"
 	(cd wallet/appserver && npm ci --no-audit --no-fund && npm run build --workspace=mobile)
@@ -219,7 +236,15 @@ stage_build() {
 
 	log "building the ${ANDROID_FLAVOR} release APK and bundle, versionCode ${BUILD_NUMBER}"
 	local task="${ANDROID_FLAVOR^}Release"
-	(cd wallet/android && ./gradlew --no-daemon --console=plain \
+	# Gradle runs the init scripts in its home and in the distribution the
+	# wrapper unpacked there, and reads gradle.properties from its home. Any
+	# of them can turn dependency verification off or change the build, and
+	# they outlive the run that wrote them. No other stage mounts this home,
+	# but npm and gomobile run before Gradle in this one. The command-line
+	# flag wins over any properties file that remains.
+	rm -rf "${GRADLE_USER_HOME}/init.d" "${GRADLE_USER_HOME}"/init.gradle* "${GRADLE_USER_HOME}/gradle.properties" \
+		"${GRADLE_USER_HOME}"/wrapper/dists/*/*/*/init.d
+	(cd wallet/android && ./gradlew --no-daemon --console=plain --dependency-verification strict \
 		-Pcaribou.versionCode="$BUILD_NUMBER" -Pcaribou.versionName="$VERSION" \
 		":app:assemble${task}" ":app:bundle${task}")
 	local built=wallet/android/app/build/outputs
@@ -272,11 +297,12 @@ stage_package() {
 # ---------------------------------------------------------------------------
 host_main() {
 	parse_common_args "$@"
-	local build=""
+	local build="" check=0
 	set -- "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
 		--build) build="${2:-}"; shift 2 || die "--build needs a number" ;;
+		--check) check=1; shift ;;
 		*) die "unknown option: $1" ;;
 		esac
 	done
@@ -287,7 +313,19 @@ host_main() {
 		for v in "${ANDROID_SIGNING_VARS[@]}"; do
 			[[ -n "${!v:-}" ]] || die "${v} is not set in release/.env/env.sh (see env.example), or pass --no-sign"
 		done
+		for v in ANDROID_APP_KEYSTORE ANDROID_UPLOAD_KEYSTORE; do
+			[[ -f "${ENV_DIR}/${!v}" ]] || die "${v} names ${!v}, which is not under release/.env"
+		done
 	fi
+	BUILD_NUMBER="${build:-$(git -C "$REPO_ROOT" rev-list --count "$COMMIT")}"
+	[[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ && "$BUILD_NUMBER" -le "$ANDROID_MAX_VERSION_CODE" ]] ||
+		die "the build number must be an integer from 1 to ${ANDROID_MAX_VERSION_CODE}, got ${BUILD_NUMBER}"
+	if [[ "$check" == 1 ]]; then
+		log "Android options and signing configuration OK, build number ${BUILD_NUMBER}"
+		return 0
+	fi
+	log "build number ${BUILD_NUMBER}"
+
 	export_source
 	stage_xmr_libs "$ANDROID_XMR_PLATFORM" libmonero_wallet2_api_c.so
 	# monero_c needs the libc++ of the NDK it was built with at run time.
@@ -298,11 +336,6 @@ host_main() {
 			sha256sum libmonero_wallet2_api_c.so libc++_shared.so)"
 	fi
 
-	BUILD_NUMBER="${build:-$(git -C "$REPO_ROOT" rev-list --count "$COMMIT")}"
-	[[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ && "$BUILD_NUMBER" -le "$ANDROID_MAX_VERSION_CODE" ]] ||
-		die "the build number must be an integer from 1 to ${ANDROID_MAX_VERSION_CODE}, got ${BUILD_NUMBER}"
-	log "build number ${BUILD_NUMBER}"
-
 	local gradle_file="${SRC_DIR}/wallet/android/app/build.gradle"
 	ANDROID_BUILD_TOOLS="$(sed -n "s/.*buildToolsVersion = '\(.*\)'.*/\1/p" "$gradle_file")"
 	[[ "$ANDROID_BUILD_TOOLS" =~ ^[0-9]+(\.[0-9]+){2}$ ]] ||
@@ -310,15 +343,18 @@ host_main() {
 
 	select_image ""
 	ensure_image
-	mkdir -p "${RELEASE_DIR}/out/.cache/gradle"
 
 	# Results of an earlier run do not outlive the start of this one, and the
 	# build stage cannot reach the place the final ones go.
 	rm -rf "${OUT_DIR}/android" "${OUT_DIR}/android-staging" "${OUT_DIR}/android-unsigned"
 	stage_credentials none
 	stage_workspace src android-unsigned
+	# Gradle's home is kept apart from the shared caches, which every other
+	# stage can write to (see stage_build).
+	stage_mount "${RELEASE_DIR}/out/.gradle" /gradle
 	run_stage build
 
+	stage_mount
 	stage_workspace
 	stage_private
 	stage_offline

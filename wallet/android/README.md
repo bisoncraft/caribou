@@ -54,11 +54,17 @@ with `distributionSha256Sum`), and every plugin and library by its sha256 in
 `gradle/verification-metadata.xml`: a build that resolves an artifact not
 listed there, or one whose content differs, fails. After changing a
 dependency or a plugin version, regenerate the file with a build that
-exercises every variant, and review the diff:
+exercises every variant, against an empty Gradle home, and review the diff:
 
 ```sh
-./gradlew --write-verification-metadata sha256 assemble bundle assembleAndroidTest lint
+GRADLE_USER_HOME="$(mktemp -d)" ./gradlew --write-verification-metadata sha256 \
+    assemble bundle assembleAndroidTest lint
 ```
+
+Gradle records only what it downloads or reads during the run. With a
+populated home, metadata files it resolved earlier (BOMs and parent POMs in
+particular) can be missing from the result, and a build on a clean machine,
+such as CI's, then fails verification.
 
 Gradle records only what the build host resolves. `aapt2` is the one
 artifact with a variant per host: the file lists the Linux jar from the run

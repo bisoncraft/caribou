@@ -2,7 +2,7 @@
 # Build and sign the iOS release on a Mac: an App Store .ipa of the mainnet
 # app, carrying the XMR library, optionally uploaded to App Store Connect.
 #
-#   release/package-ios.sh v1.2.0 [--build N] [--upload]
+#   release/package-ios.sh v1.2.0 [--build N] [--upload | --upload-only]
 #
 # Unlike the other package scripts this one does not run in the builder image
 # and shares no code with them. Compiling the Swift shell and its asset
@@ -20,7 +20,10 @@
 #      (wallet/ios/release.sh).
 #   5. Checks the signed .ipa: signature, provisioning profile, entitlements,
 #      identity and version.
-#   6. With --upload, validates and uploads it.
+#   6. With --upload, validates and uploads it. The upload credentials are
+#      resolved before step 1, so a missing one stops the run before anything
+#      is built. --upload-only does this step alone, for the build an earlier
+#      run left.
 #
 # Output, in release/out/<version>/ios/:
 #   Caribou-<version>-<build>.ipa          the signed app
@@ -52,6 +55,9 @@
 #                      instead of wallet/asset/xmr/lib/
 #   --no-xmr           build without Monero support. Pipeline testing only.
 #   --upload           validate and upload the .ipa after the checks pass
+#   --upload-only      validate and upload the .ipa an earlier run of this
+#                      script built and checked for the same version and
+#                      build number, without building again
 #   --allow-toolchain-mismatch
 #                      warn instead of stopping when Xcode, XcodeGen, Go or
 #                      Node is not the pinned version
@@ -76,7 +82,7 @@ warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; }
 
-TAG="" REF="" BUILD="" XMR_LIBS="" NO_XMR=0 UPLOAD=0 ALLOW_MISMATCH=0
+TAG="" REF="" BUILD="" XMR_LIBS="" NO_XMR=0 UPLOAD=0 UPLOAD_ONLY=0 ALLOW_MISMATCH=0
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 	-h | --help) usage; exit 0 ;;
@@ -85,6 +91,7 @@ while [[ $# -gt 0 ]]; do
 	--xmr-libs) XMR_LIBS="$(cd "${2:?--xmr-libs needs a directory}" && pwd)"; shift 2 ;;
 	--no-xmr) NO_XMR=1; shift ;;
 	--upload) UPLOAD=1; shift ;;
+	--upload-only) UPLOAD=1; UPLOAD_ONLY=1; shift ;;
 	--allow-toolchain-mismatch) ALLOW_MISMATCH=1; shift ;;
 	v[0-9]*) [[ -z "$TAG" ]] || die "more than one tag given"; TAG="$1"; shift ;;
 	*) die "unknown option: $1" ;;
@@ -125,11 +132,34 @@ SRC="${OUT}/src"
 # ---------------------------------------------------------------------------
 # Credentials that are not secret. The team id comes from the environment or
 # from release/.env/env.sh; that file is read, not sourced, so that nothing
-# else in it has to be valid on this machine.
+# else in it has to be valid on this machine. The line may start with export
+# and the value may be quoted.
 if [[ -z "${APPLE_TEAM_ID:-}" && -f "${RELEASE_DIR}/.env/env.sh" ]]; then
-	APPLE_TEAM_ID="$(sed -n 's/^APPLE_TEAM_ID=//p' "${RELEASE_DIR}/.env/env.sh" | tail -1)"
+	APPLE_TEAM_ID="$(sed -n 's/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}APPLE_TEAM_ID=//p' "${RELEASE_DIR}/.env/env.sh" |
+		tail -1 | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/")"
 fi
 [[ "${APPLE_TEAM_ID:-}" =~ ^[A-Z0-9]{10}$ ]] || die "APPLE_TEAM_ID is not set (environment or release/.env/env.sh); it is the ten-character team id"
+
+# ---------------------------------------------------------------------------
+# upload: validate and upload the .ipa in ${OUT}, through wallet/ios/release.sh
+# in the export it was built from, and only if the export still holds the
+# same .ipa.
+upload() {
+	local ipa="${OUT}/${APP_NAME}-${VERSION}-${BUILD}.ipa" exported
+	[[ -f "$ipa" ]] || die "no ${APP_NAME}-${VERSION}-${BUILD}.ipa in ${OUT}; build it first"
+	[[ "$(cat "${OUT}/COMMIT" 2>/dev/null)" == "$COMMIT" ]] || die "${OUT} holds a build of another commit"
+	exported="$(find "${SRC}/wallet/ios/build/export" -maxdepth 1 -name '*.ipa' -print -quit 2>/dev/null || true)"
+	if [[ -z "$exported" ]] || ! cmp -s "$exported" "$ipa"; then
+		die "${OUT} is not as this script left it; build again"
+	fi
+	log "validating and uploading build ${BUILD}"
+	(cd "${SRC}/wallet/ios" && ./release.sh --build "$BUILD" --version "$MARKETING" --upload-only)
+}
+
+if [[ "$UPLOAD_ONLY" == 1 ]]; then
+	upload
+	exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # Toolchain.
@@ -153,6 +183,19 @@ have="$(go env GOVERSION)"; have="${have#go}"
 want="$(pin NODE_VERSION)"
 have="$(node --version)"; have="${have#v}"
 [[ "${have%%.*}" == "${want%%.*}" ]] || mismatch "Node is ${have}, the release is pinned to ${want}"
+
+# ---------------------------------------------------------------------------
+# Upload credentials, with --upload, resolved by the ref's own
+# wallet/ios/release.sh before the export below removes an earlier build.
+if [[ "$UPLOAD" == 1 ]]; then
+	creds="$(mktemp -d)"
+	git -C "$REPO_ROOT" show "${COMMIT}:wallet/ios/release.sh" >"${creds}/release.sh"
+	if ! bash "${creds}/release.sh" --check-upload; then
+		rm -rf "$creds"
+		die "the upload credentials are not set up; see wallet/ios/release.sh --help"
+	fi
+	rm -rf "$creds"
+fi
 
 # ---------------------------------------------------------------------------
 # Export. A second build of the same version starts from nothing.
@@ -284,11 +327,10 @@ if [[ -d "${built}/${APP_NAME}.xcarchive/dSYMs" ]]; then
 	ditto -c -k --keepParent "${built}/${APP_NAME}.xcarchive/dSYMs" "${OUT}/${APP_NAME}-${VERSION}-${BUILD}-dSYMs.zip"
 fi
 log "artifacts in ${OUT}:"
-(cd "$OUT" && ls -1 -- *.ipa *.zip 2>/dev/null) >&2
+(cd "$OUT" && ls -1 -- *.ipa *.zip 2>/dev/null || true) >&2
 
 if [[ "$UPLOAD" != 1 ]]; then
-	log "not uploading (pass --upload to send the build to App Store Connect)"
+	log "not uploading (pass --upload to send the build to App Store Connect, or --upload-only later)"
 	exit 0
 fi
-log "validating and uploading build ${BUILD}"
-(cd "${SRC}/wallet/ios" && ./release.sh --build "$BUILD" --version "$MARKETING" --upload-only)
+upload

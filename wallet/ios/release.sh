@@ -10,10 +10,12 @@
 #                                # exported, without rebuilding it. --build and
 #                                # --version then name the build expected in
 #                                # that .ipa, and a different one is refused.
+#   ./release.sh --check-upload  # resolve the upload credentials and stop
 #
 # release/package-ios.sh drives this script for a release: it exports the tag,
 # passes the version and build number, checks the signed .ipa, and only then
-# comes back with --upload-only.
+# comes back with --upload-only. With its --upload, it runs --check-upload
+# before building.
 #
 # Prereqs, in order:
 #   1. ./bind.sh (or CARIBOU_XMR=1 ./bind.sh) — builds Frameworks/*.xcframework
@@ -93,12 +95,14 @@ export_dir="$builddir/export"
 
 upload=0
 upload_only=0
+check_upload=0
 build_number=""
 marketing_version=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --upload)  upload=1; shift ;;
         --upload-only) upload=1; upload_only=1; shift ;;
+        --check-upload) check_upload=1; shift ;;
         --build)   build_number="${2:?--build needs a number}"; shift 2 ;;
         --version) marketing_version="${2:?--version needs a version}"; shift 2 ;;
         # Print the whole header comment block, not a fixed line range: the
@@ -108,6 +112,76 @@ while [[ $# -gt 0 ]]; do
         *) echo "error: unknown argument '$1'" >&2; exit 1 ;;
     esac
 done
+
+# resolve_upload_credentials: fill altool_auth with the credentials the upload
+# uses, or explain which ones are missing and exit.
+resolve_upload_credentials() {
+    # Either credential works for the upload; see CREDENTIALS at the top.
+    #
+    # The Apple ID pair falls back to APPLE_ID / APPLE_PASSWORD. An app-specific
+    # password belongs to the Apple ID, not to an app or a team, so one password
+    # serves every upload. ASC_* wins when both are set, so the two can still be
+    # pointed at different accounts.
+    altool_auth=()
+    apple_id="${ASC_APPLE_ID:-${APPLE_ID:-}}"
+    # Pass the *name* of the variable holding the password, never its value: altool's
+    # @env: indirection keeps the secret out of the process list, where a plain -p
+    # would be readable by every other process on the machine.
+    if   [[ -n "${ASC_APP_PASSWORD:-}" ]]; then apple_pw_var=ASC_APP_PASSWORD
+    elif [[ -n "${APPLE_PASSWORD:-}"   ]]; then apple_pw_var=APPLE_PASSWORD
+    else apple_pw_var=""
+    fi
+
+    # Last resort: the login keychain. Store the app-specific password once with
+    #
+    #     security add-generic-password -s caribou-appstore -a "$APPLE_ID" -w
+    #
+    # (-w with no value prompts for it, without echoing) and no shell here ever needs
+    # to hold it. Worth preferring over an exported variable: an app-specific
+    # password typed at a prompt stays out of shell history, out of any transcript,
+    # and out of `ps` and /proc for the whole process tree.
+    KEYCHAIN_SERVICE="caribou-appstore"
+    if [[ -z "$apple_pw_var" && -n "$apple_id" ]]; then
+        if pw="$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$apple_id" -w 2>/dev/null)"; then
+            echo "Using app-specific password from keychain ($KEYCHAIN_SERVICE/$apple_id)"
+            export CARIBOU_ASC_PASSWORD="$pw"
+            apple_pw_var=CARIBOU_ASC_PASSWORD
+            unset pw
+        fi
+    fi
+
+    if [[ -n "${ASC_KEY_ID:-}" && -n "${ASC_ISSUER_ID:-}" ]]; then
+        altool_auth=(--apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID")
+    elif [[ -n "$apple_id" && -n "$apple_pw_var" ]]; then
+        echo "Uploading as $apple_id (password from \$$apple_pw_var)"
+        altool_auth=(-u "$apple_id" -p "@env:$apple_pw_var")
+        # An Apple ID in more than one team is ambiguous to altool, and it errors out
+        # rather than picking one. ASC_PROVIDER names the org. Deliberately NOT
+        # falling back to APPLE_TEAM_ID: that is a team id, while altool wants
+        # a provider *shortname*. Harmless to omit on a single-team Apple ID.
+        [[ -n "${ASC_PROVIDER:-}" ]] && altool_auth+=(--asc-provider "$ASC_PROVIDER")
+    else
+        echo "error: no upload credentials. Use one of:" >&2
+        echo "  ASC_KEY_ID + ASC_ISSUER_ID    App Store Connect API key" >&2
+        echo "  APPLE_ID + APPLE_PASSWORD     Apple ID + app-specific password" >&2
+        echo "  APPLE_ID + login keychain     store the password once, no env var needed:" >&2
+        echo "                                  security add-generic-password \\" >&2
+        echo "                                    -s $KEYCHAIN_SERVICE -a \"\$APPLE_ID\" -w" >&2
+        if [[ -n "$apple_id" ]]; then
+            echo >&2
+            echo "APPLE_ID is set ($apple_id) but no password was found for it." >&2
+        fi
+        echo "See CREDENTIALS at the top of this script." >&2
+        exit 1
+    fi
+}
+# --check-upload stops here, before anything that needs the project: a caller
+# that is about to build learns up front whether the upload can happen.
+if [[ "$check_upload" == "1" ]]; then
+    resolve_upload_credentials
+    echo "Upload credentials found."
+    exit 0
+fi
 
 [[ -d "$here/Caribou.xcodeproj" ]] || {
     echo "error: Caribou.xcodeproj missing. Run: xcodegen generate --spec project.xmr.yml" >&2; exit 1; }
@@ -184,66 +258,7 @@ fi
 # Resolve upload credentials BEFORE the archive: discovering there are none
 # after several minutes of building is a waste, and the failure is a pure
 # configuration error that is knowable up front.
-if [[ "$upload" == "1" ]]; then
-    # Either credential works for the upload; see CREDENTIALS at the top.
-    #
-    # The Apple ID pair falls back to APPLE_ID / APPLE_PASSWORD. An app-specific
-    # password belongs to the Apple ID, not to an app or a team, so one password
-    # serves every upload. ASC_* wins when both are set, so the two can still be
-    # pointed at different accounts.
-    altool_auth=()
-    apple_id="${ASC_APPLE_ID:-${APPLE_ID:-}}"
-    # Pass the *name* of the variable holding the password, never its value: altool's
-    # @env: indirection keeps the secret out of the process list, where a plain -p
-    # would be readable by every other process on the machine.
-    if   [[ -n "${ASC_APP_PASSWORD:-}" ]]; then apple_pw_var=ASC_APP_PASSWORD
-    elif [[ -n "${APPLE_PASSWORD:-}"   ]]; then apple_pw_var=APPLE_PASSWORD
-    else apple_pw_var=""
-    fi
-
-    # Last resort: the login keychain. Store the app-specific password once with
-    #
-    #     security add-generic-password -s caribou-appstore -a "$APPLE_ID" -w
-    #
-    # (-w with no value prompts for it, without echoing) and no shell here ever needs
-    # to hold it. Worth preferring over an exported variable: an app-specific
-    # password typed at a prompt stays out of shell history, out of any transcript,
-    # and out of `ps` and /proc for the whole process tree.
-    KEYCHAIN_SERVICE="caribou-appstore"
-    if [[ -z "$apple_pw_var" && -n "$apple_id" ]]; then
-        if pw="$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$apple_id" -w 2>/dev/null)"; then
-            echo "Using app-specific password from keychain ($KEYCHAIN_SERVICE/$apple_id)"
-            export CARIBOU_ASC_PASSWORD="$pw"
-            apple_pw_var=CARIBOU_ASC_PASSWORD
-            unset pw
-        fi
-    fi
-
-    if [[ -n "${ASC_KEY_ID:-}" && -n "${ASC_ISSUER_ID:-}" ]]; then
-        altool_auth=(--apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID")
-    elif [[ -n "$apple_id" && -n "$apple_pw_var" ]]; then
-        echo "Uploading as $apple_id (password from \$$apple_pw_var)"
-        altool_auth=(-u "$apple_id" -p "@env:$apple_pw_var")
-        # An Apple ID in more than one team is ambiguous to altool, and it errors out
-        # rather than picking one. ASC_PROVIDER names the org. Deliberately NOT
-        # falling back to APPLE_TEAM_ID: that is a team id, while altool wants
-        # a provider *shortname*. Harmless to omit on a single-team Apple ID.
-        [[ -n "${ASC_PROVIDER:-}" ]] && altool_auth+=(--asc-provider "$ASC_PROVIDER")
-    else
-        echo "error: no upload credentials. Use one of:" >&2
-        echo "  ASC_KEY_ID + ASC_ISSUER_ID    App Store Connect API key" >&2
-        echo "  APPLE_ID + APPLE_PASSWORD     Apple ID + app-specific password" >&2
-        echo "  APPLE_ID + login keychain     store the password once, no env var needed:" >&2
-        echo "                                  security add-generic-password \\" >&2
-        echo "                                    -s $KEYCHAIN_SERVICE -a \"\$APPLE_ID\" -w" >&2
-        if [[ -n "$apple_id" ]]; then
-            echo >&2
-            echo "APPLE_ID is set ($apple_id) but no password was found for it." >&2
-        fi
-        echo "See CREDENTIALS at the top of this script." >&2
-        exit 1
-    fi
-fi
+if [[ "$upload" == "1" ]]; then resolve_upload_credentials; fi
 
 if [[ "$upload_only" != "1" ]]; then
 

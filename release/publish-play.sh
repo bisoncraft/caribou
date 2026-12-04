@@ -77,6 +77,9 @@ play_token() {
 play() {
 	local method="$1" url="$2"; shift 2
 	local body code
+	# A POST without a body still states its length, which Google requires
+	# over HTTP/1.1 (HTTP 411 otherwise).
+	if [[ "$method" == POST && $# -eq 0 ]]; then set -- -H 'Content-Length: 0'; fi
 	body="$(mktemp)"
 	# The token goes in through a config on stdin, not an argument, so it does
 	# not appear in the process list.
@@ -202,7 +205,7 @@ host_main() {
 	ensure_image
 	stage_credentials only PLAY_SERVICE_ACCOUNT_JSON -- "$PLAY_SERVICE_ACCOUNT_JSON"
 	stage_private
-	stage_workspace android
+	stage_workspace android:ro
 	run_stage publish
 }
 

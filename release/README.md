@@ -33,21 +33,32 @@ the tag being built before they are linked.
    The working tree is never built directly, so an artifact always
    corresponds to a commit.
 3. The script re-runs itself inside the `caribou-builder` Docker image with
-   `release/` mounted read-only, `release/out/<version>` as the work
-   directory, and `release/.env` mounted read-only as `/secrets`.
-   Credentials set in `env.sh` are passed to the container by name, so their
-   values do not appear in the `docker` command line.
+   `release/` mounted read-only (`release/.env` hidden in it) and
+   `release/out/<version>` as the work directory. The container gets only
+   the credentials its script names: the variables from `env.sh`, passed
+   by name so that their values do not appear in the `docker` command line,
+   and the files they point to, mounted read-only under `/secrets`.
 4. Inside the image: web UI build, Go build, signing, packaging. Outputs land
    in `release/out/<version>/<os>/`.
 
-Only the Android scripts narrow step 3: `package-android.sh` builds in one
-container with no credentials and signs in a second one, and
-`publish-play.sh` gets the Google Play key alone (see the Android notes
-below). The desktop and command-line scripts build and sign in one
-container, which holds every credential in `release/.env`.
+Each platform gets its own signing credentials and no others:
+`package-linux.sh` none, `package-windows.sh` the Windows ones,
+`package-darwin.sh` the Apple ones (the notarization key included unless
+`--no-notarize`), and `package-cli.sh` both of those sets. With `--no-sign`,
+no script gets any. The desktop and command-line scripts still build and
+sign in one container, so a dependency fetched during the build runs next
+to that platform's key. `package-android.sh` builds in one container with no
+credentials and signs in a second one, and `publish-play.sh` gets the
+Google Play key alone (see the Android notes below).
 
-Toolchain caches (Go, npm, Electron, dotnet, Gradle) persist in
-`release/out/.cache` across runs. `release/out` and `release/.env` are gitignored.
+Passing a variable by name relies on `docker` running with the script's
+environment. A `docker` that is a wrapper around `sudo docker` drops it, and
+the signing steps then fail inside the container with the variables reported
+as not set.
+
+Toolchain caches (Go, npm, Electron, dotnet) persist in `release/out/.cache`
+across runs, and Gradle's in `release/out/.gradle`. `release/out` and
+`release/.env` are gitignored.
 
 ## The builder image
 
@@ -208,18 +219,23 @@ runs next to a signing key. The first builds: npm, gomobile, Gradle and
 everything they resolve run there, with no credential variable, with
 `release/.env` hidden, and with write access under `out/<version>` only to
 the exported source and to its own output directory. Gradle emits both
-artifacts unsigned. The second
+artifacts unsigned. Its home, `release/out/.gradle`, is mounted by that
+container alone, and the init scripts and `gradle.properties` there, which
+could turn dependency verification off, are removed before every build;
+verification is also forced on from the command line. The second
 signs and checks them. It receives the two keystores and their passwords and
 nothing else, has no network, no access to the shared caches and a home
 directory of its own, and runs only tools that are part of the builder
 image.
 
 After signing, the second container checks, for the APK and the bundle
-alike: the signer against its pin; the package name, version name and
+alike: that there is one signer, and that it matches its pin (a bundle that
+arrives from the build already signed is refused); the package name, version name and
 version code; that the native libraries are the expected ones for arm64
 only, each linked with 16 KB segment alignment; and that the XMR library and
 its `libc++_shared.so` have the checksums the host recorded before the build
-started. The APK must also be zip-aligned to 16 KB, and the bundle must pass
+started. The APK must also be zip-aligned to 16 KB with its native libraries
+stored uncompressed, and the bundle must pass
 `bundletool validate` and ask, in its configuration, for uncompressed native
 libraries aligned to 16 KB, since Google Play generates the APKs it serves
 from that setting. Android 15 devices with 16 KB pages, and Google Play,
@@ -232,7 +248,10 @@ that fails leaves no such directory. `release.sh` copies the APK, and
 `publish-play.sh` uploads the bundle, by the exact name that script gives
 it and only when `SHA256SUMS` lists it and still matches.
 `release.sh --skip-android` leaves an APK from an earlier run out of
-`dist/`.
+`dist/`. Before building any platform, `release.sh` runs
+`package-android.sh --check`, which stops the release on a missing signing
+variable, a keystore path that names no file under `release/.env`, or a
+build number out of range.
 
 `versionName` is the tag's version. `versionCode` is the number of commits in
 the history of the commit being built, the build number `package-ios.sh` gives
@@ -272,7 +291,10 @@ app and both embedded frameworks, that the signer is a distribution
 certificate of the expected team, that the provisioning profile is an App
 Store profile for the bundle ID, that `get-task-allow` is off, and the
 identifier, version and build number in the bundle. `--upload` then
-validates and uploads the build; a few minutes later it appears in
+validates and uploads the build; it resolves the upload credentials before
+the export, so missing ones stop the run before anything is built.
+`--upload-only` uploads the build an earlier run made and checked, without
+building again. A few minutes after an upload the build appears in
 TestFlight, or fails processing, which `xcrun altool --build-status` reports
 (`wallet/ios/README.md`).
 

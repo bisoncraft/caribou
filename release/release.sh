@@ -75,14 +75,18 @@ fwd=()
 [[ "$NO_NOTARIZE" == 1 ]] && fwd+=(--no-notarize)
 [[ "$NO_XMR" == 1 ]] && fwd+=(--no-xmr)
 
+android=()
+[[ -n "$android_build" ]] && android=(--build "$android_build")
+# The Android build comes last, so its configuration is checked before any
+# platform is built.
+[[ "$skip_android" == 1 ]] || "${RELEASE_DIR}/package-android.sh" "${fwd[@]}" "${android[@]}" --check
+
 first=()
 [[ "$BUILD_IMAGE" == 1 ]] && first=(--build-image)
 [[ "$skip_linux" == 1 ]] || { "${RELEASE_DIR}/package-linux.sh" "${fwd[@]}" "${first[@]}"; first=(); }
 [[ "$skip_windows" == 1 ]] || { "${RELEASE_DIR}/package-windows.sh" "${fwd[@]}" "${first[@]}"; first=(); }
 [[ "$skip_darwin" == 1 ]] || { "${RELEASE_DIR}/package-darwin.sh" "${fwd[@]}" "${first[@]}"; first=(); }
 [[ "$skip_cli" == 1 ]] || { "${RELEASE_DIR}/package-cli.sh" "${fwd[@]}" "${first[@]}"; first=(); }
-android=()
-[[ -n "$android_build" ]] && android=(--build "$android_build")
 [[ "$skip_android" == 1 ]] || "${RELEASE_DIR}/package-android.sh" "${fwd[@]}" "${first[@]}" "${android[@]}"
 
 dist="${OUT_DIR}/dist"

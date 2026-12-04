@@ -270,7 +270,8 @@ Repeat for every tag, release candidates included, on `release-vX.Y`.
       receive, and check biometric unlock. `apksigner verify --print-certs`
       on the APK prints the fingerprint in
       `release/android/app-signing-cert.sha256`.
-- [ ] iOS: `release/package-ios.sh vX.Y.Z --upload`, then confirm the build
+- [ ] iOS: `release/package-ios.sh vX.Y.Z --upload-only` uploads the build
+      from section 4 without building again. Confirm the build
       reaches TestFlight (`xcrun altool --build-status`, as described in
       `wallet/ios/README.md`), install it from TestFlight and run the same
       wallet checks.

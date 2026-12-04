@@ -127,6 +127,7 @@ host_main() {
 	[[ ${#EXTRA_ARGS[@]} -eq 0 ]] || die "unknown option: ${EXTRA_ARGS[0]}"
 	resolve_version
 	load_env
+	signing_credentials windows
 	export_source
 	stage_xmr_libs "windows-${ARCH}" libmonero_wallet2_api_c.dll
 	ensure_image

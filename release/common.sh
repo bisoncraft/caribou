@@ -15,9 +15,11 @@
 #   out/<version>/cli/        command-line archives (package-cli.sh)
 #   out/<version>/dist/       collected artifacts, SHA256SUMS (release.sh)
 #   out/.cache/               Go, npm, Electron and dotnet caches shared across runs
+#   out/.gradle/              Gradle's home, mounted by the Android build stage only
 #
-# Credentials are read from release/.env/env.sh (see env.example) and the
-# directory is mounted read-only at /secrets in the container.
+# Credentials are read from release/.env/env.sh (see env.example). A stage
+# sees only the ones its script names (run_stage), and the files among them
+# read-only under /secrets.
 
 # Several variables here are consumed by the scripts that source this file.
 # shellcheck disable=SC2034
@@ -274,36 +276,40 @@ ensure_image() {
 	fi
 }
 
-# Variables forwarded into the container verbatim. Credentials are forwarded
-# only when set.
+# Variables forwarded into the container verbatim.
 CONTAINER_VARS=(VERSION VERSION_NUM VERSION_DEB PRERELEASE TAG REF COMMIT NO_SIGN NO_NOTARIZE NO_XMR BASE)
-SECRET_VARS=(APPLE_TEAM_ID APPLE_KEY_FILE APPLE_CERT_FILE APPLE_P12 APPLE_P12_PASSWORD ASC_KEY_JSON
-	AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET ACS_ENDPOINT ACS_ACCOUNT ACS_PROFILE
-	WINDOWS_PFX WINDOWS_PFX_PASSWORD)
 
 # run_stage <name> [args...]: re-invoke the calling script inside the builder
-# image. /release is the live scripts directory, /work is out/<version>,
-# /cache persists toolchain caches across runs, /secrets is release/.env.
+# image. /release is the live scripts directory, with release/.env hidden,
+# /work is out/<version>, and /cache persists toolchain caches across runs.
 #
-# By default a stage receives every SECRET_VARS entry that is set and all of
-# release/.env. A script whose stages should hold less says so before the
-# call, and the setting holds for its later stages until it is changed:
+# A stage receives no credential unless its script names the ones it needs
+# before the call. These settings, like the others below, hold for the
+# script's later stages until they are changed:
 #   stage_credentials none
-#       no credential variable and no credential file.
+#       no credential variable and no credential file. The default.
 #   stage_credentials only <VAR>... [-- <file>...]
-#       just the named variables, and the named files: paths under
-#       release/.env, which appear at the same paths under /secrets.
+#       just the named variables, when set, and the named files: paths under
+#       release/.env, which appear at the same paths under /secrets. A file
+#       named twice is mounted once.
+#   signing_credentials <set>...
+#       stage_credentials only, with what the named signing sets need (see
+#       below).
 #   stage_private
 #       none of the shared caches and a home directory of its own. Earlier
 #       stages can write to the shared ones, and tools read configuration
 #       from the home directory (curl its .curlrc, jq its .jq).
 #   stage_offline
 #       no network.
-#   stage_workspace [<dir>...]
+#   stage_workspace [<dir>[:ro]...]
 #       only the named directories of out/<version>, at /work/<dir>, instead
-#       of all of it at /work. Without arguments, all of it again.
-STAGE_SECRETS=all STAGE_PRIVATE=0 STAGE_OFFLINE=0
-STAGE_SECRET_VARS=() STAGE_SECRET_FILES=() STAGE_WORKSPACE=()
+#       of all of it at /work; read-only with :ro. Without arguments, all of
+#       it again.
+#   stage_mount <host dir> <path>
+#       also <host dir>, writable, at <path>. Without arguments, nothing
+#       extra.
+STAGE_SECRETS=none STAGE_PRIVATE=0 STAGE_OFFLINE=0
+STAGE_SECRET_VARS=() STAGE_SECRET_FILES=() STAGE_WORKSPACE=() STAGE_MOUNT=()
 stage_credentials() {
 	STAGE_SECRETS="$1"; shift
 	STAGE_SECRET_VARS=() STAGE_SECRET_FILES=()
@@ -314,6 +320,52 @@ stage_credentials() {
 stage_private() { STAGE_PRIVATE=1; }
 stage_offline() { STAGE_OFFLINE=1; }
 stage_workspace() { STAGE_WORKSPACE=("$@"); }
+stage_mount() { STAGE_MOUNT=("$@"); }
+
+# signing_credentials <set>...: the credentials of the named signing sets, and
+# nothing else, with --no-sign none at all. The sets follow the choices the
+# signing helpers below make:
+#   windows  Azure Artifact Signing when ACS_ACCOUNT is set, otherwise the
+#            PKCS#12 keystore WINDOWS_PFX (sign_windows_file)
+#   apple    the Developer ID identity, a PKCS#12 file or a PEM pair
+#            (apple_key_args), and the App Store Connect API key unless
+#            --no-notarize (notarize_macos)
+signing_credentials() {
+	local -a vars=() files=()
+	local set key
+	if [[ "$NO_SIGN" == 1 ]]; then set --; fi
+	for set in "$@"; do
+		case "$set" in
+		windows)
+			if [[ -n "${ACS_ACCOUNT:-}" ]]; then
+				vars+=(AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET ACS_ENDPOINT ACS_ACCOUNT ACS_PROFILE)
+			elif [[ -n "${WINDOWS_PFX:-}" ]]; then
+				vars+=(WINDOWS_PFX WINDOWS_PFX_PASSWORD)
+				files+=("$WINDOWS_PFX")
+			fi
+			;;
+		apple)
+			vars+=(APPLE_TEAM_ID)
+			if [[ -n "${APPLE_P12:-}" ]]; then
+				vars+=(APPLE_P12 APPLE_P12_PASSWORD)
+				files+=("$APPLE_P12")
+			elif [[ -n "${APPLE_KEY_FILE:-}" && -n "${APPLE_CERT_FILE:-}" ]]; then
+				vars+=(APPLE_KEY_FILE APPLE_CERT_FILE)
+				files+=("$APPLE_KEY_FILE" "$APPLE_CERT_FILE")
+			fi
+			if [[ "$NO_NOTARIZE" != 1 ]]; then
+				key="${ASC_KEY_JSON:-apple/asc-key.json}"
+				[[ -f "${ENV_DIR}/${key}" ]] ||
+					die "App Store Connect API key ${key} not found under release/.env (see env.example), or pass --no-notarize"
+				vars+=(ASC_KEY_JSON)
+				files+=("$key")
+			fi
+			;;
+		*) die "unknown signing set: ${set}" ;;
+		esac
+	done
+	stage_credentials only "${vars[@]+"${vars[@]}"}" -- "${files[@]+"${files[@]}"}"
+}
 
 run_stage() {
 	local stage="$1"; shift
@@ -324,14 +376,23 @@ run_stage() {
 		-e CARIBOU_IN_CONTAINER=1
 		-v "${RELEASE_DIR}:/release:ro"
 		-w /work/src)
-	local v
+	local v dir
 	if [[ ${#STAGE_WORKSPACE[@]} -gt 0 ]]; then
 		for v in "${STAGE_WORKSPACE[@]}"; do
-			mkdir -p "${OUT_DIR}/${v}"
-			args+=(-v "${OUT_DIR}/${v}:/work/${v}")
+			dir="${v%:ro}"
+			mkdir -p "${OUT_DIR}/${dir}"
+			if [[ "$v" == *:ro ]]; then
+				args+=(-v "${OUT_DIR}/${dir}:/work/${dir}:ro")
+			else
+				args+=(-v "${OUT_DIR}/${dir}:/work/${dir}")
+			fi
 		done
 	else
 		args+=(-v "${OUT_DIR}:/work")
+	fi
+	if [[ ${#STAGE_MOUNT[@]} -gt 0 ]]; then
+		mkdir -p "${STAGE_MOUNT[0]}"
+		args+=(-v "${STAGE_MOUNT[0]}:${STAGE_MOUNT[1]}")
 	fi
 	[[ "$STAGE_OFFLINE" == 1 ]] && args+=(--network none)
 	if [[ "$STAGE_PRIVATE" == 1 ]]; then
@@ -343,23 +404,25 @@ run_stage() {
 			-e npm_config_cache=/cache/npm -e ELECTRON_CACHE=/cache/electron
 			-v "${cache}:/cache")
 	fi
-	local -a secrets=()
+	# release/.env sits inside the directory mounted at /release, so it is
+	# covered with an empty filesystem there.
+	[[ -d "$ENV_DIR" && ! -L "$ENV_DIR" ]] && args+=(--tmpfs /release/.env)
+	local -a secrets=() mounted=()
+	local f seen
 	case "$STAGE_SECRETS" in
-	all)
-		secrets=("${SECRET_VARS[@]}")
-		[[ -d "$ENV_DIR" ]] && args+=(-v "${ENV_DIR}:/secrets:ro")
-		;;
-	none | only)
-		# release/.env sits inside the directory mounted at /release, so it is
-		# covered with an empty filesystem there.
-		[[ -d "$ENV_DIR" && ! -L "$ENV_DIR" ]] && args+=(--tmpfs /release/.env)
-		if [[ "$STAGE_SECRETS" == only ]]; then
-			secrets=("${STAGE_SECRET_VARS[@]+"${STAGE_SECRET_VARS[@]}"}")
-			for v in "${STAGE_SECRET_FILES[@]+"${STAGE_SECRET_FILES[@]}"}"; do
-				[[ -f "${ENV_DIR}/${v}" ]] || die "${v} not found under release/.env"
-				args+=(-v "${ENV_DIR}/${v}:/secrets/${v}:ro")
+	none) ;;
+	only)
+		secrets=("${STAGE_SECRET_VARS[@]+"${STAGE_SECRET_VARS[@]}"}")
+		for v in "${STAGE_SECRET_FILES[@]+"${STAGE_SECRET_FILES[@]}"}"; do
+			seen=0
+			for f in "${mounted[@]+"${mounted[@]}"}"; do
+				if [[ "$f" == "$v" ]]; then seen=1; fi
 			done
-		fi
+			if [[ "$seen" == 1 ]]; then continue; fi
+			[[ -f "${ENV_DIR}/${v}" ]] || die "${v} not found under release/.env"
+			args+=(-v "${ENV_DIR}/${v}:/secrets/${v}:ro")
+			mounted+=("$v")
+		done
 		;;
 	*) die "unknown STAGE_SECRETS: ${STAGE_SECRETS}" ;;
 	esac
