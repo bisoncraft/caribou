@@ -545,7 +545,7 @@ func TestFailingRequestsDoNotFailTheCycle(t *testing.T) {
 // newTestProcessor returns a processor over a fake backend and a connection
 // to a fake server, for tests that drive single steps of a sync cycle. Its
 // clock reads *now.
-func newTestProcessor(t *testing.T, srv *fakeLwd, be *fakeBackend, now *time.Time) *processor {
+func newTestProcessor(t *testing.T, srv *fakeLwd, be backend, now *time.Time) *processor {
 	t.Helper()
 	opts := syncOptionsFor(&Config{})
 	opts.minBackoff = time.Minute
@@ -668,6 +668,108 @@ func TestNotFoundForAMinedTransaction(t *testing.T) {
 			t.Fatalf("an unmined transaction the server does not have: %+v %t", st, ok)
 		}
 	})
+}
+
+// A server's report that a transaction is not mined is recorded only from a
+// server that has the blocks the report covers: through the wallet's stored
+// chain tip, or through the transaction's expiry height. A server behind both
+// at the start of the cycle is not asked further. Otherwise the server's
+// block at that height is fetched after its answer, and must exist and match
+// the block the wallet scanned there: the tip passed to enhance is the one
+// read at the start of the cycle, and the server's chain can have changed
+// since. A report that fails leaves the request open and put off. The
+// wallet's stored tip is 250 here.
+func TestUnminedReportFromAServerBehindTheTip(t *testing.T) {
+	const storedTip = 250
+	expiring, unexpired, never := uint32(190), uint32(300), uint32(0)
+	mempool := &walletrpc.RawTransaction{Data: []byte{1}}
+	tests := []struct {
+		name   string
+		kind   txRequestKind
+		server *walletrpc.RawTransaction // nil: not found
+		expiry *uint32                   // nil: the wallet holds no record
+		tip    uint32                    // the server's tip at the start of the cycle
+		// chain is the height of the server's chain when it answers, zero
+		// for tip. scanned is the wallet's block at the height the report
+		// covers: "" not scanned, "same" the server's, "other" another.
+		chain   uint32
+		scanned string
+		want    *txStatus // nil: nothing recorded
+	}{
+		{"not found, behind the expiry", txRequestStatus, nil, &expiring, 185, 0, "", nil},
+		{"in the mempool, behind the expiry", txRequestStatus, mempool, &expiring, 185, 0, "", nil},
+		{"not found, at the expiry", txRequestStatus, nil, &expiring, 190, 0, "", &txStatus{kind: txNotRecognized}},
+		{"not found, without an expiry", txRequestStatus, nil, &never, 249, 0, "", nil},
+		{"not found, without a record", txRequestStatus, nil, nil, 249, 0, "", nil},
+		{"not found, at the stored tip", txRequestStatus, nil, &unexpired, storedTip, 0, "", &txStatus{kind: txNotRecognized}},
+		{"in the mempool, at the stored tip", txRequestStatus, mempool, &unexpired, storedTip, 0, "", &txStatus{kind: txNotInMainChain}},
+		{"mined, behind the expiry", txRequestStatus, &walletrpc.RawTransaction{Data: []byte{1}, Height: 180}, &expiring, 185, 0, "",
+			&txStatus{kind: txMined, height: 180}},
+		{"enhancement not found, behind the expiry", txRequestEnhancement, nil, &expiring, 185, 0, "", nil},
+		{"enhancement not found, at the stored tip", txRequestEnhancement, nil, &expiring, storedTip, 0, "", &txStatus{kind: txNotRecognized}},
+		{"not found, the wallet's block at the stored tip", txRequestStatus, nil, &expiring, storedTip, 0, "same",
+			&txStatus{kind: txNotRecognized}},
+		{"not found, another block at the stored tip", txRequestStatus, nil, &expiring, storedTip, 0, "other", nil},
+		{"not found, another block at the expiry", txRequestStatus, nil, &expiring, 200, 0, "other", nil},
+		{"not found, the chain fell below the stored tip", txRequestStatus, nil, &unexpired, storedTip, 244, "", nil},
+		{"not found, the chain fell below the expiry", txRequestStatus, nil, &expiring, 200, 189, "", nil},
+		{"enhancement not found, the chain fell below the stored tip", txRequestEnhancement, nil, &expiring, storedTip, 244, "", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newFakeLwd(t, tt.tip)
+			be := newFakeBackend()
+			account := testAccount(t, be, 1)
+			now := time.Unix(1_700_000_000, 0)
+			p := newTestProcessor(t, srv, be, &now)
+			id := bytes.Repeat([]byte{9}, 32)
+			req := txRequest{kind: tt.kind, txid: id}
+			covered := uint32(storedTip)
+			if tt.tip < storedTip && tt.expiry != nil {
+				covered = *tt.expiry
+			}
+			var hash []byte
+			srv.set(func(s *fakeLwd) {
+				if tt.server != nil {
+					s.txs[string(id)] = tt.server
+				}
+				if tt.chain != 0 {
+					s.blocks = s.blocks[:tt.chain+1]
+				}
+				if int(covered) < len(s.blocks) {
+					hash = s.blocks[covered].Hash
+				}
+			})
+			be.set(func(b *fakeBackend) {
+				b.requests = []txRequest{req}
+				b.tip, b.hasTip = storedTip, true
+				if tt.expiry != nil {
+					b.expiries = map[string]map[string]uint32{account.ID: {string(id): *tt.expiry}}
+				}
+				switch tt.scanned {
+				case "same":
+					b.scanned[covered] = hash
+				case "other":
+					b.scanned[covered] = bytes.Repeat([]byte{0xee}, 32)
+				}
+			})
+			if err := p.enhance(context.Background(), tt.tip); err != nil {
+				t.Fatalf("enhance: %v", err)
+			}
+			be.set(func(b *fakeBackend) {
+				st, ok := b.statuses[string(id)]
+				switch {
+				case tt.want == nil && ok:
+					t.Errorf("recorded %+v", st)
+				case tt.want != nil && (!ok || st != *tt.want):
+					t.Errorf("recorded %+v %t, want %+v", st, ok, *tt.want)
+				}
+			})
+			if _, deferred := p.deferred[req.key()]; deferred != (tt.want == nil) {
+				t.Errorf("deferred: %t", deferred)
+			}
+		})
+	}
 }
 
 // A transaction of an address's history that the wallet cannot read does

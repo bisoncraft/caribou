@@ -284,7 +284,17 @@ the blocks up to it are scanned. A send is therefore refused with
 `ErrNotSynced` while a created transaction has passed its expiry at the tip
 and its fate is not known: the blocks through its expiry are not all
 scanned, or, for a transaction a scan cannot see, its status request is
-still open. A transaction leaves the rebroadcast inventory once the greatest
+still open. The database records a server's report that the transaction is
+not mined at the wallet's chain tip, not the server's, and closes the request
+once that height is at or above the expiry. Such a report is therefore taken
+only from a server that has the blocks through the wallet's chain tip or
+through the transaction's expiry height. A server behind both, which can be
+one the wallet moved to after an earlier server took it further, lacks some
+of the blocks the transaction can be mined in. The tip read at the start of a
+sync cycle can be out of date by the time the server answers, so after the
+answer the server is asked for its block at that height, which must exist
+and match the block the wallet scanned there. Otherwise the request stays
+open and is put off like a failed one. A transaction leaves the rebroadcast inventory once the greatest
 scanned height reaches its expiry and it is not recorded as mined, not on
 the tip alone. The greatest scanned height does not prove that every lower
 block was scanned, and while the scan lags the real chain a transaction

@@ -645,9 +645,13 @@ impl Wallet {
     /// its status request. In between, a transaction mined in its last valid
     /// blocks still looks expired, and a send could spend its inputs again.
     /// The fate is known once every block through the expiry height is
-    /// scanned and, for a transaction with a status request, once the server
-    /// has reported it unmined at a height at or above its expiry, which
-    /// closes the request; a transaction found mined is no longer unmined.
+    /// scanned and, for a transaction with a status request, once a server
+    /// has reported it unmined while the chain tip is at or above its
+    /// expiry, which closes the request; a transaction found mined is no
+    /// longer unmined. The report is recorded at the chain tip, not the
+    /// server's, so the Go sync takes it only from a server that has the
+    /// blocks through the chain tip or the expiry height, which it checks
+    /// after the answer by fetching the server's block at that height.
     /// A tip given far ahead of the chain, by a server that is wrong or
     /// lying, refuses sends until the blocks exist and are scanned.
     ///

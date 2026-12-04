@@ -176,6 +176,18 @@ func (b *ffiBackend) maxScannedHeight() (height uint32, ok bool, err error) {
 	return height, ok, err
 }
 
+func (b *ffiBackend) chainTip() (height uint32, ok bool, err error) {
+	err = b.with(func(w *ffi.Wallet) error {
+		h, err := w.ChainTipHeight()
+		if err != nil || h == nil {
+			return err
+		}
+		height, ok = *h, true
+		return nil
+	})
+	return height, ok, err
+}
+
 func (b *ffiBackend) blockHash(height uint32) (hash []byte, err error) {
 	err = b.with(func(w *ffi.Wallet) error {
 		h, err := w.BlockHash(height)

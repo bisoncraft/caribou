@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -211,6 +212,9 @@ func TestFFIAccountsAndAddresses(t *testing.T) {
 	}
 	if _, ok, err := be.maxScannedHeight(); err != nil || ok {
 		t.Errorf("maxScannedHeight of an empty wallet: %t, %v", ok, err)
+	}
+	if _, ok, err := be.chainTip(); err != nil || ok {
+		t.Errorf("chainTip of an empty wallet: %t, %v", ok, err)
 	}
 	if hash, err := be.blockHash(100); err != nil || hash != nil {
 		t.Errorf("blockHash of an unscanned block: %x, %v", hash, err)
@@ -726,6 +730,7 @@ func TestFFIClosed(t *testing.T) {
 		"summary":                 func() error { _, err := be.summary(0); return err },
 		"birthday":                func() error { _, _, err := be.birthday(); return err },
 		"maxScannedHeight":        func() error { _, _, err := be.maxScannedHeight(); return err },
+		"chainTip":                func() error { _, _, err := be.chainTip(); return err },
 		"blockHash":               func() error { _, err := be.blockHash(1); return err },
 		"putSubtreeRoots":         func() error { return be.putSubtreeRoots(&subtreeRoots{}) },
 		"updateChainTip":          func() error { return be.updateChainTip(1) },
@@ -1168,6 +1173,158 @@ func TestFFISend(t *testing.T) {
 	}
 	if _, ok, err := e.w.OwnsAddress(testRecipient); err != nil || ok {
 		t.Errorf("foreign address: %v %v", ok, err)
+	}
+}
+
+// With the wallet database: a send that only transparent outputs fund has a
+// status request, which only a server with the blocks through the wallet's
+// chain tip or the transaction's expiry height can close. A server behind
+// both, or one whose chain falls below the tip after the cycle read it,
+// leaves the request open, and sends stay refused. A server at the expiry,
+// below the wallet's tip, closes it, and the inputs are free again.
+func TestFFIStatusFromAServerBehindTheTip(t *testing.T) {
+	srv := newFakeLwd(t, 150)
+	be := openTestBackend(t, nil)
+	account, err := be.createAccount("main", testSeed, testTreeState(t, srv, 99), nil, "")
+	if err != nil {
+		t.Fatalf("createAccount: %v", err)
+	}
+	if err := be.updateChainTip(150); err != nil {
+		t.Fatalf("updateChainTip: %v", err)
+	}
+	if _, err := be.scanBlocks(testTreeState(t, srv, 99), testBlocks(t, srv, 100, 150)); err != nil {
+		t.Fatalf("scanBlocks: %v", err)
+	}
+	receivers, err := be.transparentReceivers(account.ID)
+	if err != nil || len(receivers) == 0 {
+		t.Fatalf("transparentReceivers: %v, %v", receivers, err)
+	}
+	funding := &utxo{txid: bytes.Repeat([]byte{3}, 32), index: 0, script: p2pkhScript(receivers[0].address), value: 1_000_000, height: 120}
+	if err := be.putUTXO(funding); err != nil {
+		t.Fatalf("putUTXO: %v", err)
+	}
+	res, err := be.sendMax(account.ID, testSeed, testRecipient, nil, 20_000, 0, 0)
+	if err != nil || len(res.transactions) != 1 {
+		t.Fatalf("sendMax: %+v, %v", res, err)
+	}
+	txid := res.transactions[0].txid
+	record, _, err := be.transaction(account.ID, txid)
+	if err != nil || record == nil || record.ExpiryHeight == nil {
+		t.Fatalf("transaction: %+v, %v", record, err)
+	}
+	expiry := *record.ExpiryHeight
+
+	// The wallet scans past the expiry. The server never saw the
+	// transaction.
+	top := expiry + 20
+	srv.mine(top - 150)
+	if err := be.updateChainTip(top); err != nil {
+		t.Fatalf("updateChainTip: %v", err)
+	}
+	if _, err := be.scanBlocks(testTreeState(t, srv, 150), testBlocks(t, srv, 151, top)); err != nil {
+		t.Fatalf("scanBlocks: %v", err)
+	}
+	// A lower tip leaves the stored one as it is.
+	if err := be.updateChainTip(expiry - 1); err != nil {
+		t.Fatalf("updateChainTip: %v", err)
+	}
+	if tip, ok, err := be.chainTip(); err != nil || !ok || tip != top {
+		t.Fatalf("chainTip: %d %t, %v; want %d", tip, ok, err, top)
+	}
+	statusOpen := func() bool {
+		requests, err := be.transactionDataRequests()
+		if err != nil {
+			t.Fatalf("transactionDataRequests: %v", err)
+		}
+		return slices.ContainsFunc(requests, func(r txRequest) bool {
+			return r.kind == txRequestStatus && bytes.Equal(r.txid, txid)
+		})
+	}
+	if !statusOpen() {
+		t.Fatal("the send has no status request")
+	}
+	if _, err := be.estimateSendMax(account.ID, testRecipient, nil, 0); !errors.Is(err, ErrNotSynced) {
+		t.Fatalf("an estimate before the status is known: %v", err)
+	}
+
+	now := time.Unix(1_700_000_000, 0)
+	p := newTestProcessor(t, srv, be, &now)
+	branch, err := be.consensusBranchID(top)
+	if err != nil {
+		t.Fatalf("consensusBranchID: %v", err)
+	}
+	srv.set(func(s *fakeLwd) { s.branch = fmt.Sprintf("%08x", branch) })
+	stillRefused := func(what string) {
+		t.Helper()
+		if !statusOpen() {
+			t.Errorf("%s closed the status request", what)
+		}
+		if _, err := be.estimateSendMax(account.ID, testRecipient, nil, 0); !errors.Is(err, ErrNotSynced) {
+			t.Errorf("an estimate after %s answered: %v", what, err)
+		}
+	}
+	// cycle runs a sync cycle once the put-off request is due again, and
+	// reports how many times the transaction was asked for.
+	cycle := func() int {
+		t.Helper()
+		now = now.Add(time.Hour)
+		before := srv.callCount("GetTransaction")
+		if _, err := p.cycle(context.Background()); err != nil {
+			t.Fatalf("cycle: %v", err)
+		}
+		return srv.callCount("GetTransaction") - before
+	}
+
+	// A server at a height below the expiry lacks some of the blocks the
+	// transaction can be mined in, and its "not found" is not recorded.
+	if err := p.enhance(context.Background(), expiry-1); err != nil {
+		t.Fatalf("enhance: %v", err)
+	}
+	stillRefused("a server behind the expiry")
+
+	// The server's chain falls below the expiry after the cycle read its
+	// tip at the wallet's: it answers from a chain without those blocks.
+	var full []*walletrpc.CompactBlock
+	gate := make(chan struct{})
+	entered := make(chan string, 64)
+	srv.set(func(s *fakeLwd) {
+		full = s.blocks
+		s.gate["GetTransaction"] = gate
+		s.entered = entered
+	})
+	go func() {
+		for method := range entered {
+			if method == "GetTransaction" {
+				srv.set(func(s *fakeLwd) { s.blocks = s.blocks[:expiry] })
+				close(gate)
+				return
+			}
+		}
+	}()
+	if n := cycle(); n != 1 {
+		t.Fatalf("the transaction was asked for %d times", n)
+	}
+	stillRefused("a server whose chain fell below the expiry")
+
+	// A server at the expiry, below the wallet's tip, has every block the
+	// transaction can be mined in, and closes the request.
+	srv.set(func(s *fakeLwd) {
+		s.blocks = full[:expiry+1]
+		delete(s.gate, "GetTransaction")
+		s.entered = nil
+	})
+	if n := cycle(); n != 1 {
+		t.Fatalf("the transaction was asked for %d times", n)
+	}
+	if tip, _, err := be.chainTip(); err != nil || tip != top {
+		t.Fatalf("chainTip: %d, %v; want %d", tip, err, top)
+	}
+	if statusOpen() {
+		t.Error("a server at the expiry left the status request open")
+	}
+	est, err := be.estimateSendMax(account.ID, testRecipient, nil, 0)
+	if err != nil || est.Amount+est.Fee != funding.value {
+		t.Errorf("an estimate once the transaction is known unmined: %+v, %v", est, err)
 	}
 }
 

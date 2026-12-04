@@ -60,7 +60,10 @@ type fakeBackend struct {
 	requests []txRequest
 	// mined maps an account ID and the ID of a transaction the account
 	// holds as mined to its height, which transaction reports.
-	mined     map[string]map[string]uint32
+	mined map[string]map[string]uint32
+	// expiries maps an account ID and the ID of a transaction the account
+	// holds to its expiry height, which transaction reports.
+	expiries  map[string]map[string]uint32
 	statuses  map[string]txStatus
 	stored    []storedTx
 	notified  []notifiedCheck
@@ -560,6 +563,15 @@ func (b *fakeBackend) maxScannedHeight() (uint32, bool, error) {
 	return h, ok, nil
 }
 
+func (b *fakeBackend) chainTip() (uint32, bool, error) {
+	b.mtx.Lock()
+	defer b.mtx.Unlock()
+	if err := b.enter("chainTip"); err != nil {
+		return 0, false, err
+	}
+	return b.tip, b.hasTip, nil
+}
+
 func (b *fakeBackend) blockHash(height uint32) ([]byte, error) {
 	b.mtx.Lock()
 	defer b.mtx.Unlock()
@@ -784,10 +796,17 @@ func (b *fakeBackend) transaction(accountID string, txid []byte) (*TxRecord, uin
 	}
 	b.mtx.Lock()
 	defer b.mtx.Unlock()
+	var record *TxRecord
 	if h, ok := b.mined[accountID][string(txid)]; ok {
-		return &TxRecord{MinedHeight: &h}, l.ChainTip, nil
+		record = &TxRecord{MinedHeight: &h}
 	}
-	return nil, l.ChainTip, nil
+	if h, ok := b.expiries[accountID][string(txid)]; ok {
+		if record == nil {
+			record = new(TxRecord)
+		}
+		record.ExpiryHeight = &h
+	}
+	return record, l.ChainTip, nil
 }
 
 func (b *fakeBackend) openTransactions(accountID string, _ uint32) (*TxListing, error) {

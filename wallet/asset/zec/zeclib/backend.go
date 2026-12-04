@@ -51,6 +51,10 @@ type backend interface {
 	// note commitment tree.
 	putSubtreeRoots(roots *subtreeRoots) error
 	updateChainTip(height uint32) error
+	// chainTip returns the wallet's stored chain tip, and false before
+	// updateChainTip has been called. It is the greatest tip given since
+	// the last rewind: a lower tip leaves it as it is.
+	chainTip() (uint32, bool, error)
 	// suggestScanRanges returns the ranges the wallet wants scanned, most
 	// urgent first. It is empty when the wallet is scanned to its tip.
 	suggestScanRanges() ([]scanRange, error)

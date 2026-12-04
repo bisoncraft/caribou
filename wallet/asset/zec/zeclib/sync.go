@@ -1589,6 +1589,11 @@ func (p *processor) answer(ctx context.Context, req *txRequest, tipHeight uint32
 				status = txStatus{kind: txMined, height: *h}
 			}
 		}
+		if status.kind != txMined {
+			if err := p.checkUnminedReport(ctx, req.txid, tipHeight); err != nil {
+				return err
+			}
+		}
 		return p.be.setTransactionStatus(req.txid, status)
 
 	case txRequestEnhancement:
@@ -1603,7 +1608,8 @@ func (p *processor) answer(ctx context.Context, req *txRequest, tipHeight uint32
 			// block (a server can be used up to staleLag blocks behind), on
 			// another chain, or missing data. The request then stays open
 			// for a later attempt, which can reach another server. Once a
-			// rewind has unmined the transaction, "not found" closes it.
+			// rewind has unmined the transaction, "not found" closes it,
+			// under the same condition as the answer to a status request.
 			mined, err := p.knownMinedHeight(req.txid)
 			if err != nil {
 				return err
@@ -1612,6 +1618,9 @@ func (p *processor) answer(ctx context.Context, req *txRequest, tipHeight uint32
 				return &serverError{"GetTransaction", fmt.Errorf(
 					"the server, at height %d, does not have the transaction the wallet holds as mined at height %d",
 					tipHeight, *mined)}
+			}
+			if err := p.checkUnminedReport(ctx, req.txid, tipHeight); err != nil {
+				return err
 			}
 			return p.be.setTransactionStatus(req.txid, txStatus{kind: txNotRecognized})
 		}
@@ -1706,6 +1715,92 @@ func (p *processor) answer(ctx context.Context, req *txRequest, tipHeight uint32
 	default:
 		return wrapf(ErrInternal, "unknown transaction data request kind %d", req.kind)
 	}
+}
+
+// checkUnminedReport returns a server failure when a server's report that a
+// transaction is not in its main chain, because it has no record of it or
+// holds it in its mempool, cannot be recorded. The wallet records such a
+// report as the transaction being unmined at the wallet's stored chain tip,
+// not the server's, whichever request it answers. Once that height is at or
+// above the transaction's expiry height the status request is closed, the
+// inputs of a transaction the wallet created are released, and a send can
+// select them again. The stored tip can be that of an earlier server, and a
+// server can be used while it is up to staleLag blocks behind it. Such a
+// server has no record of a transaction mined above its own tip.
+//
+// The report is therefore recorded only from a server that has the blocks it
+// covers: those through the stored tip, or through the transaction's expiry
+// height, above which the transaction cannot be mined. tipHeight is the
+// server's tip at the start of the cycle, and a server already below both
+// heights then is not asked further. The tip can have changed by the time
+// the server answers: the connection can be re-established to another node
+// behind the same address, and a node can roll back or resync. After the
+// answer, the server is therefore asked for its block at the height the
+// report has to cover. The block must exist and, where the wallet has
+// scanned that height, be the wallet's block. The two calls are not one
+// view of the server's chain, but the check follows the answer rather than
+// a tip read a cycle earlier. A report that fails the check leaves the
+// request open: it is put off like a failed one and made again, which can
+// reach another server or this one once it has caught up. A report of a
+// mined transaction needs no such check.
+func (p *processor) checkUnminedReport(ctx context.Context, txid []byte, tipHeight uint32) error {
+	stored, ok, err := p.be.chainTip()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	covered := stored
+	if tipHeight < stored {
+		expiry, err := p.knownExpiryHeight(txid)
+		if err != nil {
+			return err
+		}
+		if expiry == 0 || tipHeight < expiry {
+			return &serverError{"GetTransaction", fmt.Errorf(
+				"the server, at height %d, is below the wallet's chain tip at %d and the transaction's expiry height, "+
+					"so its report that the transaction is not mined is not recorded", tipHeight, stored)}
+		}
+		covered = expiry
+	}
+	op := fmt.Sprintf("GetBlock(%d)", covered)
+	b, err := p.src.block(ctx, covered)
+	if err != nil {
+		return err
+	}
+	if b.Height != uint64(covered) {
+		return &serverError{op, fmt.Errorf("the reply is block %d", b.Height)}
+	}
+	want, err := p.be.blockHash(covered)
+	if err != nil {
+		return err
+	}
+	if want != nil && !bytes.Equal(b.Hash, want) {
+		return &serverError{op, fmt.Errorf(
+			"the server's block at height %d is not the wallet's, so its report that the transaction is not mined is not recorded",
+			covered)}
+	}
+	return nil
+}
+
+// knownExpiryHeight returns the expiry height of a transaction the wallet
+// holds, or zero if no account holds it or it has none.
+func (p *processor) knownExpiryHeight(txid []byte) (uint32, error) {
+	accounts, err := p.be.accounts()
+	if err != nil {
+		return 0, err
+	}
+	for i := range accounts {
+		record, _, err := p.be.transaction(accounts[i].ID, txid)
+		if err != nil {
+			return 0, err
+		}
+		if record != nil && record.ExpiryHeight != nil {
+			return *record.ExpiryHeight, nil
+		}
+	}
+	return 0, nil
 }
 
 // knownMinedHeight returns the height at which an account of the wallet
