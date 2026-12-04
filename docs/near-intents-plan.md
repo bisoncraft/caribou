@@ -93,7 +93,10 @@ core-level feature rather than a NEAR-wallet feature.
   amount and the deposit address public, not the funds it was paid from. A
   refund address that is never paid is known to the service and need not
   appear on the chain. Each swap asks the wallet for a new address, and the
-  wallet gives the held one again until it has seen it used. The rotation
+  wallet gives the held one again until it has seen it used. A preview, a
+  dry quote, names the held address and asks for one only when none is
+  held, so that the previews of an open swap form neither read the
+  wallet's history each time nor move the rotation on. The rotation
   is best effort: the wallet sees use only in the history it has scanned,
   so a payment not yet mined or not yet reached by a restore is missed, and
   at the transparent gap limit it gives the used address again. Swaps whose

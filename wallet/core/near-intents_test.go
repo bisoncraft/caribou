@@ -1081,7 +1081,7 @@ func TestIntentsWalletAddress(t *testing.T) {
 
 	// A wallet with one kind of address names the held address and is not
 	// asked for another.
-	if got, err := intentsWalletAddress(w); err != nil || got != unified {
+	if got, err := intentsWalletAddress(w, true); err != nil || got != unified {
 		t.Fatalf("a wallet with one kind of address: %q, %v, want its deposit address", got, err)
 	}
 	if held := w.currentDepositAddress(); held != unified {
@@ -1096,7 +1096,7 @@ func TestIntentsWalletAddress(t *testing.T) {
 	w.Wallet = lister
 
 	// The wallet gives the held address again: its receivers are listed.
-	if got, err := intentsWalletAddress(w); err != nil || got != transparent {
+	if got, err := intentsWalletAddress(w, true); err != nil || got != transparent {
 		t.Fatalf("a wallet with several receivers: %q, %v, want the transparent receiver", got, err)
 	}
 	if lister.newCalls != 1 || lister.asked != unified {
@@ -1105,7 +1105,7 @@ func TestIntentsWalletAddress(t *testing.T) {
 
 	// The wallet gives a new address: it is listed and held.
 	lister.newAddr = fresh
-	if got, err := intentsWalletAddress(w); err != nil || got != transparent {
+	if got, err := intentsWalletAddress(w, true); err != nil || got != transparent {
 		t.Fatalf("a new address: %q, %v, want the transparent receiver", got, err)
 	}
 	if lister.asked != fresh {
@@ -1121,7 +1121,7 @@ func TestIntentsWalletAddress(t *testing.T) {
 	lister.receivers = &asset.AddressReceivers{Receivers: []*asset.AddressReceiver{
 		{Kind: asset.ReceiverTransparent, Pool: "Transparent", Address: transparent, Preferred: true},
 	}}
-	if got, err := intentsWalletAddress(w); err != nil || got != transparent {
+	if got, err := intentsWalletAddress(w, true); err != nil || got != transparent {
 		t.Fatalf("a transparent deposit address: %q, %v", got, err)
 	}
 	if lister.asked != transparent {
@@ -1132,13 +1132,13 @@ func TestIntentsWalletAddress(t *testing.T) {
 	lister.receivers = &asset.AddressReceivers{Receivers: []*asset.AddressReceiver{
 		{Kind: asset.ReceiverShielded, Pool: "Ironwood", Address: shielded, Preferred: true},
 	}}
-	if got, err := intentsWalletAddress(w); err == nil {
+	if got, err := intentsWalletAddress(w, true); err == nil {
 		t.Fatalf("an address with no transparent receiver gave %q, want an error", got)
 	}
 
 	listErr := errors.New("test listing error")
 	lister.receivers, lister.err = nil, listErr
-	if got, err := intentsWalletAddress(w); !errors.Is(err, listErr) {
+	if got, err := intentsWalletAddress(w, true); !errors.Is(err, listErr) {
 		t.Fatalf("a failed listing: %q, %v, want the wallet's error", got, err)
 	}
 	lister.receivers, lister.err = both, nil
@@ -1148,7 +1148,7 @@ func TestIntentsWalletAddress(t *testing.T) {
 	w.hookedUp = false
 	w.address = unified
 	lister.asked, lister.newCalls = "", 0
-	if got, err := intentsWalletAddress(w); err != nil || got != transparent {
+	if got, err := intentsWalletAddress(w, true); err != nil || got != transparent {
 		t.Fatalf("an unconnected wallet with a held address: %q, %v", got, err)
 	}
 	if lister.newCalls != 0 || lister.asked != unified {
@@ -1157,7 +1157,7 @@ func TestIntentsWalletAddress(t *testing.T) {
 	// With no address held it fails, and nothing is listed.
 	w.address = ""
 	lister.asked = ""
-	if got, err := intentsWalletAddress(w); err == nil {
+	if got, err := intentsWalletAddress(w, true); err == nil {
 		t.Fatalf("an unconnected wallet with no held address gave %q, want an error", got)
 	}
 	if lister.asked != "" {
@@ -1169,7 +1169,7 @@ func TestIntentsWalletAddress(t *testing.T) {
 	addrErr := errors.New("test address error")
 	w.address = unified
 	lister.newAddr, lister.newErr, lister.asked = "", addrErr, ""
-	if got, err := intentsWalletAddress(w); err != nil || got != transparent {
+	if got, err := intentsWalletAddress(w, true); err != nil || got != transparent {
 		t.Fatalf("a failed request with a held address: %q, %v", got, err)
 	}
 	if lister.asked != unified {
@@ -1179,7 +1179,7 @@ func TestIntentsWalletAddress(t *testing.T) {
 	// listed.
 	w.address = ""
 	lister.asked = ""
-	if got, err := intentsWalletAddress(w); !errors.Is(err, addrErr) {
+	if got, err := intentsWalletAddress(w, true); !errors.Is(err, addrErr) {
 		t.Fatalf("a failed request with no held address: %q, %v, want the wallet's error", got, err)
 	}
 	if lister.asked != "" {
@@ -1189,26 +1189,55 @@ func TestIntentsWalletAddress(t *testing.T) {
 	// A wallet with one kind of address and none held is asked for one.
 	w.Wallet = tw
 	tw.addrErr = addrErr
-	if got, err := intentsWalletAddress(w); !errors.Is(err, addrErr) {
+	if got, err := intentsWalletAddress(w, true); !errors.Is(err, addrErr) {
 		t.Fatalf("a wallet with one kind of address and none held: %q, %v, want the wallet's error", got, err)
+	}
+	tw.addrErr = nil
+
+	// A preview names the transparent receiver of the held address and does
+	// not ask the wallet for a new one.
+	w.Wallet = lister
+	w.address = unified
+	lister.newAddr, lister.newErr, lister.newCalls, lister.asked = fresh, nil, 0, ""
+	if got, err := intentsWalletAddress(w, false); err != nil || got != transparent {
+		t.Fatalf("a preview with a held address: %q, %v, want the transparent receiver", got, err)
+	}
+	if lister.newCalls != 0 || lister.asked != unified {
+		t.Fatalf("a preview with a held address: %d address requests, listed %q", lister.newCalls, lister.asked)
+	}
+	if held := w.currentDepositAddress(); held != unified {
+		t.Fatalf("a preview changed the held address to %q", held)
+	}
+	// With no address held, a preview asks for one, which is then held.
+	w.address = ""
+	if got, err := intentsWalletAddress(w, false); err != nil || got != transparent {
+		t.Fatalf("a preview with no held address: %q, %v", got, err)
+	}
+	if lister.newCalls != 1 || lister.asked != fresh {
+		t.Fatalf("a preview with no held address: %d address requests, listed %q", lister.newCalls, lister.asked)
+	}
+	if held := w.currentDepositAddress(); held != fresh {
+		t.Fatalf("the deposit address held after a preview's request is %q, want %q", held, fresh)
 	}
 }
 
 // TestIntentsQuoteRequestAddresses checks that a quote request names the
 // transparent receiver of a wallet with several receivers in both roles: as
 // the refund address when the wallet is the origin, and as the recipient when
-// it is the destination.
+// it is the destination. Only the quote for a swap asks the wallet for a new
+// address; a preview names the held one.
 func TestIntentsQuoteRequestAddresses(t *testing.T) {
 	const unified, transparent, plain = "u1both", "t1transparent", "bc1plain"
 	zecWallet, zecTW := newTWallet(133)
 	zecWallet.address = unified
 	zecTW.info.UnitInfo = *unitInfo(1e8)
-	zecWallet.Wallet = &tReceiverWallet{TXCWallet: zecTW, newAddr: unified, receivers: &asset.AddressReceivers{
+	lister := &tReceiverWallet{TXCWallet: zecTW, newAddr: unified, receivers: &asset.AddressReceivers{
 		Receivers: []*asset.AddressReceiver{
 			{Kind: asset.ReceiverShielded, Pool: "Ironwood", Address: "u1shielded", Preferred: true},
 			{Kind: asset.ReceiverTransparent, Pool: "Transparent", Address: transparent},
 		},
 	}}
+	zecWallet.Wallet = lister
 	btcWallet, btcTW := newTWallet(0)
 	btcWallet.address = plain
 	btcTW.info.UnitInfo = *unitInfo(1e8)
@@ -1220,6 +1249,7 @@ func TestIntentsQuoteRequestAddresses(t *testing.T) {
 	for _, dry := range []bool{true, false} {
 		for _, exactOutput := range []bool{false, true} {
 			desc := fmt.Sprintf("dry %t, exact output %t", dry, exactOutput)
+			lister.newCalls = 0
 			req, err := c.intentsQuoteRequest(dry, exactOutput, zecTok, btcTok, zecWallet, btcWallet, 1e8, 0)
 			if err != nil {
 				t.Fatalf("selling ZEC (%s): %v", desc, err)
@@ -1234,7 +1264,21 @@ func TestIntentsQuoteRequestAddresses(t *testing.T) {
 			if req.RefundTo != plain || req.Recipient != transparent {
 				t.Fatalf("buying ZEC (%s): refund to %q, recipient %q", desc, req.RefundTo, req.Recipient)
 			}
+			want := 2
+			if dry {
+				want = 0
+			}
+			if lister.newCalls != want {
+				t.Fatalf("%s: %d address requests, want %d", desc, lister.newCalls, want)
+			}
 		}
+	}
+	// A preview with no address held asks for one.
+	zecWallet.address = ""
+	lister.newCalls = 0
+	req, err := c.intentsQuoteRequest(true, false, zecTok, btcTok, zecWallet, btcWallet, 1e8, 0)
+	if err != nil || req.RefundTo != transparent || lister.newCalls != 1 {
+		t.Fatalf("a preview with no held address: %+v, %v, %d address requests", req, err, lister.newCalls)
 	}
 }
 

@@ -1097,8 +1097,13 @@ func fromIntentsAmountRound(amount string, unitInfo *util.UnitInfo, decimals int
 //
 // Both addresses are disclosed to the service, and one that is paid is public
 // on its chain. For a wallet whose addresses hold several receivers, a swap
-// asks the wallet for a new deposit address, so that consecutive swaps are
-// not linked by one transparent address. The rotation is best effort: the
+// (rotate set) asks the wallet for a new deposit address, so that
+// consecutive swaps are not linked by one transparent address. A preview
+// (rotate clear) names the held address instead, requesting one only when
+// none is held: previews are requested every few seconds while a swap form is
+// open, the request can read the wallet's whole history, and a new address
+// stored for a quote that is never taken would only move the rotation on. The
+// rotation is best effort: the
 // Zcash wallet gives the held address again until it has seen it used, so
 // asking costs no addresses, and its view of use is the history it has
 // scanned. A payment that is not yet mined, or that a restore has not yet
@@ -1108,11 +1113,12 @@ func fromIntentsAmountRound(amount string, unitInfo *util.UnitInfo, decimals int
 // name the same one as well. When the wallet cannot give an address (it is
 // not connected, or the request fails), the swap names the address core
 // holds, and only with no address held does it fail. Other wallets name the
-// held address, requesting one only when none is held.
-func intentsWalletAddress(w *xcWallet) (string, error) {
+// held address, requesting one only when none is held, for a swap and a
+// preview alike.
+func intentsWalletAddress(w *xcWallet, rotate bool) (string, error) {
 	lister, is := w.Wallet.(asset.ReceiverLister)
 	addr := w.currentDepositAddress()
-	if is || addr == "" {
+	if (is && rotate) || addr == "" {
 		fresh, err := w.refreshDepositAddress()
 		switch {
 		case err == nil:
@@ -1167,7 +1173,9 @@ func (c *Core) intentsPair(ctx context.Context, eng *intentsEngine, originAssetI
 
 // intentsQuoteRequest assembles a quote request for a pair. The refund and
 // recipient addresses are always the wallets' own (seed-derived), so every
-// value path terminates at recoverable addresses. atoms is denominated in
+// value path terminates at recoverable addresses. For a wallet that already
+// holds an address, only a quote for a swap (dry clear) asks for a new one; a
+// preview asks only when none is held (see intentsWalletAddress). atoms is denominated in
 // the origin wallet's atomic unit for an EXACT_INPUT quote and the
 // destination wallet's for EXACT_OUTPUT, matching the service's amount
 // semantics for each swap type.
@@ -1182,11 +1190,11 @@ func (c *Core) intentsQuoteRequest(dry, exactOutput bool, origin, dest *intents.
 	if err != nil {
 		return nil, err
 	}
-	refundTo, err := intentsWalletAddress(originWallet)
+	refundTo, err := intentsWalletAddress(originWallet, !dry)
 	if err != nil {
 		return nil, fmt.Errorf("error getting refund address: %w", err)
 	}
-	recipient, err := intentsWalletAddress(destWallet)
+	recipient, err := intentsWalletAddress(destWallet, !dry)
 	if err != nil {
 		return nil, fmt.Errorf("error getting recipient address: %w", err)
 	}
