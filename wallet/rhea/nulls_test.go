@@ -95,6 +95,11 @@ func TestAssetAndMetadataRequireFields(t *testing.T) {
 		"missing can_withdraw":   func(m map[string]any) { delete(m["config"].(map[string]any), "can_withdraw") },
 		"null can_deposit":       func(m map[string]any) { m["config"].(map[string]any)["can_deposit"] = nil },
 		"null supplied pool":     func(m map[string]any) { m["supplied"] = nil },
+		"missing pending debt":   func(m map[string]any) { delete(m, "margin_pending_debt") },
+		"null reserved":          func(m map[string]any) { m["reserved"] = nil },
+		"missing prot_fee":       func(m map[string]any) { delete(m, "prot_fee") },
+		"empty reserved":         func(m map[string]any) { m["reserved"] = "" },
+		"negative prot_fee":      func(m map[string]any) { m["prot_fee"] = "-1" },
 	} {
 		var c map[string]any
 		_ = json.Unmarshal(raw, &c)

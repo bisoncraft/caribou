@@ -67,6 +67,34 @@ func (s *AppServer) apiRheaOps(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+// apiRheaDismissOp is the handler for the '/rhea/ops/dismiss' API request.
+// It dismisses an unresolved lending operation whose evidence is final. No
+// funds move.
+func (s *AppServer) apiRheaDismissOp(w http.ResponseWriter, r *http.Request) {
+	form := new(struct {
+		ID string `json:"id"`
+	})
+	if !readPost(w, r, form) {
+		return
+	}
+	if form.ID == "" {
+		s.writeAPIError(w, errors.New("missing operation ID"))
+		return
+	}
+	op, err := s.core.RheaDismissOp(form.ID)
+	if err != nil {
+		s.writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, struct {
+		OK bool         `json:"ok"`
+		Op *core.RheaOp `json:"op"`
+	}{
+		OK: true,
+		Op: op,
+	})
+}
+
 // apiRheaSupplyPreview is the handler for the '/rhea/supply/preview' API
 // request. It returns a dry-quote preview of supplying value atoms of a
 // wallet asset to a lending market.

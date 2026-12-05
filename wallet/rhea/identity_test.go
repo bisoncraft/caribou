@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -179,5 +180,63 @@ func TestSignRecoverPersonal(t *testing.T) {
 	}
 	if id, err := RecoverPersonal(CreationMessage(k.Identity()), csig); err != nil || id != k.Identity() {
 		t.Fatalf("creation signature recovers %s, %v", id, err)
+	}
+}
+
+// TestRecoverEncodedPersonal checks that every re-encoding of one
+// signature recovers the same identity, that the strict form rejects the
+// re-encodings, and that a different message or malformed value does not
+// recover the signer.
+func TestRecoverEncodedPersonal(t *testing.T) {
+	k := testKey(t)
+	msg := []byte(`{"nonce":"7"}`)
+	sig, err := k.signPersonal(msg)
+	if err != nil {
+		t.Fatalf("signPersonal: %v", err)
+	}
+	raw, _ := hex.DecodeString(sig)
+	rawV := append([]byte(nil), raw...)
+	rawV[64] -= 27
+	// The high-s twin: s' = N - s with the recovery parity flipped.
+	n := crypto.S256().Params().N
+	high := append([]byte(nil), raw...)
+	s := new(big.Int).SetBytes(raw[32:64])
+	new(big.Int).Sub(n, s).FillBytes(high[32:64])
+	high[64] = 27 + ((raw[64] - 27) ^ 1)
+	encodings := map[string]string{
+		"canonical":  sig,
+		"0x prefix":  "0x" + sig,
+		"upper case": strings.ToUpper(sig),
+		"raw v":      hex.EncodeToString(rawV),
+		"high s":     hex.EncodeToString(high),
+		"high s, 0x": "0x" + strings.ToUpper(hex.EncodeToString(high)),
+	}
+	for name, enc := range encodings {
+		id, err := RecoverEncodedPersonal(msg, enc)
+		if err != nil || id != k.Identity() {
+			t.Fatalf("%s: recovered %s, %v; want %s", name, id, err, k.Identity())
+		}
+		// The strict form accepts hex in either case and, through the
+		// recovery backend, a high-s value; a prefix or raw recovery byte
+		// it rejects.
+		if strings.Contains(name, "0x") || name == "raw v" {
+			if id, err := RecoverPersonal(msg, enc); err == nil && id == k.Identity() {
+				t.Fatalf("%s: strict recovery accepted a re-encoding", name)
+			}
+		}
+	}
+	if id, _ := RecoverEncodedPersonal([]byte(`{"nonce":"8"}`), sig); id == k.Identity() {
+		t.Fatalf("signature recovered for a different message")
+	}
+	zeroS := append([]byte(nil), raw...)
+	for i := 32; i < 64; i++ {
+		zeroS[i] = 0
+	}
+	badV := append([]byte(nil), raw...)
+	badV[64] = 29
+	for _, bad := range []string{"", sig[:128], sig + "00", "zz" + sig[2:], hex.EncodeToString(zeroS), hex.EncodeToString(badV)} {
+		if _, err := RecoverEncodedPersonal(msg, bad); err == nil {
+			t.Fatalf("signature %q accepted", bad)
+		}
 	}
 }

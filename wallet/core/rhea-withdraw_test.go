@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 	"github.com/bisoncraft/caribou/wallet/db"
 	"github.com/bisoncraft/caribou/wallet/intents"
 	"github.com/bisoncraft/caribou/wallet/rhea"
@@ -26,6 +27,10 @@ type fakeSubmitter struct {
 	submitErr error
 	submitted [][]byte
 	batches   map[string][]*rhea.BatchRequest
+	// statusCalls counts BatchStatus requests.
+	statusCalls int
+	// gate, when set, runs at the start of every Submit, outside the lock.
+	gate func()
 }
 
 func newFakeSubmitter() *fakeSubmitter {
@@ -46,6 +51,12 @@ func (f *fakeSubmitter) Config(context.Context) (*rhea.LendingConfig, error) {
 
 func (f *fakeSubmitter) Submit(_ context.Context, _ string, req *rhea.SignedRequest) (string, error) {
 	f.mtx.Lock()
+	gate := f.gate
+	f.mtx.Unlock()
+	if gate != nil {
+		gate()
+	}
+	f.mtx.Lock()
 	defer f.mtx.Unlock()
 	b, _ := req.MarshalJSON()
 	f.submitted = append(f.submitted, b)
@@ -58,6 +69,7 @@ func (f *fakeSubmitter) Submit(_ context.Context, _ string, req *rhea.SignedRequ
 func (f *fakeSubmitter) BatchStatus(_ context.Context, batchID string) ([]*rhea.BatchRequest, error) {
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
+	f.statusCalls++
 	return f.batches[batchID], nil
 }
 
@@ -106,8 +118,8 @@ func TestRheaWithdrawPreviewExecute(t *testing.T) {
 		t.Fatalf("RheaWithdrawPreview: %v", err)
 	}
 	// 0.001 USDC base fee plus 0.00125 NEAR at 3 USDC per NEAR; the most
-	// withdrawable is the supply less the fee.
-	if pv.Fee != "4750" || pv.MaxAmount != "9995250" || pv.Amount != "9995250" || pv.FeeCap != "2000000" ||
+	// withdrawable is the supply less the fee and one unit of slack.
+	if pv.Fee != "4750" || pv.MaxAmount != "9995249" || pv.Amount != "9995249" || pv.FeeCap != "2000000" ||
 		pv.RegisterMCA || pv.Supplied != "10000000" || pv.MinAtomsOut != 4950000 {
 		t.Fatalf("preview %+v", pv)
 	}
@@ -117,7 +129,7 @@ func TestRheaWithdrawPreviewExecute(t *testing.T) {
 		t.Fatalf("withdrawal quote carries app fees: %s", r.mock.lastReq["appFees"])
 	}
 	if r.mock.requestField("refundTo") != rheaTestMCA || r.mock.requestField("recipient") != "bc1qrefund" ||
-		r.mock.requestField("originAsset") != "nep141:"+usdcTokenForTest || r.mock.requestField("amount") != "9995250" {
+		r.mock.requestField("originAsset") != "nep141:"+usdcTokenForTest || r.mock.requestField("amount") != "9995249" {
 		t.Fatalf("withdrawal quote %v", r.mock.lastReq)
 	}
 
@@ -299,6 +311,19 @@ func TestRheaWithdrawRefusals(t *testing.T) {
 	if err != nil || !pv.RegisterMCA || pv.Fee != "8500" {
 		t.Fatalf("registration fee: %+v, %v", pv, err)
 	}
+
+	// The MCA pays the storage deposits from its own NEAR: 0.002 NEAR
+	// unlocked covers one deposit, not the two a registration needs.
+	saved := r.chain.accounts[rheaTestMCA]
+	r.chain.accounts[rheaTestMCA] = &nearrpc.AccountView{Amount: "6940000000000000000000", StorageUsage: 494, BlockHash: rheaTestBlockHash}
+	if _, err := c.RheaWithdrawPreview(tCtx, usdcTokenForTest, 0, ""); err == nil || !strings.Contains(err.Error(), "send NEAR to "+rheaTestMCA) {
+		t.Fatalf("registration with too little NEAR: %v", err)
+	}
+	r.chain.setView(usdcTokenForTest, "storage_balance_of", `{"account_id":"`+rheaTestMCA+`"}`, `{"total":"1250000000000000000000","available":"0"}`)
+	if _, err := c.RheaWithdrawPreview(tCtx, usdcTokenForTest, 0, ""); err != nil {
+		t.Fatalf("one deposit with 0.002 NEAR unlocked: %v", err)
+	}
+	r.chain.accounts[rheaTestMCA] = saved
 
 	// Collateral is never withdrawn: with only collateral there is nothing.
 	r.chain.setView(rhea.Mainnet.Burrow, "get_account_all_positions", `{"account_id":"`+rheaTestMCA+`"}`,
@@ -537,9 +562,15 @@ func TestRheaWithdrawExecuted(t *testing.T) {
 	if got := r.op(t, op.ID); got.State != db.RheaStateSubmitted || got.Relayer.TxHash != "exectx" {
 		t.Fatalf("pending exec: %+v", got)
 	}
-	// Final: executed, and the 1Click leg is tracked.
+	// Final: executed, and the 1Click leg is tracked once the attribution
+	// backoff elapses.
 	r.chain.execTree("exectx", execArgs(t, op.Relayer.SignedRequest), true, fullSteps)
 	r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing)
+	r.eng.pollOps(tCtx)
+	if got := r.op(t, op.ID); got.State != db.RheaStateSubmitted {
+		t.Fatalf("attributed inside the backoff: %+v", got)
+	}
+	r.elapse(rheaAttrMaxDelay)
 	r.eng.pollOps(tCtx)
 	got := r.op(t, op.ID)
 	if got.State != db.RheaStateDelivering || got.Leg.Status != intents.StatusProcessing || got.Fees != "4750" ||
@@ -691,8 +722,13 @@ func TestRheaWithdrawSubmitUnknown(t *testing.T) {
 		t.Fatalf("submit unknown: %+v", op)
 	}
 	// Before the deadline the identical request is resubmitted, at most
-	// once per interval.
+	// once per interval, the first submission included.
 	r.sub.submitErr = nil
+	r.eng.pollOps(tCtx)
+	if len(r.sub.submitted) != 1 {
+		t.Fatalf("resubmitted inside the interval: %d submissions", len(r.sub.submitted))
+	}
+	r.elapse(rheaResubmitInterval)
 	r.eng.pollOps(tCtx)
 	if len(r.sub.submitted) != 2 || string(r.sub.submitted[1]) != string(op.Relayer.SignedRequest) {
 		t.Fatalf("resubmission: %d submissions", len(r.sub.submitted))
@@ -704,6 +740,22 @@ func TestRheaWithdrawSubmitUnknown(t *testing.T) {
 	// concludes NOT_EXECUTED, flagged unconfirmed.
 	r.chain.block.Timestamp = op.Relayer.Deadline.Add(rheaNotExecutedMargin + time.Second)
 	r.eng.now = func() time.Time { return r.chain.block.Timestamp }
+	// Not while another endpoint reports the nonce consumed, or cannot be
+	// read: the outcome needs every endpoint's agreement at the block.
+	r.chain.allAnswers = []string{fmt.Sprintf(`"%d"`, op.Relayer.Nonce+1)}
+	r.eng.pollOps(tCtx)
+	if got := r.op(t, op.ID); got.State == db.RheaStateNotExecuted {
+		t.Fatalf("not executed against a disagreeing endpoint: %+v", got)
+	}
+	r.chain.allAnswers = nil
+	r.chain.allErr = errors.New("endpoint down")
+	r.chain.block.Timestamp = r.chain.block.Timestamp.Add(rheaAttrMaxDelay)
+	r.eng.pollOps(tCtx)
+	if got := r.op(t, op.ID); got.State == db.RheaStateNotExecuted {
+		t.Fatalf("not executed with an unreachable endpoint: %+v", got)
+	}
+	r.chain.allErr = nil
+	r.chain.block.Timestamp = r.chain.block.Timestamp.Add(rheaAttrMaxDelay)
 	r.eng.pollOps(tCtx)
 	got := r.op(t, op.ID)
 	if got.State != db.RheaStateNotExecuted || !got.Relayer.Unconfirmed || got.Active() {
@@ -761,6 +813,13 @@ func TestRheaWithdrawRefundEvidence(t *testing.T) {
 		{"unknown transaction", "1000000", func(c *fakeRheaChain) { c.refundTree("refundtx", "1000000", "", true) },
 			[]string{"refundtx", "unknownhash"}, false, "could not be read"},
 	}
+	finalEvidence := map[string]bool{
+		"amount mismatch":                 true,
+		"payout with a message":           true,
+		"payout without its transfer":     true,
+		"refund moved on":                 true,
+		"plain transfer without a payout": true,
+	}
 	for _, tt := range tests {
 		r, op := delivering()
 		tt.script(r.chain)
@@ -775,6 +834,11 @@ func TestRheaWithdrawRefundEvidence(t *testing.T) {
 		}
 		if got.State != intents.StatusRefunded || !got.Active() || !strings.Contains(got.Notes, tt.notes) {
 			t.Errorf("%s: %s (%s)", tt.name, got.State, got.Notes)
+		}
+		// Only reasons resting on every reported transaction, read final
+		// and complete, allow a dismissal.
+		if got.EvidenceFinal != finalEvidence[tt.name] {
+			t.Errorf("%s: evidence final %t", tt.name, got.EvidenceFinal)
 		}
 	}
 }
@@ -822,5 +886,195 @@ func TestRheaFeeCap(t *testing.T) {
 				t.Errorf("price %v, decimals %d: cap %s is not the most worth 2 USD", price, decimals, got)
 			}
 		}
+	}
+}
+
+// TestRheaWithdrawDrawnFromAccount ends a withdrawal whose Burrow withdraw
+// moved less than was sent in its own terminal state, and settles exactly
+// the amount drawn against the STRANDED records, oldest first, taking part
+// of a record when the draw ends inside it.
+func TestRheaWithdrawDrawnFromAccount(t *testing.T) {
+	r, op := submittedWithdraw(t)
+	now := time.Now()
+	for i, rec := range []struct{ id, amount string }{{"old", "300000"}, {"mid", "400000"}, {"new", "100000"}} {
+		if err := r.rig.db.StoreRheaOp(&RheaOp{
+			ID: rec.id, Kind: db.RheaOpSupply, State: db.RheaStateStranded, MCA: rheaTestMCA, TokenID: usdcTokenForTest,
+			Stranded: rec.amount, CreatedAt: now.Add(time.Duration(i-10) * time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batchReports(r, "exectx")
+	r.chain.execTree("exectx", execArgs(t, op.Relayer.SignedRequest), true,
+		withdrawSteps{fee: "4750", withdrawn: "500000", sent: "1000000"})
+	r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing)
+	r.eng.pollOps(tCtx)
+	got := r.op(t, op.ID)
+	if got.State != db.RheaStateDelivering || got.DrawnFromAccount != "500000" {
+		t.Fatalf("drawn: %s %q (%s)", got.State, got.DrawnFromAccount, got.Notes)
+	}
+	want := []db.RheaDraw{{OpID: "old", Amount: "300000"}, {OpID: "mid", Amount: "200000"}}
+	if len(got.Draws) != len(want) || got.Draws[0] != want[0] || got.Draws[1] != want[1] || len(got.Covers) != 0 {
+		t.Fatalf("draws %+v covers %v", got.Draws, got.Covers)
+	}
+	all, _ := r.rig.db.RheaOps()
+	if v, ids := attributedStranded(all, rheaTestMCA, usdcTokenForTest); v.String() != "300000" || len(ids) != 2 {
+		t.Fatalf("attributed %s %v after the draw", v, ids)
+	}
+	r.mock.setStatus(supplyDepositAddr, intents.StatusSuccess, "exectx")
+	r.eng.pollOps(tCtx)
+	if got = r.op(t, op.ID); got.State != db.RheaStateWithdrawnFromAccount || got.Active() {
+		t.Fatalf("leg success after a draw: %s (%s)", got.State, got.Notes)
+	}
+
+	// Part of a single record.
+	r, op = submittedWithdraw(t)
+	if err := r.rig.db.StoreRheaOp(&RheaOp{ID: "old", Kind: db.RheaOpSupply, State: db.RheaStateStranded, MCA: rheaTestMCA,
+		TokenID: usdcTokenForTest, Stranded: "1000000", CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	batchReports(r, "exectx")
+	r.chain.execTree("exectx", execArgs(t, op.Relayer.SignedRequest), true,
+		withdrawSteps{fee: "4750", withdrawn: "500000", sent: "1000000"})
+	r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing)
+	r.eng.pollOps(tCtx)
+	all, _ = r.rig.db.RheaOps()
+	if v, _ := attributedStranded(all, rheaTestMCA, usdcTokenForTest); v.String() != "500000" {
+		t.Fatalf("500000 drawn from 1000000 stranded, %s still attributed", v)
+	}
+
+	// A full withdrawal still ends WITHDRAWN and draws nothing.
+	r, op = submittedWithdraw(t)
+	batchReports(r, "exectx")
+	r.chain.execTree("exectx", execArgs(t, op.Relayer.SignedRequest), true, fullSteps)
+	r.mock.setStatus(supplyDepositAddr, intents.StatusSuccess, "exectx")
+	r.eng.pollOps(tCtx)
+	r.eng.pollOps(tCtx)
+	if got = r.op(t, op.ID); got.State != db.RheaStateWithdrawn || got.DrawnFromAccount != "" || len(got.Draws) != 0 {
+		t.Fatalf("full withdrawal: %s drawn %q draws %v", got.State, got.DrawnFromAccount, got.Draws)
+	}
+}
+
+// TestRheaStrandedDraws reduces the attributed records exactly across
+// repeated partial draws, ignores the part of a draw past the attributed
+// records, and lets a moved sweep settle whatever a record has left.
+func TestRheaStrandedDraws(t *testing.T) {
+	now := time.Now()
+	ops := []*RheaOp{
+		{ID: "a", Kind: db.RheaOpSupply, MCA: rheaTestMCA, TokenID: usdcTokenForTest, Stranded: "1000000", CreatedAt: now.Add(-2 * time.Hour)},
+		{ID: "b", Kind: db.RheaOpSupply, MCA: rheaTestMCA, TokenID: usdcTokenForTest, Stranded: "400000", CreatedAt: now.Add(-time.Hour)},
+		{ID: "other", Kind: db.RheaOpSupply, MCA: rheaTestMCA, TokenID: "other.token", Stranded: "5", CreatedAt: now.Add(-3 * time.Hour)},
+	}
+	attributed := func() string {
+		v, _ := attributedStranded(ops, rheaTestMCA, usdcTokenForTest)
+		return v.String()
+	}
+	draw := func(id, amount string) []db.RheaDraw {
+		t.Helper()
+		w := &RheaOp{ID: id, Kind: db.RheaOpWithdraw, MCA: rheaTestMCA, TokenID: usdcTokenForTest, DrawnFromAccount: amount}
+		d, _ := parseTokenAmount(amount)
+		w.Draws = strandedDraws(ops, w, d)
+		ops = append(ops, w)
+		return w.Draws
+	}
+	if d := draw("w1", "300000"); len(d) != 1 || d[0] != (db.RheaDraw{OpID: "a", Amount: "300000"}) {
+		t.Fatalf("first draw %+v", d)
+	}
+	if got := attributed(); got != "1100000" {
+		t.Fatalf("after 300000: %s", got)
+	}
+	if d := draw("w2", "800000"); len(d) != 2 || d[0] != (db.RheaDraw{OpID: "a", Amount: "700000"}) || d[1] != (db.RheaDraw{OpID: "b", Amount: "100000"}) {
+		t.Fatalf("second draw %+v", d)
+	}
+	if got := attributed(); got != "300000" {
+		t.Fatalf("after 1100000: %s", got)
+	}
+	// Past the attributed records the rest is recovered balance.
+	if d := draw("w3", "500000"); len(d) != 1 || d[0] != (db.RheaDraw{OpID: "b", Amount: "300000"}) {
+		t.Fatalf("third draw %+v", d)
+	}
+	if got := attributed(); got != "0" {
+		t.Fatalf("after exhausting the records: %s", got)
+	}
+	// A moved sweep covering a partly drawn record settles its remainder.
+	ops = ops[:3]
+	draw("w1", "300000")
+	ops = append(ops, &RheaOp{ID: "s", Kind: db.RheaOpSweep, Supplied: "700000", Covers: []string{"a"}})
+	if got := attributed(); got != "400000" {
+		t.Fatalf("after a sweep covering a: %s", got)
+	}
+}
+
+// forgedTimeChain reports a final block whose timestamp differs from the
+// one every endpoint gives for the same block hash.
+type forgedTimeChain struct {
+	*fakeRheaChain
+	timestamp time.Time
+}
+
+func (c *forgedTimeChain) FinalBlock(ctx context.Context) (*nearrpc.BlockHeader, error) {
+	b, err := c.fakeRheaChain.FinalBlock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cp := *b
+	cp.Timestamp = c.timestamp
+	return &cp, nil
+}
+
+// TestRheaNotExecutedTimeCorroborated keeps a withdrawal whose signature can
+// still execute out of NOT_EXECUTED when only the answering endpoint's
+// final block time is past the deadline, or when another endpoint gives the
+// block a different time.
+func TestRheaNotExecutedTimeCorroborated(t *testing.T) {
+	r, op := submittedWithdraw(t)
+	if !r.chain.block.Timestamp.Before(op.Relayer.Deadline) {
+		t.Fatal("fixture already expired")
+	}
+	r.eng.chain = &forgedTimeChain{fakeRheaChain: r.chain, timestamp: op.Relayer.Deadline.Add(rheaNotExecutedMargin + time.Second)}
+	r.eng.pollOps(tCtx)
+	if got := r.op(t, op.ID); got.State == db.RheaStateNotExecuted {
+		t.Fatalf("retired on one endpoint's block time: %s", got.Notes)
+	}
+
+	r, op = submittedWithdraw(t)
+	past := op.Relayer.Deadline.Add(rheaNotExecutedMargin + time.Second)
+	r.chain.block.Timestamp = past
+	r.eng.now = func() time.Time { return r.chain.block.Timestamp }
+	r.chain.allBlockTimes = []time.Time{op.Relayer.Deadline.Add(-time.Minute)}
+	r.eng.pollOps(tCtx)
+	if got := r.op(t, op.ID); got.State == db.RheaStateNotExecuted {
+		t.Fatalf("retired with an endpoint disagreeing on the block time: %s", got.Notes)
+	}
+	r.chain.allBlockTimes = []time.Time{past}
+	r.chain.block.Timestamp = past
+	r.eng.now = func() time.Time { return past.Add(rheaAttrMaxDelay) }
+	r.eng.pollOps(tCtx)
+	if got := r.op(t, op.ID); got.State != db.RheaStateNotExecuted {
+		t.Fatalf("not retired with every endpoint agreeing: %s (%s)", got.State, got.Notes)
+	}
+}
+
+// TestRheaRefundHashListOverBound never credits a refund from a reported
+// transaction list cut short at the bound, and marks nothing final.
+func TestRheaRefundHashListOverBound(t *testing.T) {
+	r, op := submittedWithdraw(t)
+	batchReports(r, "exectx")
+	r.chain.execTree("exectx", execArgs(t, op.Relayer.SignedRequest), true, fullSteps)
+	r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing)
+	r.eng.pollOps(tCtx)
+	r.chain.refundTree("refundtx", "1000000", "", true)
+	hs := []string{"refundtx"}
+	for i := 0; i < rheaMaxReportedHashes; i++ {
+		h := fmt.Sprintf("filler%d", i)
+		r.chain.synthTx(h, rheaVerifier, rheaVerifier, "execute_intents", []byte("{}"), true)
+		hs = append(hs, h)
+	}
+	hs = append(hs, "unreadable")
+	setRefunded(r, "1000000", hs...)
+	r.eng.pollOps(tCtx)
+	got := r.op(t, op.ID)
+	if got.State == db.RheaStateStranded || got.EvidenceFinal || !strings.Contains(got.Notes, "more than") {
+		t.Fatalf("over-bound list: %s final %t stranded %q (%s)", got.State, got.EvidenceFinal, got.Stranded, got.Notes)
 	}
 }

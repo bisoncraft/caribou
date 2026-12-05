@@ -5,23 +5,28 @@
 // submitted through RHEA's relayer, that pays the relayer fee out of the
 // plain supplied balance, withdraws the net amount, and transfers it to a
 // 1Click deposit address that pays the wallet. Execution is attributed only
-// to an exec carrying this operation's exact signature and business; the
-// 1Click leg then follows the shared leg rules (intents-leg.go).
+// to an exec carrying this operation's exact canonical business under a
+// signature that recovers to its identity; the 1Click leg then follows the
+// shared leg rules (intents-leg.go).
 
 package core
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bisoncraft/caribou/util/encode"
 	"github.com/bisoncraft/caribou/util/encrypt"
-	"github.com/bisoncraft/caribou/wallet/asset/near"
+	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 	"github.com/bisoncraft/caribou/wallet/db"
 	"github.com/bisoncraft/caribou/wallet/intents"
 	"github.com/bisoncraft/caribou/wallet/rhea"
@@ -88,13 +93,14 @@ type rheaWithdrawPlan struct {
 	eng          *rheaEngine
 	ieng         *intentsEngine
 	market       *rhea.Market
-	block        *near.BlockHeader
+	block        *nearrpc.BlockHeader
 	identity     rheaIdentity
 	mca          string
 	nonce        uint64
 	asset        *rhea.Asset
 	decimals     uint8
 	registerMCA  bool
+	nearAvail    *big.Int // the MCA's unlocked NEAR, yoctoNEAR
 	fee          *big.Int
 	feeCap       *big.Int
 	feeCapSource string
@@ -273,6 +279,18 @@ func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uin
 	if p.fee, err = rhea.RelayerFee(gasFee, nearValue, storage); err != nil {
 		return nil, err
 	}
+	// The business's storage deposits (0.00125 NEAR each) and its three
+	// one-yocto deposits (simple_withdraw, execute, ft_transfer) are paid
+	// from the MCA's own NEAR. The deposit the relayer attaches to exec is
+	// not counted: the signature does not bind it.
+	deposits, _ := new(big.Int).SetString(rhea.AttachDeposit(storage), 10)
+	deposits.Add(deposits, big.NewInt(3))
+	if p.nearAvail, err = eng.readUnlockedNEAR(ctx, p.mca, B); err != nil {
+		return nil, err
+	}
+	if p.nearAvail.Cmp(deposits) < 0 {
+		return nil, rheaFundNEAR(p.mca, p.nearAvail, deposits)
+	}
 
 	cat, err := ieng.freshCatalog(ctx)
 	if err != nil {
@@ -314,7 +332,16 @@ func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uin
 	if p.netMax.Sign() <= 0 {
 		return nil, fmt.Errorf("nothing is withdrawable from %s after the relayer fee of %s", p.market.Symbol, p.fee)
 	}
+	// One token unit of slack: a Burrow withdrawal of the whole supplied
+	// balance can deliver one unit less than requested (share rounding,
+	// observed on mainnet), and the exact transfer that follows would then
+	// draw on the MCA's plain balance or fail. The RHEA frontend leaves the
+	// same unit.
 	p.netMax = rhea.FromInternal(p.netMax, x)
+	p.netMax.Sub(p.netMax, big.NewInt(1))
+	if p.netMax.Sign() <= 0 {
+		return nil, fmt.Errorf("nothing is withdrawable from %s after the relayer fee of %s", p.market.Symbol, p.fee)
+	}
 	if amount == "" {
 		p.net = new(big.Int).Set(p.netMax)
 	} else if p.net, err = parseTokenAmount(amount); err != nil {
@@ -451,7 +478,8 @@ func (c *Core) withRheaKey(crypter encrypt.Crypter, id rheaIdentity, f func(*rhe
 	if err != nil {
 		return fmt.Errorf("app seed decryption error: %w", err)
 	}
-	evmSeed, _ := AssetSeedAndPass(rheaEVMSeedAssetID, appSeed)
+	evmSeed, evmPass := AssetSeedAndPass(rheaEVMSeedAssetID, appSeed)
+	encode.ClearBytes(evmPass)
 	encode.ClearBytes(appSeed)
 	defer encode.ClearBytes(evmSeed)
 	key, err := rhea.DeriveKey(id.Version, evmSeed)
@@ -466,16 +494,24 @@ func (c *Core) withRheaKey(crypter encrypt.Crypter, id rheaIdentity, f func(*rhe
 }
 
 // checkPendingBusiness refuses a business for an MCA that already has one
-// that may still be admitted. Checked when planning (the admission gate)
-// and again under opMtx immediately before the operation is persisted.
-func (e *rheaEngine) checkPendingBusiness(mca string) error {
-	active, err := e.db.ActiveRheaOps()
+// that may still be admitted, or whose nonce another operation already
+// used: a business signed for a nonce an earlier operation consumed can
+// never execute. Operations that are NOT_EXECUTED left their nonce unused.
+// Checked under opMtx immediately before the operation is persisted.
+func (e *rheaEngine) checkPendingBusiness(mca string, nonce uint64) error {
+	ops, err := e.db.RheaOps()
 	if err != nil {
 		return fmt.Errorf("error loading lending operations: %w", err)
 	}
-	for _, op := range active {
-		if op.MCA == mca && db.RheaPendingBusinessStates[op.State] {
+	for _, op := range ops {
+		if op.MCA != mca || op.Relayer == nil {
+			continue
+		}
+		if op.Dismissal == nil && db.RheaPendingBusinessStates[op.State] {
 			return fmt.Errorf("operation %s may still be admitted (%s)", op.ID, op.State)
+		}
+		if op.State != db.RheaStateNotExecuted && op.Relayer.Nonce >= nonce {
+			return fmt.Errorf("operation %s already used nonce %d; preview again", op.ID, op.Relayer.Nonce)
 		}
 	}
 	return nil
@@ -579,12 +615,17 @@ func (c *Core) RheaWithdrawExecute(pw []byte, tokenID string, destAssetID uint32
 	// operation write holds, so two concurrent withdrawals cannot both be
 	// persisted and submitted.
 	eng.opMtx.Lock()
-	if err := eng.checkPendingBusiness(p.mca); err != nil {
+	if err := eng.checkPendingBusiness(p.mca, p.nonce); err != nil {
 		eng.opMtx.Unlock()
 		return nil, err
 	}
+	// The submission is claimed before the SIGNED operation becomes visible
+	// to the poller, which would otherwise resubmit it during the first
+	// submission.
+	eng.claimSubmit(op.ID, true)
 	if err := eng.db.StoreRheaOp(op); err != nil {
 		eng.opMtx.Unlock()
+		eng.abandonSubmit(op.ID)
 		return nil, fmt.Errorf("error persisting lending operation: %w", err)
 	}
 	eng.opMtx.Unlock()
@@ -601,7 +642,11 @@ func (c *Core) RheaWithdrawExecute(pw []byte, tokenID string, destAssetID uint32
 // submit sends a persisted signed request to the relayer and records the
 // outcome: SUBMITTED with the batch ID, or SUBMIT_UNKNOWN with the error,
 // which is not evidence that nothing reached the chain.
+//
+// The caller holds the operation's submission claim (claimSubmit); submit
+// releases it.
 func (e *rheaEngine) submit(ctx context.Context, op *RheaOp, req *rhea.SignedRequest) *RheaOp {
+	defer e.releaseSubmit(op.ID)
 	batch, err := e.submitter.Submit(ctx, op.MCA, req)
 	updated, uerr := e.updateOp(op.ID, func(o *RheaOp) bool {
 		if !db.RheaPendingBusinessStates[o.State] {
@@ -609,7 +654,7 @@ func (e *rheaEngine) submit(ctx context.Context, op *RheaOp, req *rhea.SignedReq
 		}
 		if err != nil {
 			o.State = db.RheaStateSubmitUnknown
-			o.Relayer.RelayerError = err.Error()
+			o.Relayer.RelayerError = rhea.ErrorText(err.Error())
 			return true
 		}
 		o.State = db.RheaStateSubmitted
@@ -645,62 +690,144 @@ func (x *rheaOurExec) failed() bool {
 	return x.call.Outcome != nil && x.call.Outcome.Status.Kind == rhea.StatusFailure
 }
 
-// findOurExec reads a transaction and returns the exec on the operation's
-// MCA that carries its exact signature and business, and the nonces of the
-// admitted businesses the transaction executed on that MCA. A status that
-// describes another transaction than the one asked for is an error.
-func (e *rheaEngine) findOurExec(ctx context.Context, txHash string, op *RheaOp, sr *rhea.SignedRequest) (*rheaOurExec, []uint64, error) {
-	raw, err := e.chain.TxStatus(ctx, txHash, e.dep.Relayer, near.TxWaitNone)
+// rheaAdmitted is a business an exec transaction executed on an MCA: its
+// exec receipt succeeded, so it consumed its nonce.
+type rheaAdmitted struct {
+	txHash string
+	nonce  uint64
+	// business is the canonical encoding, nil when the business could not
+	// be canonicalized.
+	business []byte
+	signer   rhea.Identity // empty when the signature does not recover
+}
+
+// rheaExecScan is what one exec transaction shows about an operation's MCA.
+type rheaExecScan struct {
+	// ours is the exec carrying the operation's business, nil if none.
+	ours *rheaOurExec
+	// admitted are the businesses the transaction executed on the MCA.
+	admitted []*rheaAdmitted
+	// incomplete is nil when the receipt tree is final and fully reported.
+	incomplete error
+}
+
+// findOurExec reads a transaction and returns what it shows about the
+// operation's MCA: the exec carrying the operation's business, if any, and
+// every business it executed there. An exec is the operation's when its
+// business is canonically identical to the signed one and its signature,
+// in whatever encoding the relayer re-emitted it, recovers to the signing
+// identity. A status that describes another transaction than the one asked
+// for is an error.
+func (e *rheaEngine) findOurExec(ctx context.Context, txHash string, op *RheaOp, sr *rhea.SignedRequest) (*rheaExecScan, error) {
+	raw, err := e.chain.TxStatus(ctx, txHash, e.dep.Relayer, nearrpc.TxWaitNone)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	tree, err := rhea.DecodeTxTree(raw)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if tree.Hash != txHash {
-		return nil, nil, fmt.Errorf("status for %s describes %s", txHash, tree.Hash)
+		return nil, fmt.Errorf("status for %s describes %s", txHash, tree.Hash)
 	}
 	calls, err := tree.ExecCalls(e.dep)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	want, err := sr.Business.Canonical()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	var found *rheaOurExec
-	var nonces []uint64
+	scan := &rheaExecScan{}
+	if scan.incomplete = tree.Complete(); scan.incomplete == nil {
+		scan.incomplete = tree.EvidenceAvailable()
+	}
 	for _, c := range calls {
 		if c.MCA != op.MCA {
 			continue
 		}
+		got, cerr := c.Args.Business.Canonical()
+		signer, serr := c.Args.Business.EncodedSigner(c.Args.Signature)
+		if serr != nil {
+			signer = ""
+		}
 		if c.Outcome != nil && c.Outcome.Status.OK() {
 			if n, err := c.Args.Business.NonceValue(); err == nil {
-				nonces = append(nonces, n)
+				a := &rheaAdmitted{txHash: txHash, nonce: n, signer: signer}
+				if cerr == nil {
+					a.business = got
+				}
+				scan.admitted = append(scan.admitted, a)
 			}
 		}
-		if c.Args.Signature != sr.Signature {
+		if cerr != nil || !bytes.Equal(got, want) || c.Args.SignerWallet != sr.SignerWallet || signer != rhea.Identity(op.Identity) {
 			continue
 		}
-		got, err := c.Args.Business.Canonical()
-		if err != nil || string(got) != string(want) {
-			continue
+		if scan.ours != nil {
+			return nil, fmt.Errorf("transaction %s carries the business twice", txHash)
 		}
-		if found != nil {
-			return nil, nil, fmt.Errorf("transaction %s carries the business twice", txHash)
-		}
-		found = &rheaOurExec{txHash: txHash, tree: tree, call: c}
+		scan.ours = &rheaOurExec{txHash: txHash, tree: tree, call: c}
 	}
-	return found, nonces, nil
+	return scan, nil
+}
+
+// superseding returns a business the scan shows admitted at the operation's
+// nonce that is not the operation's business, provided the transaction is
+// final and fully reported. The nonce only rises, so the operation's
+// business can then never be admitted. A business that could not be
+// canonicalized proves nothing and is not returned.
+func (s *rheaExecScan) superseding(op *RheaOp, want []byte) *rheaAdmitted {
+	if s.incomplete != nil || (s.ours != nil && !s.ours.failed()) {
+		return nil
+	}
+	for _, a := range s.admitted {
+		if a.nonce == op.Relayer.Nonce && a.business != nil && !bytes.Equal(a.business, want) {
+			return a
+		}
+	}
+	return nil
+}
+
+// rheaSearch is the outcome of a relayer history search for an operation's
+// exec.
+type rheaSearch struct {
+	ours        *rheaOurExec
+	superseding *rheaAdmitted
+	// conclusive is set when the exec that consumed the operation's nonce
+	// was found and read final and fully reported, and every relayer
+	// transaction read before it was readable and final: the nonce is
+	// positively accounted for by an exec that is not the operation's.
+	// Reaching the end of the relayer history without that exec is not
+	// conclusive; the nonce may have been consumed outside the relayer
+	// (on_auth, for example) or by work the history does not index.
+	conclusive bool
 }
 
 // searchExec looks through the MCA's relayer history for an exec carrying
-// the operation's signed business. History is newest first, so the search
-// stops at an admitted exec older than the operation's nonce.
-func (e *rheaEngine) searchExec(ctx context.Context, op *RheaOp, sr *rhea.SignedRequest) (*rheaOurExec, error) {
+// the operation's signed business, or a different business admitted at its
+// nonce. History is newest first, so the search stops at an admitted exec
+// older than the operation's nonce. A relayer transaction that cannot be
+// read may be the one sought, so a search that finds nothing after a read
+// failure is an error, not an absence.
+func (e *rheaEngine) searchExec(ctx context.Context, op *RheaOp, sr *rhea.SignedRequest) (*rheaSearch, error) {
+	want, err := sr.Business.Canonical()
+	if err != nil {
+		return nil, err
+	}
 	seen := make(map[string]bool)
 	received := 0
+	var readErrs []string
+	// pending is set when a transaction read was not yet final or fully
+	// reported: it may still change, so the search cannot be conclusive.
+	// consumed is set once the exec admitted at the operation's nonce was
+	// read final and fully reported.
+	pending, consumed := false, false
+	finish := func(reachedNonce bool) (*rheaSearch, error) {
+		if len(readErrs) > 0 {
+			return nil, fmt.Errorf("%d relayer transactions could not be read (first: %s)", len(readErrs), readErrs[0])
+		}
+		return &rheaSearch{conclusive: reachedNonce && consumed && !pending}, nil
+	}
 	for page := 1; page <= rheaExecSearchRecords/rheaHistoryPageSize; page++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -715,7 +842,7 @@ func (e *rheaEngine) searchExec(ctx context.Context, op *RheaOp, sr *rhea.Signed
 		fresh := 0
 		for _, rec := range hp.Records {
 			if received++; received > rheaExecSearchRecords {
-				return nil, nil
+				return finish(false)
 			}
 			key := rheaHistoryKey(rec)
 			if seen[key] {
@@ -726,27 +853,46 @@ func (e *rheaEngine) searchExec(ctx context.Context, op *RheaOp, sr *rhea.Signed
 			if rec.Type != rhea.HistoryTypeRelayer {
 				continue
 			}
-			x, nonces, err := e.findOurExec(ctx, rec.RequestHash, op, sr)
+			scan, err := e.findOurExec(ctx, rec.RequestHash, op, sr)
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				readErrs = append(readErrs, fmt.Sprintf("%s: %v", rec.RequestHash, err))
 				continue
 			}
 			// A failed exec of the same business (an identical resubmission
 			// rejected after the original executed) was not admitted; keep
 			// looking for the admitted one.
-			if x != nil && !x.failed() {
-				return x, nil
+			if scan.ours != nil && !scan.ours.failed() {
+				return &rheaSearch{ours: scan.ours}, nil
 			}
-			for _, n := range nonces {
-				if n < op.Relayer.Nonce {
-					return nil, nil
+			if a := scan.superseding(op, want); a != nil {
+				return &rheaSearch{superseding: a, conclusive: true}, nil
+			}
+			if scan.incomplete != nil {
+				pending = true
+			} else {
+				for _, a := range scan.admitted {
+					if a.nonce == op.Relayer.Nonce {
+						consumed = true
+					}
+				}
+			}
+			for _, a := range scan.admitted {
+				if a.nonce < op.Relayer.Nonce {
+					return finish(true)
 				}
 			}
 		}
-		if len(hp.Records) == 0 || fresh == 0 || page >= hp.TotalPage {
-			return nil, nil
+		if len(hp.Records) == 0 || page >= hp.TotalPage {
+			return finish(true)
+		}
+		if fresh == 0 {
+			return finish(false)
 		}
 	}
-	return nil, nil
+	return finish(false)
 }
 
 // pollWithdraw advances a withdrawal or sweep: submission until an exec
@@ -758,30 +904,40 @@ func (e *rheaEngine) pollWithdraw(ctx context.Context, op *RheaOp) error {
 	}
 	switch op.State {
 	case db.RheaStateSigned, db.RheaStateSubmitted, db.RheaStateSubmitUnknown, db.RheaStateNonceConsumedUnattributed:
-		return e.resolveSubmission(ctx, op)
+		return e.backoffOnError(ctx, op, e.resolveSubmission(ctx, op))
 	}
 	if op.Kind == db.RheaOpSweep && op.State == db.RheaStateExecuted {
-		return e.reattributeSweep(ctx, op)
+		return e.backoffOnError(ctx, op, e.reattributeSweep(ctx, op))
 	}
 	if op.Leg == nil {
 		return fmt.Errorf("sweep into supply in state %s", op.State)
 	}
 	if op.State == intents.StatusRefunded {
-		return e.attributeWithdrawRefund(ctx, op)
+		return e.backoffOnError(ctx, op, e.attributeWithdrawRefund(ctx, op))
 	}
 	return e.pollWithdrawLeg(ctx, op)
 }
 
 // resolveSubmission determines what became of a signed withdrawal. An exec
 // carrying the exact signed business, found through the relayer's batch or
-// history and read from the chain, is attributed. Without one, the final
-// chain state decides: a consumed nonce with no attributable exec is
-// NONCE_CONSUMED_UNATTRIBUTED; an unconsumed nonce at a final block past the
-// deadline plus a margin is NOT_EXECUTED (flagged unconfirmed pending the
-// funded U5 check); before the deadline an unknown submission is resubmitted
-// identically, which cannot execute twice.
+// history and read from the chain, is attributed. A different business
+// admitted at the signed nonce, in a final and fully reported transaction,
+// supersedes it: NOT_EXECUTED. Otherwise the final chain state decides: a
+// consumed nonce with no attributable exec is NONCE_CONSUMED_UNATTRIBUTED;
+// an unconsumed nonce at a final block past the deadline plus a margin is
+// NOT_EXECUTED (flagged unconfirmed pending the funded U5 check); before the
+// deadline an unknown submission is resubmitted identically, which cannot
+// execute twice. A pass that ends inconclusive backs off, and the backoff is
+// checked before any network read.
 func (e *rheaEngine) resolveSubmission(ctx context.Context, op *RheaOp) error {
+	if !e.attributionDue(op.ID) {
+		return nil
+	}
 	sr, err := rhea.ParseSignedRequest(op.Relayer.SignedRequest)
+	if err != nil {
+		return fmt.Errorf("persisted signed request: %w", err)
+	}
+	want, err := sr.Business.Canonical()
 	if err != nil {
 		return fmt.Errorf("persisted signed request: %w", err)
 	}
@@ -808,7 +964,7 @@ func (e *rheaEngine) resolveSubmission(ctx context.Context, op *RheaOp) error {
 							return false
 						}
 						o.State = db.RheaStateSubmitUnknown
-						o.Relayer.RelayerError = msg
+						o.Relayer.RelayerError = rhea.ErrorText(msg)
 						return true
 					})
 				}
@@ -822,13 +978,16 @@ func (e *rheaEngine) resolveSubmission(ctx context.Context, op *RheaOp) error {
 		return nil
 	}
 	for _, h := range candidates {
-		x, _, err := e.findOurExec(ctx, h, op, sr)
+		scan, err := e.findOurExec(ctx, h, op, sr)
 		if err != nil {
 			e.log.Meter("exec:"+op.ID+h, 10*time.Minute).Warnf("Exec %s for withdrawal %s unreadable: %v", h, op.ID, err)
 			continue
 		}
-		if x != nil && !x.failed() {
-			return e.attributeExec(ctx, op, x)
+		if scan.ours != nil && !scan.ours.failed() {
+			return e.attributeExec(ctx, op, scan.ours)
+		}
+		if a := scan.superseding(op, want); a != nil {
+			return e.markSuperseded(op, a)
 		}
 	}
 
@@ -842,31 +1001,33 @@ func (e *rheaEngine) resolveSubmission(ctx context.Context, op *RheaOp) error {
 	}
 	switch {
 	case nonce > op.Relayer.Nonce:
-		// The history search backs off while it keeps finding nothing.
-		if op.State == db.RheaStateNonceConsumedUnattributed && !e.attributionDue(op.ID) {
-			return nil
-		}
-		x, err := e.searchExec(ctx, op, sr)
+		search, err := e.searchExec(ctx, op, sr)
 		if err != nil {
 			return err
 		}
-		if x != nil && !x.failed() {
-			e.clearAttributionBackoff(op.ID)
-			return e.attributeExec(ctx, op, x)
+		if search.ours != nil {
+			return e.attributeExec(ctx, op, search.ours)
 		}
-		e.deferAttribution(op.ID)
+		if search.superseding != nil {
+			return e.markSuperseded(op, search.superseding)
+		}
 		updated, err := e.updateOp(op.ID, func(o *RheaOp) bool {
-			if o.State == db.RheaStateNonceConsumedUnattributed || !resolvingSubmission(o) {
+			if !resolvingSubmission(o) {
+				return false
+			}
+			if o.State == db.RheaStateNonceConsumedUnattributed && o.EvidenceFinal == search.conclusive {
 				return false
 			}
 			o.State = db.RheaStateNonceConsumedUnattributed
-			o.Notes = fmt.Sprintf("nonce %d was consumed by an exec that does not carry this signature, or one not yet found", o.Relayer.Nonce)
+			o.EvidenceFinal = search.conclusive
+			o.Notes = fmt.Sprintf("nonce %d was consumed by an exec that does not carry this business, or one not yet found", o.Relayer.Nonce)
 			return true
 		})
 		if err != nil {
 			return err
 		}
-		if updated != nil {
+		e.deferAttribution(op.ID, fmt.Sprintf("nonce %d consumed, no attributable exec", op.Relayer.Nonce))
+		if updated != nil && op.State != db.RheaStateNonceConsumedUnattributed {
 			e.log.Warnf("Withdrawal %s: %s", updated.ID, updated.Notes)
 			e.notifyWithdraw(updated)
 		}
@@ -876,6 +1037,13 @@ func (e *rheaEngine) resolveSubmission(ctx context.Context, op *RheaOp) error {
 	}
 	// The nonce is unconsumed at the final block.
 	if block.Timestamp.After(op.Relayer.Deadline.Add(rheaNotExecutedMargin)) {
+		// NOT_EXECUTED is terminal and frees the nonce's funds for reuse,
+		// so one endpoint's view does not decide it: every endpoint must
+		// know the block and report the nonce unconsumed there.
+		if err := e.corroborateUnconsumed(ctx, op.MCA, block, op.Relayer.Nonce); err != nil {
+			e.deferAttribution(op.ID, err.Error())
+			return nil
+		}
 		updated, err := e.updateOp(op.ID, func(o *RheaOp) bool {
 			if !resolvingSubmission(o) || o.State == db.RheaStateNonceConsumedUnattributed {
 				return false
@@ -899,11 +1067,77 @@ func (e *rheaEngine) resolveSubmission(ctx context.Context, op *RheaOp) error {
 	}
 	resubmit := op.State == db.RheaStateSigned || op.State == db.RheaStateSubmitUnknown ||
 		(op.State == db.RheaStateSubmitted && batchDone && len(candidates) == 0)
-	if !resubmit || !e.resubmitDue(op.ID) {
+	if !resubmit || !e.claimSubmit(op.ID, false) {
 		return nil
 	}
 	e.log.Infof("Resubmitting withdrawal %s (identical signed request)", op.ID)
 	e.submit(ctx, op, sr)
+	return nil
+}
+
+// corroborateUnconsumed checks with every endpoint that the final block
+// has the height and time the decision used, and that the MCA's nonce at
+// it is still the signed nonce. An endpoint that does not know the block,
+// reports another height, time, or nonce, or cannot be read leaves the
+// outcome uncorroborated.
+func (e *rheaEngine) corroborateUnconsumed(ctx context.Context, mca string, block *nearrpc.BlockHeader, nonce uint64) error {
+	hdrs, err := e.chain.BlockByHashAll(ctx, block.Hash)
+	if err != nil {
+		return fmt.Errorf("final block %d not corroborated: %v", block.Height, err)
+	}
+	if len(hdrs) == 0 {
+		return fmt.Errorf("final block %d not corroborated: no endpoints", block.Height)
+	}
+	for _, h := range hdrs {
+		if h.Hash != block.Hash || h.Height != block.Height || !h.Timestamp.Equal(block.Timestamp) {
+			return fmt.Errorf("final block %d not corroborated: an endpoint reports block %s at height %d, time %s",
+				block.Height, h.Hash, h.Height, h.Timestamp.UTC().Format(time.RFC3339))
+		}
+	}
+	res, err := e.chain.CallFunctionAll(ctx, mca, "get_nonce", []byte("{}"), block.Hash)
+	if err != nil {
+		return fmt.Errorf("unconsumed nonce %d not corroborated: %v", nonce, err)
+	}
+	if len(res) == 0 {
+		return fmt.Errorf("unconsumed nonce %d not corroborated: no endpoints", nonce)
+	}
+	for _, r := range res {
+		var s string
+		if r.BlockHash != block.Hash || r.BlockHeight != block.Height || json.Unmarshal(r.Result, &s) != nil {
+			return fmt.Errorf("unconsumed nonce %d not corroborated: an endpoint answered for another block or unreadably", nonce)
+		}
+		if n, err := strconv.ParseUint(s, 10, 64); err != nil || n != nonce {
+			return fmt.Errorf("unconsumed nonce %d not corroborated: an endpoint reports nonce %s at block %d", nonce, s, block.Height)
+		}
+	}
+	return nil
+}
+
+// markSuperseded ends an operation whose signed nonce a different business
+// consumed, recording that exec and the business's hash.
+func (e *rheaEngine) markSuperseded(op *RheaOp, a *rheaAdmitted) error {
+	sum := sha256.Sum256(a.business)
+	bizHash := hex.EncodeToString(sum[:])
+	updated, err := e.updateOp(op.ID, func(o *RheaOp) bool {
+		if !resolvingSubmission(o) {
+			return false
+		}
+		o.State = db.RheaStateNotExecuted
+		o.Relayer.Unconfirmed = false
+		o.Relayer.SupersededBy = a.txHash
+		o.Relayer.SupersedingBusiness = bizHash
+		o.EvidenceFinal = false
+		o.Notes = fmt.Sprintf("nonce %d was consumed by a different business (SHA-256 %s) in exec %s; this business can never be admitted",
+			a.nonce, bizHash, a.txHash)
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if updated != nil {
+		e.log.Warnf("Withdrawal %s superseded: %s", updated.ID, updated.Notes)
+		e.notifyWithdraw(updated)
+	}
 	return nil
 }
 
@@ -913,16 +1147,43 @@ func resolvingSubmission(op *RheaOp) bool {
 	return db.RheaPendingBusinessStates[op.State] || op.State == db.RheaStateNonceConsumedUnattributed
 }
 
-// resubmitDue rate-limits identical resubmissions per operation.
-func (e *rheaEngine) resubmitDue(id string) bool {
+// claimSubmit claims the right to send an operation's signed request to the
+// relayer. Execute claims before the SIGNED operation is stored, and the
+// poller before every resubmission, so no two submissions of one operation
+// are ever in flight together. A claim fails while another is held and,
+// except for the first submission, within rheaResubmitInterval of the last
+// one.
+func (e *rheaEngine) claimSubmit(id string, first bool) bool {
 	e.attrMtx.Lock()
 	defer e.attrMtx.Unlock()
-	key := "resubmit:" + id
-	if next, ok := e.attrNext[key]; ok && e.now().Before(next) {
+	if e.submitting[id] {
 		return false
 	}
-	e.attrNext[key] = e.now().Add(rheaResubmitInterval)
+	if next, ok := e.attrNext[rheaResubmitKey(id)]; !first && ok && e.now().Before(next) {
+		return false
+	}
+	e.submitting[id] = true
 	return true
+}
+
+// releaseSubmit ends a submission claim and starts the resubmission
+// interval.
+func (e *rheaEngine) releaseSubmit(id string) {
+	e.attrMtx.Lock()
+	defer e.attrMtx.Unlock()
+	delete(e.submitting, id)
+	e.attrNext[rheaResubmitKey(id)] = e.now().Add(rheaResubmitInterval)
+}
+
+// abandonSubmit drops a claim for a submission that never happened.
+func (e *rheaEngine) abandonSubmit(id string) {
+	e.attrMtx.Lock()
+	defer e.attrMtx.Unlock()
+	delete(e.submitting, id)
+}
+
+func rheaResubmitKey(id string) string {
+	return "resubmit:" + id
 }
 
 // attributeExec records the outcome of an exec that carries the operation's
@@ -959,8 +1220,15 @@ func (e *rheaEngine) attributeExec(ctx context.Context, op *RheaOp, x *rheaOurEx
 			o.Notes = fmt.Sprintf("exec %s found; receipts pending: %v", x.txHash, complete)
 			return true
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		e.deferAttribution(op.ID, fmt.Sprintf("exec %s receipts pending: %v", x.txHash, complete))
+		return nil
 	}
+	// The exec is admitted, final, and fully reported: the business at its
+	// nonce is verified complete.
+	e.advanceCheckpointPast(op, op.Relayer.Nonce)
 	if op.Kind == db.RheaOpSweep {
 		return e.attributeSweepExec(ctx, op, x)
 	}
@@ -1017,13 +1285,36 @@ func (e *rheaEngine) attributeExec(ctx context.Context, op *RheaOp, x *rheaOurEx
 		notes = append(notes, fmt.Sprintf("Burrow recorded %s internal units withdrawn, transfers account for %s", succeeded, accounted))
 	}
 	left := new(big.Int).Sub(inMCA, sent)
+	var drawn *big.Int
 	if left.Sign() < 0 {
-		notes = append(notes, fmt.Sprintf("%s more was sent than withdrawn, from the account's own balance", new(big.Int).Neg(left)))
+		// The transfer drew on the MCA's plain balance: Burrow's
+		// withdrawal failed or delivered less. That much stayed supplied,
+		// and the plain balance it came from may be other operations'
+		// STRANDED tokens, which it uses up.
+		drawn = new(big.Int).Neg(left)
 		left.SetInt64(0)
+		notes = append(notes, fmt.Sprintf("%s more was sent than withdrawn, from the account's own balance; that much is still supplied", drawn))
 	}
+	if signed, err := parseTokenAmount(op.Amount); err == nil && sent.Sign() > 0 && sent.Cmp(signed) < 0 {
+		notes = append(notes, fmt.Sprintf("the signed amount was %s", op.Amount))
+	}
+	var drawErr error
 	updated, err := e.updateOp(op.ID, func(o *RheaOp) bool {
 		if !resolvingSubmission(o) {
 			return false
+		}
+		if drawn != nil {
+			// The draw is allocated under opMtx from the stored
+			// operations, in the same write that records it, so two
+			// withdrawals drawing on one record each see the other's
+			// share.
+			all, err := e.db.RheaOps()
+			if err != nil {
+				drawErr = fmt.Errorf("error loading lending operations: %w", err)
+				return false
+			}
+			o.DrawnFromAccount = drawn.String()
+			o.Draws = strandedDraws(all, o, drawn)
 		}
 		o.Relayer.TxHash = x.txHash
 		if feePaid {
@@ -1046,6 +1337,9 @@ func (e *rheaEngine) attributeExec(ctx context.Context, op *RheaOp, x *rheaOurEx
 	})
 	if err != nil {
 		return err
+	}
+	if drawErr != nil {
+		return drawErr
 	}
 	if updated != nil {
 		e.log.Infof("Withdrawal %s exec %s: %s (%s)", updated.ID, x.txHash, updated.State, updated.Notes)
@@ -1096,6 +1390,9 @@ func setWithdrawLeg(op *RheaOp, l *intentsLeg) {
 	switch l.State {
 	case intents.StatusSuccess:
 		op.State = db.RheaStateWithdrawn
+		if op.DrawnFromAccount != "" {
+			op.State = db.RheaStateWithdrawnFromAccount
+		}
 	case intents.StatusRefunded:
 		op.State = intents.StatusRefunded
 	case intents.StatusFailed:
@@ -1124,7 +1421,7 @@ func (e *rheaEngine) pollWithdrawLeg(ctx context.Context, op *RheaOp) error {
 	if err != nil {
 		return err
 	}
-	status, err := ieng.client.Status(ctx, op.Leg.DepositAddress)
+	status, err := e.legStatus(ctx, ieng, op)
 	if err != nil && !errors.Is(err, intents.ErrSwapNotFound) {
 		return err
 	}
@@ -1152,7 +1449,7 @@ func (e *rheaEngine) pollWithdrawLeg(ctx context.Context, op *RheaOp) error {
 		if updated != nil {
 			e.notifyWithdraw(updated)
 			switch updated.State {
-			case db.RheaStateWithdrawn:
+			case db.RheaStateWithdrawn, db.RheaStateWithdrawnFromAccount:
 				if e.c != nil {
 					e.c.updateAssetBalance(updated.WalletAssetID)
 				}
@@ -1200,39 +1497,42 @@ func (e *rheaEngine) pollWithdrawLeg(ctx context.Context, op *RheaOp) error {
 //
 // Until then the operation stays REFUNDED and active, retried with backoff.
 func (e *rheaEngine) attributeWithdrawRefund(ctx context.Context, op *RheaOp) error {
+	// The backoff is checked before any network read.
+	if !e.attributionDue(op.ID) {
+		return nil
+	}
 	ieng, err := e.oneClick()
 	if err != nil {
 		return err
 	}
-	status, err := ieng.client.Status(ctx, op.Leg.DepositAddress)
+	status, err := e.legStatus(ctx, ieng, op)
 	if err != nil {
 		return err
 	}
 	hashes := status.SwapDetails.NearTxHashes
 	if !sameStrings(hashes, op.Leg.NearTxHashes) {
-		e.clearAttributionBackoff(op.ID)
 		if updated, err := e.updateOp(op.ID, func(o *RheaOp) bool {
 			o.Leg.NearTxHashes = hashes
+			o.EvidenceFinal = false
 			return true
 		}); err == nil && updated != nil {
 			op = updated
 		}
 	}
-	if !e.attributionDue(op.ID) {
-		return nil
-	}
-	reason, amount := e.refundEvidence(ctx, op, hashes, status.SwapDetails.RefundedAmount)
+	reason, amount, final := e.refundEvidence(ctx, op, hashes, status.SwapDetails.RefundedAmount)
 	updated, err := e.updateOp(op.ID, func(o *RheaOp) bool {
 		if o.State != intents.StatusRefunded {
 			return false
 		}
 		if reason != "" {
-			if o.Notes == reason {
+			if o.Notes == reason && o.EvidenceFinal == final {
 				return false
 			}
 			o.Notes = reason
+			o.EvidenceFinal = final
 			return true
 		}
+		o.EvidenceFinal = false
 		o.State = db.RheaStateStranded
 		o.Refunds = append(o.Refunds, db.RheaRefund{Account: o.MCA, Amount: amount.String()})
 		o.Stranded = sumRefunds(o.Refunds, o.MCA).String()
@@ -1243,7 +1543,7 @@ func (e *rheaEngine) attributeWithdrawRefund(ctx context.Context, op *RheaOp) er
 		return err
 	}
 	if reason != "" {
-		e.deferAttribution(op.ID)
+		e.deferAttribution(op.ID, reason)
 	} else {
 		e.clearAttributionBackoff(op.ID)
 	}
@@ -1256,11 +1556,18 @@ func (e *rheaEngine) attributeWithdrawRefund(ctx context.Context, op *RheaOp) er
 
 // refundEvidence checks the refund evidence described at
 // attributeWithdrawRefund. It returns the refunded amount, or the reason
-// the refund cannot be attributed yet.
-func (e *rheaEngine) refundEvidence(ctx context.Context, op *RheaOp, hashes []string, refunded string) (string, *big.Int) {
+// the refund cannot be attributed yet and whether that reason rests on
+// final evidence: every reported transaction read, final, and fully
+// reported.
+func (e *rheaEngine) refundEvidence(ctx context.Context, op *RheaOp, hashes []string, refunded string) (string, *big.Int, bool) {
+	// A list over the bound was cut short by legStatus: its prefix is
+	// never credited, and nothing is read.
+	if len(hashes) > rheaMaxReportedHashes {
+		return fmt.Sprintf("1Click reported more than %d NEAR transactions; not read", rheaMaxReportedHashes), nil, false
+	}
 	amount, err := parseTokenAmount(refunded)
 	if err != nil || amount.Sign() == 0 {
-		return "1Click reported no refunded amount", nil
+		return "1Click reported no refunded amount", nil, false
 	}
 	type payout struct {
 		tree *rhea.TxTree
@@ -1274,26 +1581,26 @@ func (e *rheaEngine) refundEvidence(ctx context.Context, op *RheaOp, hashes []st
 			continue
 		}
 		seen[h] = true
-		raw, err := e.chain.TxStatus(ctx, h, rheaVerifier, near.TxWaitNone)
+		raw, err := e.chain.TxStatus(ctx, h, rheaVerifier, nearrpc.TxWaitNone)
 		if err != nil {
-			return fmt.Sprintf("reported NEAR transaction %s could not be read: %v", h, err), nil
+			return fmt.Sprintf("reported NEAR transaction %s could not be read: %v", h, err), nil, false
 		}
 		tree, err := rhea.DecodeTxTree(raw)
 		if err != nil {
-			return fmt.Sprintf("reported NEAR transaction %s is malformed: %v", h, err), nil
+			return fmt.Sprintf("reported NEAR transaction %s is malformed: %v", h, err), nil, false
 		}
 		if tree.Hash != h {
-			return fmt.Sprintf("the status for %s describes %s", h, tree.Hash), nil
+			return fmt.Sprintf("the status for %s describes %s", h, tree.Hash), nil, false
 		}
 		if err := tree.Complete(); err != nil {
-			return fmt.Sprintf("reported NEAR transaction %s is not final: %v", h, err), nil
+			return fmt.Sprintf("reported NEAR transaction %s is not final: %v", h, err), nil, false
 		}
 		if err := tree.EvidenceAvailable(); err != nil {
-			return fmt.Sprintf("reported NEAR transaction %s: %v", h, err), nil
+			return fmt.Sprintf("reported NEAR transaction %s: %v", h, err), nil, false
 		}
 		ws, err := tree.VerifierWithdrawals(rheaVerifier)
 		if err != nil {
-			return fmt.Sprintf("reported NEAR transaction %s: %v", h, err), nil
+			return fmt.Sprintf("reported NEAR transaction %s: %v", h, err), nil, false
 		}
 		for _, w := range ws {
 			if w.ReceiverID == op.MCA && w.Token == op.TokenID {
@@ -1304,21 +1611,21 @@ func (e *rheaEngine) refundEvidence(ctx context.Context, op *RheaOp, hashes []st
 	}
 	switch {
 	case len(payouts) == 0:
-		return "no reported NEAR transaction shows the refund paid to the account", nil
+		return "no reported NEAR transaction shows the refund paid to the account", nil, len(trees) > 0
 	case len(payouts) > 1:
-		return fmt.Sprintf("%d payouts to the account; the refund is ambiguous", len(payouts)), nil
+		return fmt.Sprintf("%d payouts to the account; the refund is ambiguous", len(payouts)), nil, true
 	}
 	p := payouts[0]
 	if p.w.Amount.Cmp(amount) != 0 {
-		return fmt.Sprintf("the payout of %s does not match the refunded %s", p.w.Amount, amount), nil
+		return fmt.Sprintf("the payout of %s does not match the refunded %s", p.w.Amount, amount), nil, true
 	}
 	if p.w.Msg != "" {
-		return "the refund was paid with a message, which runs the account's code; not attributed", nil
+		return "the refund was paid with a message, which runs the account's code; not attributed", nil, true
 	}
 	sub := p.tree.Subtree(p.w.ReceiptID)
 	xfers, err := p.tree.FTTransfers()
 	if err != nil {
-		return fmt.Sprintf("transfers unreadable: %v", err), nil
+		return fmt.Sprintf("transfers unreadable: %v", err), nil, false
 	}
 	in := 0
 	for _, t := range xfers {
@@ -1327,20 +1634,20 @@ func (e *rheaEngine) refundEvidence(ctx context.Context, op *RheaOp, hashes []st
 		}
 	}
 	if in != 1 {
-		return "the payout's transfer into the account is not in its receipts", nil
+		return "the payout's transfer into the account is not in its receipts", nil, true
 	}
 	for _, tree := range trees {
 		xs, err := tree.FTTransfers()
 		if err != nil {
-			return fmt.Sprintf("transfers unreadable: %v", err), nil
+			return fmt.Sprintf("transfers unreadable: %v", err), nil, false
 		}
 		for _, t := range xs {
 			if t.Token == op.TokenID && t.From == op.MCA {
-				return fmt.Sprintf("the refund moved on from the account (%s to %s)", t.Amount, t.To), nil
+				return fmt.Sprintf("the refund moved on from the account (%s to %s)", t.Amount, t.To), nil, true
 			}
 		}
 	}
-	return "", amount
+	return "", amount, false
 }
 
 func (e *rheaEngine) notifyWithdraw(op *RheaOp) {
@@ -1352,6 +1659,8 @@ func (e *rheaEngine) notifyWithdraw(op *RheaOp) {
 	switch op.State {
 	case db.RheaStateWithdrawn:
 		subject, severity = "Withdrawn", db.Success
+	case db.RheaStateWithdrawnFromAccount:
+		subject, severity = "Withdrawn, partly from the account balance", db.WarningLevel
 	case db.RheaStateSupplied:
 		subject, severity = "Supplied", db.Success
 	case db.RheaStatePartial:

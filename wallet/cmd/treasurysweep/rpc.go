@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/bisoncraft/caribou/util"
-	"github.com/bisoncraft/caribou/wallet/asset/near"
+	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 	"github.com/bisoncraft/caribou/wallet/intents"
 )
 
@@ -30,7 +30,7 @@ func endpoints(override string) []string {
 	if override != "" {
 		return []string{override}
 	}
-	return near.DefaultRPCEndpoints[util.Mainnet]
+	return nearrpc.DefaultRPCEndpoints[util.Mainnet]
 }
 
 // viewCall invokes a read-only method on the verifier contract, trying

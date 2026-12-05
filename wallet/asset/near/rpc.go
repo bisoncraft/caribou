@@ -10,344 +10,44 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math/big"
-	"net/http"
-	"strings"
-	"sync"
-	"time"
 
 	"github.com/bisoncraft/caribou/util"
-	"github.com/bisoncraft/caribou/util/dexnet"
+	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 )
 
-const (
-	// rpcRequestTimeout bounds a single request to a single endpoint. Kept
-	// short so a dead provider delays failover by seconds, not the full
-	// former 30-second client timeout.
-	rpcRequestTimeout = 10 * time.Second
-	// corroborationSweepTimeout bounds a whole noEndpointServes sweep across
-	// every configured endpoint, not each endpoint individually -- without
-	// it, a sweep over several endpoints that each take close to
-	// rpcRequestTimeout to answer (a slow but live node, not a dead one)
-	// could run for the better part of a minute. This runs on the
-	// tipPoller goroutine, so an unbounded sweep also delays tip updates
-	// and pending-tx reconciliation.
-	corroborationSweepTimeout = 5 * time.Second
-	// endpointCooldown is how long an endpoint sits out after a transport
-	// or server failure before it is retried.
-	endpointCooldown = time.Minute
-)
-
-// rpcEndpoint tracks the health of a single RPC provider URL.
-type rpcEndpoint struct {
-	url     string
-	downTil time.Time
-}
-
-// rpcClient is a minimal NEAR JSON-RPC client with ranked-endpoint failover.
-// Requests go to the most recently successful endpoint first; endpoints that
-// fail at the transport or HTTP layer are placed in a cooldown and skipped
-// while any alternative is available.
+// rpcClient is the wallet's NEAR RPC client: the nearrpc failover client
+// plus the wallet's own request helpers.
 type rpcClient struct {
-	httpClient *http.Client
-	log        util.Logger
-
-	mtx       sync.Mutex
-	endpoints []*rpcEndpoint
-	active    int
+	*nearrpc.Client
 }
 
 func newRPCClient(endpoints []string, torProxy string, log util.Logger) (*rpcClient, error) {
-	if len(endpoints) == 0 {
-		return nil, fmt.Errorf("no RPC endpoints provided")
-	}
-
-	// torproxy: dialer is replaced with the SOCKS5 dialer when a proxy is set
-	transport := &http.Transport{
-		MaxIdleConns:       2,
-		IdleConnTimeout:    90 * time.Second,
-		DisableCompression: true,
-	}
-
-	// Nil without a proxy, so the transport dials directly.
-	transport.DialContext = dexnet.ProxyDialContext(torProxy)
-
-	eps := make([]*rpcEndpoint, len(endpoints))
-	for i, u := range endpoints {
-		eps[i] = &rpcEndpoint{url: u}
-	}
-
-	return &rpcClient{
-		endpoints: eps,
-		// torproxy: uses the transport above, proxied when configured
-		httpClient: &http.Client{
-			Transport: transport,
-			Timeout:   rpcRequestTimeout,
-		},
-		log: log,
-	}, nil
-}
-
-// rpcRequestID is the JSON-RPC request id sent with every call. NEAR
-// echoes it back unused; it is a fixed client identifier.
-const rpcRequestID = "caribou"
-
-type jsonRPCRequest struct {
-	JSONRPC string      `json:"jsonrpc"`
-	ID      string      `json:"id"`
-	Method  string      `json:"method"`
-	Params  interface{} `json:"params"`
-}
-
-type jsonRPCResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      string          `json:"id"`
-	Result  json.RawMessage `json:"result"`
-	Error   *rpcError       `json:"error"`
-}
-
-type rpcError struct {
-	Name    string          `json:"name"`
-	Cause   *rpcErrorCause  `json:"cause"`
-	Code    int             `json:"code"`
-	Message string          `json:"message"`
-	Data    json.RawMessage `json:"data"`
-}
-
-type rpcErrorCause struct {
-	Name string `json:"name"`
-}
-
-func (e *rpcError) Error() string {
-	return fmt.Sprintf("NEAR RPC error %d: %s: %s", e.Code, e.Message, string(e.Data))
-}
-
-// jsonRPCMethodNotFound is the standard JSON-RPC code for an unsupported
-// method. Some public providers proxy only a subset of the NEAR API, so this
-// is treated as an endpoint problem, not an authoritative response.
-const jsonRPCMethodNotFound = -32601
-
-// rpcResponseSizeLimit caps how much of an RPC response body is read. The
-// largest legitimate response is a chunk, well under 1 MiB in practice;
-// the cap keeps a broken or hostile public endpoint from ballooning memory
-// while leaving generous headroom.
-const rpcResponseSizeLimit = 1 << 22 // 4 MiB
-
-// doRequest posts the request body to a single endpoint. endpointBad reports
-// whether a failure should be attributed to the endpoint (failover candidate)
-// rather than being an authoritative server-side response.
-func (c *rpcClient) doRequest(ctx context.Context, url string, body []byte) (_ json.RawMessage, endpointBad bool, _ error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	c, err := nearrpc.NewClient(endpoints, torProxy, log)
 	if err != nil {
-		return nil, true, fmt.Errorf("error creating RPC request: %w", err)
+		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, true, fmt.Errorf("error posting RPC request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	// Read one byte past the cap so truncation is distinguishable from a
-	// response that is exactly the cap.
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, rpcResponseSizeLimit+1))
-	if err != nil {
-		return nil, true, fmt.Errorf("error reading response: %w", err)
-	}
-	if len(respBody) > rpcResponseSizeLimit {
-		return nil, true, fmt.Errorf("response exceeds the %d-byte limit", rpcResponseSizeLimit)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, true, fmt.Errorf("HTTP status %d: %s", resp.StatusCode, string(respBody))
-	}
-
-	var rpcResp jsonRPCResponse
-	if err := json.Unmarshal(respBody, &rpcResp); err != nil {
-		return nil, true, fmt.Errorf("error decoding response: %w", err)
-	}
-
-	if rpcResp.Error != nil {
-		// A JSON-RPC error is an authoritative answer (e.g. UNKNOWN_ACCOUNT),
-		// except when the provider simply doesn't serve the method.
-		return nil, rpcResp.Error.Code == jsonRPCMethodNotFound, rpcResp.Error
-	}
-
-	return rpcResp.Result, false, nil
+	return &rpcClient{c}, nil
 }
 
-func (c *rpcClient) call(ctx context.Context, method string, params interface{}) (json.RawMessage, error) {
-	reqBody := jsonRPCRequest{
-		JSONRPC: "2.0",
-		ID:      rpcRequestID,
-		Method:  method,
-		Params:  params,
-	}
-
-	body, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling request: %w", err)
-	}
-
-	// Build the try order: endpoints not in cooldown first (starting from the
-	// active one), then cooling endpoints as a fallback. Each endpoint is
-	// tried at most once, so a mix of one cooling and one transiently-failing
-	// endpoint still reaches the cooling one — which may have recovered, since
-	// the cooldown is not a proof of unavailability.
-	c.mtx.Lock()
-	start := c.active
-	n := len(c.endpoints)
-	now := time.Now()
-	order := make([]int, 0, n)
-	var cooling []int
-	for i := 0; i < n; i++ {
-		idx := (start + i) % n
-		if c.endpoints[idx].downTil.After(now) {
-			cooling = append(cooling, idx)
-		} else {
-			order = append(order, idx)
-		}
-	}
-	order = append(order, cooling...)
-	c.mtx.Unlock()
-
-	var lastErr error
-	for _, idx := range order {
-		c.mtx.Lock()
-		ep := c.endpoints[idx]
-		c.mtx.Unlock()
-
-		result, endpointBad, err := c.doRequest(ctx, ep.url, body)
-		if err == nil {
-			c.mtx.Lock()
-			ep.downTil = time.Time{}
-			c.active = idx
-			c.mtx.Unlock()
-			return result, nil
-		}
-		// A cancelled or expired context is the caller's verdict, not the
-		// endpoint's: bail without failing over or poisoning cooldowns.
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if !endpointBad {
-			return nil, err
-		}
-		lastErr = err
-		c.mtx.Lock()
-		ep.downTil = time.Now().Add(endpointCooldown)
-		c.mtx.Unlock()
-		c.log.Warnf("NEAR RPC endpoint %s failed (%s): %v", ep.url, method, err)
-	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no NEAR RPC endpoints available")
-	}
-	return nil, fmt.Errorf("all NEAR RPC endpoints failed: %w", lastErr)
+func (c *rpcClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	return c.Call(ctx, method, params)
 }
 
-// noEndpointServes reports whether every configured endpoint was actually
-// reached and every one of them agrees the request produces no result. It
-// is used to corroborate a negative (UNKNOWN_BLOCK, UNKNOWN_TRANSACTION)
-// that is about to be acted on irreversibly: a height treated as skipped is
-// never scanned again, and a transaction treated as unknown is eventually
-// written off as dead. Any endpoint that returns a result contradicts the
-// negative, so the sweep stops there. An endpoint that fails transport-wise
-// (timeout, connection refused, rate-limited), or that the sweep doesn't
-// reach before corroborationSweepTimeout elapses, is evidence for nothing
-// -- it might just as easily have contradicted the negative had it answered
-// in time -- so it makes the whole sweep inconclusive rather than silently
-// counting as agreement; a single-endpoint configuration where that one
-// endpoint answers promptly behaves exactly as before. Cooldowns are
-// ignored and every endpoint is asked, including the one that already
-// answered: re-asking it costs one request and cannot manufacture a
-// contradiction.
-func (c *rpcClient) noEndpointServes(ctx context.Context, method string, params interface{}) bool {
-	reqBody := jsonRPCRequest{
-		JSONRPC: "2.0",
-		ID:      rpcRequestID,
-		Method:  method,
-		Params:  params,
-	}
-	body, err := json.Marshal(reqBody)
-	if err != nil {
-		return true
-	}
-
-	c.mtx.Lock()
-	eps := make([]*rpcEndpoint, len(c.endpoints))
-	copy(eps, c.endpoints)
-	c.mtx.Unlock()
-
-	sweepCtx, cancel := context.WithTimeout(ctx, corroborationSweepTimeout)
-	defer cancel()
-
-	for _, ep := range eps {
-		_, endpointBad, err := c.doRequest(sweepCtx, ep.url, body)
-		if err == nil {
-			return false
-		}
-		if endpointBad || sweepCtx.Err() != nil {
-			// This endpoint's opinion is unknown, not negative -- either it
-			// could have contradicted the original negative had it been
-			// reachable, or the sweep ran out of time before reaching it --
-			// so the sweep cannot conclude anything.
-			return false
-		}
-	}
-	return true
-}
-
-// callEach sends the request to every configured endpoint, ignoring
-// cooldowns, and returns each endpoint's result in configuration order. Any
-// endpoint that fails to answer, or answers with an error, fails the whole
-// call: callers use it to corroborate a negative, where one endpoint's
-// silence is evidence for nothing.
-func (c *rpcClient) callEach(ctx context.Context, method string, params interface{}) ([]json.RawMessage, error) {
-	body, err := json.Marshal(jsonRPCRequest{
-		JSONRPC: "2.0",
-		ID:      rpcRequestID,
-		Method:  method,
-		Params:  params,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling request: %w", err)
-	}
-	c.mtx.Lock()
-	eps := make([]*rpcEndpoint, len(c.endpoints))
-	copy(eps, c.endpoints)
-	c.mtx.Unlock()
-	results := make([]json.RawMessage, 0, len(eps))
-	for _, ep := range eps {
-		res, _, err := c.doRequest(ctx, ep.url, body)
-		if err != nil {
-			return nil, fmt.Errorf("endpoint %s: %w", ep.url, err)
-		}
-		results = append(results, res)
-	}
-	return results, nil
-}
-
-// blockUnservedEverywhere reports whether every configured endpoint fails to
-// serve a block query at height, corroborating a single endpoint's
-// UNKNOWN_BLOCK on that same query before it is trusted as proof the height
-// was skipped.
 func (c *rpcClient) blockUnservedEverywhere(ctx context.Context, height uint64) bool {
-	return c.noEndpointServes(ctx, "block", map[string]interface{}{
-		"block_id": height,
-	})
+	return c.BlockUnservedEverywhere(ctx, height)
 }
 
-// txUnknownEverywhere reports whether every configured endpoint fails to
-// find txHash, corroborating a single endpoint's UNKNOWN_TRANSACTION before
-// it is trusted as proof the transaction never executed.
 func (c *rpcClient) txUnknownEverywhere(ctx context.Context, txHash, senderID string) bool {
-	return c.noEndpointServes(ctx, "tx", map[string]interface{}{
-		"tx_hash":           txHash,
-		"sender_account_id": senderID,
-		"wait_until":        "NONE",
-	})
+	return c.TxUnknownEverywhere(ctx, txHash, senderID)
 }
+
+type (
+	rpcError      = nearrpc.Error
+	rpcErrorCause = nearrpc.ErrorCause
+)
+
+const jsonRPCMethodNotFound = nearrpc.MethodNotFound
 
 // accountInfo holds the response from a view_account query.
 type accountInfo struct {
@@ -659,30 +359,14 @@ func (r *txResult) feeDrops() uint64 {
 // send time. If the wait window elapses first, the error satisfies
 // isTimeoutError and the transaction may still complete.
 func (c *rpcClient) sendTx(ctx context.Context, signedTxBase64 string) (*txResult, error) {
-	body, err := json.Marshal(jsonRPCRequest{
-		JSONRPC: "2.0",
-		ID:      rpcRequestID,
-		Method:  "send_tx",
-		Params: map[string]interface{}{
-			"signed_tx_base64": signedTxBase64,
-			"wait_until":       "EXECUTED_OPTIMISTIC",
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling send_tx request: %w", err)
-	}
-
 	// A broadcast is sent to a single endpoint and never failed over. Once
 	// the request has left the client, a transport failure (timeout, reset)
 	// cannot be distinguished from an accepted-but-slow transaction, so
-	// re-sending to another endpoint could double-broadcast. The active
-	// endpoint is the last one to answer a query (e.g. the access-key lookup
-	// that precedes every send), so it is the best single choice.
-	c.mtx.Lock()
-	ep := c.endpoints[c.active]
-	c.mtx.Unlock()
-
-	raw, endpointBad, err := c.doRequest(ctx, ep.url, body)
+	// re-sending to another endpoint could double-broadcast.
+	raw, endpointBad, err := c.CallActive(ctx, "send_tx", map[string]any{
+		"signed_tx_base64": signedTxBase64,
+		"wait_until":       "EXECUTED_OPTIMISTIC",
+	})
 	if err != nil {
 		// Transport-level failure, or the server's own TIMEOUT_ERROR: the node
 		// may or may not have accepted the transaction. Report as ambiguous so
@@ -750,15 +434,9 @@ func (c *rpcClient) gasPrice(ctx context.Context) (*big.Int, error) {
 var errBroadcastAmbiguous = errors.New("broadcast outcome unknown")
 
 // isRPCCause reports whether err is an rpcError whose cause name matches
-// name -- NEAR's way of distinguishing a specific, well-known failure from
-// an opaque server error. errors.As is used so the classification survives
-// error wrapping.
+// name.
 func isRPCCause(err error, name string) bool {
-	var rpcErr *rpcError
-	if !errors.As(err, &rpcErr) {
-		return false
-	}
-	return rpcErr.Cause != nil && rpcErr.Cause.Name == name
+	return nearrpc.IsCause(err, name)
 }
 
 // isGarbageCollectedBlock checks if an RPC error indicates the requested
@@ -766,22 +444,14 @@ func isRPCCause(err error, name string) bool {
 // garbage-collection horizon (~5 epochs), distinct from isUnknownBlock's
 // "no block was ever produced here".
 func isGarbageCollectedBlock(err error) bool {
-	return isRPCCause(err, "GARBAGE_COLLECTED_BLOCK")
+	return nearrpc.IsGarbageCollectedBlock(err)
 }
 
 // isTimeoutError reports whether an error is the RPC server's indication
 // that a transaction did not reach the requested execution level within the
-// wait window. The transaction remains in flight and may still complete.
-// errors.As is used so the classification survives error wrapping.
+// wait window.
 func isTimeoutError(err error) bool {
-	var rpcErr *rpcError
-	if !errors.As(err, &rpcErr) {
-		return false
-	}
-	if rpcErr.Name == "TIMEOUT_ERROR" || strings.Contains(rpcErr.Message, "Timeout") {
-		return true
-	}
-	return rpcErr.Cause != nil && rpcErr.Cause.Name == "TIMEOUT_ERROR"
+	return nearrpc.IsTimeout(err)
 }
 
 // isInvalidNonce reports whether an error is a transaction rejection for a

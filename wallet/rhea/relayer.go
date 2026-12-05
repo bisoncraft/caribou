@@ -14,7 +14,10 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/bisoncraft/caribou/util"
 	"github.com/bisoncraft/caribou/util/dexnet"
@@ -26,6 +29,34 @@ const relayerRequestTimeout = 30 * time.Second
 // relayerResponseLimit caps how much of a relayer response is read. The
 // largest legitimate response is a history page, a few KiB per record.
 const relayerResponseLimit = 1 << 22 // 4 MiB
+
+// ErrorTextLimit caps relayer error text kept in an error or persisted on
+// an operation, in bytes.
+const ErrorTextLimit = 512
+
+// ErrorText makes relayer-supplied error text safe to log, persist, and
+// display: invalid UTF-8 is replaced, line breaks and other control
+// characters become spaces, and the text is cut at ErrorTextLimit bytes on
+// a character boundary, marked with an ellipsis.
+func ErrorText(s string) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if len(s) <= ErrorTextLimit {
+		return s
+	}
+	const ellipsis = "…"
+	cut := ErrorTextLimit - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + ellipsis
+}
 
 // RelayerClient is a client for RHEA's relayer API. The relayer is a
 // centralized service used only to submit signed businesses and to read
@@ -79,7 +110,7 @@ func (c *RelayerClient) do(ctx context.Context, method, path string, body, out a
 		return fmt.Errorf("%s response exceeds the %d-byte limit", path, relayerResponseLimit)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("HTTP status %d from %s: %s", resp.StatusCode, path, string(respBody))
+		return fmt.Errorf("HTTP status %d from %s: %s", resp.StatusCode, path, ErrorText(string(respBody)))
 	}
 	if err := json.Unmarshal(respBody, out); err != nil {
 		return fmt.Errorf("error decoding %s response: %w", path, err)
@@ -140,14 +171,16 @@ func (c *RelayerClient) Config(ctx context.Context) (*LendingConfig, error) {
 }
 
 // RelayerError is a non-success reply from the relayer. It is not evidence
-// that the request was not forwarded to the chain.
+// that the request was not forwarded to the chain. Msg holds the relayer's
+// text passed through ErrorText when constructed, and Error passes it
+// through again, so no error string carries the raw text.
 type RelayerError struct {
 	Code int
 	Msg  string
 }
 
 func (e *RelayerError) Error() string {
-	return fmt.Sprintf("relayer error %d: %s", e.Code, e.Msg)
+	return fmt.Sprintf("relayer error %d: %s", e.Code, ErrorText(e.Msg))
 }
 
 // Submit sends a signed business to the relayer for execution on mcaID and
@@ -180,7 +213,7 @@ func (c *RelayerClient) Submit(ctx context.Context, mcaID string, req *SignedReq
 		return "", errors.New("relayer reply lacks a code")
 	}
 	if *resp.Code != 0 {
-		return "", &RelayerError{Code: *resp.Code, Msg: resp.Msg}
+		return "", &RelayerError{Code: *resp.Code, Msg: ErrorText(resp.Msg)}
 	}
 	if resp.Data == "" {
 		return "", errors.New("relayer reply lacks a batch ID")

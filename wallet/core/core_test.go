@@ -149,6 +149,7 @@ func (tdb *TDB) StoreRheaOp(op *db.RheaOp) error {
 		tdb.rheaOps = make(map[string]*db.RheaOp)
 	}
 	tdb.rheaOps[op.ID] = copyRheaOp(op)
+	tdb.rheaOps[op.ID].RetryAt = nil
 	return nil
 }
 

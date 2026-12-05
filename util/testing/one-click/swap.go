@@ -52,6 +52,7 @@ type swapState struct {
 	depositTxHint string // txid from POST /v0/deposit/submit
 	depositTx     string // txid actually reported in status
 	nearTxHashes  []string
+	intentHashes  []string
 	originTxs     []string
 	destTxs       []string
 	realizedOut   string
@@ -262,8 +263,10 @@ func (sw *swapState) refund(reason string) {
 		// A refund on NEAR is a verifier payout to the refund address,
 		// reported among the swap's NEAR transactions.
 		txid = sw.server.rhea.payout(sw.rheaToken(sw.origin), sw.refundTo, refundAmt, "", sw.depositAddress)
+		ih := sw.server.rhea.intentHash(txid)
 		sw.mtx.Lock()
 		sw.nearTxHashes = append(sw.nearTxHashes, txid)
+		sw.intentHashes = append(sw.intentHashes, ih)
 		sw.mtx.Unlock()
 	} else {
 		txid, err = send(sw.originDrv, sw.origin, sw.refundTo, refundAmt)
@@ -294,8 +297,10 @@ func (sw *swapState) payout() {
 		// Delivered into the RHEA world, with the customRecipientMsg for
 		// an account manager or MCA recipient.
 		txid := sw.server.rhea.payout(sw.rheaToken(sw.dest), sw.recipient, sw.amountOut, sw.customMsg, sw.depositAddress)
+		ih := sw.server.rhea.intentHash(txid)
 		sw.mtx.Lock()
 		sw.nearTxHashes = append(sw.nearTxHashes, txid)
+		sw.intentHashes = append(sw.intentHashes, ih)
 		sw.destTxs = append(sw.destTxs, txid)
 		sw.realizedOut = sw.amountOut.String()
 		sw.mtx.Unlock()
@@ -336,7 +341,7 @@ func (sw *swapState) statusResponse() map[string]any {
 		"refundedAmount":           sw.refunded,
 		"refundReason":             sw.refundReason,
 		"refundFee":                sw.refundFee.String(),
-		"intentHashes":             []string{},
+		"intentHashes":             append([]string{}, sw.intentHashes...),
 		"nearTxHashes":             sw.nearTxHashes,
 		"originChainTxHashes":      sw.originTxs,
 		"destinationChainTxHashes": sw.destTxs,

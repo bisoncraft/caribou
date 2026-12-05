@@ -24,13 +24,22 @@ collateral. Mainnet, plus a simulated deployment for simnet (see Simnet).
 Markets are an allowlist in `wallet/rhea/config.go` (USDC, USDT, wNEAR,
 ZEC), each with the 1Click asset that means the token held on NEAR.
 
+A business carries no chain or deployment binding. One signed under
+another deployment with the same seed (simnet, or a test configuration) is
+a valid mainnet signature for the same MCA name and nonce. A sweep's
+`GasPayment` needs no receiver, so such a business would pay its fee to
+whoever executed it on mainnet, even though its later requests would fail
+there. Those signatures only reach the local mock, so the binding is not
+added; running simnet with a seed that also controls a mainnet MCA is the
+case to avoid.
+
 ## Packages
 
 | Package | Role |
 | --- | --- |
 | `wallet/rhea` | Protocol layer: identity, canonical business encoding, builders and validator, recipient messages, typed views at named blocks, receipt-tree decoding and extractors, relayer client |
 | `wallet/asset/eth/evmkey` | EVM key derivation shared with the EVM wallets |
-| `wallet/asset/near` | `ViewClient`: views at a block, final block, `EXPERIMENTAL_tx_status` with archival fallback, cross-endpoint corroboration |
+| `wallet/asset/near/nearrpc` | `ViewClient`: views at a block, final block, `EXPERIMENTAL_tx_status` with archival fallback, cross-endpoint corroboration. The package registers no asset, so core's import of it does not register NEAR or `usdc.near` |
 | `wallet/intents` | 1Click client; `CustomRecipientMsg` and `NoAppFee` quote fields |
 | `wallet/db` | `RheaOp` and `RheaAccount` records |
 | `wallet/core` | Engine (`rhea.go`), supply (`rhea-supply.go`), withdrawal (`rhea-withdraw.go`), sweep (`rhea-sweep.go`), and the 1Click leg rules shared with swaps (`intents-leg.go`) |
@@ -42,9 +51,10 @@ All routes are under the authenticated API group.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /rhea/markets` | Market parameters and rates |
-| `GET /rhea/account` | Discovery status, positions, plain balances, admission state; with no account, each market's creation fee |
+| `GET /rhea/markets` | Market parameters and rates; a market whose state cannot be read carries the reason as `unavailable` (see USD rates for how it differs from `supplyUnavailable`) |
+| `GET /rhea/account` | Discovery status, positions, plain balances, the MCA's unlocked NEAR (`unlockedNEAR`), admission state; with no account, each market's creation fee. A position whose market or balance cannot be read carries the reason as `unavailable`, with its token amounts empty, never zero |
 | `GET /rhea/ops` | Every lending operation, newest first |
+| `POST /rhea/ops/dismiss` | Dismiss an unresolved operation whose evidence is final (see Dismissal) |
 | `POST /rhea/supply/preview`, `/execute` | Supply from a wallet asset, creating the MCA when needed |
 | `POST /rhea/withdraw/preview`, `/execute` | Withdraw supplied tokens to a wallet asset |
 | `POST /rhea/sweep/preview`, `/execute` | Move an MCA plain balance into supply or to a wallet asset |
@@ -60,13 +70,16 @@ USD values come from Caribou's ticker rates, the same map the wallet
 exposes as its ticker rates. Each market names its ticker (`FiatTicker`):
 `USDC`, `USDT`, `NEAR` for wNEAR, and `ZEC`, the same in every deployment.
 A ticker's rate averages the fresh fiat rates of every registered asset in
-its ticker group (USDC on Ethereum, Polygon, NEAR, and so on), and an
-asset's rate is fresh while some source has updated it within the hour.
-Rate sources fetch only registered assets, so a ticker is priced only
-while some asset of its group is registered on the network. On simnet
-`usdc.near` is not registered, and USDC is priced through the group's
-other members. No ZEC asset is registered, so ZEC has no rate until one
-is.
+its ticker group, and an asset's rate is fresh while some source has
+updated it within the hour. Rate sources fetch only registered assets, so
+a ticker is priced only while some asset of its group is registered on the
+network. Lending registers no asset itself. The NEAR asset and `usdc.near`
+are registered only by a build that includes the NEAR wallet, and
+`importall` does not. Without them, USDC is priced through the group's
+other members (USDC on Ethereum, Polygon, and so on), and there is no NEAR
+rate: wNEAR supplies are unavailable, and the sweep and wNEAR withdrawal
+caps use the 1Click catalog price. No ZEC asset is registered, so ZEC has
+no rate until one is.
 
 A supply requires a current rate for the market token. Without one,
 preview and execute refuse with `no current USD rate for <symbol>;
@@ -77,6 +90,13 @@ and the positions in `GET /rhea/account` mark a market without a rate with
 `supplyUnavailable` and that reason rather than hiding it, and its
 creation fee line carries the same reason as `unavailable`, in place of an
 amount. `supplyUnavailable` speaks only to supplies.
+
+The two markers on markets and positions mean different things.
+`unavailable` means the entry's chain data was not read at the view's
+block: its amounts are empty and its flags (`canDeposit`, `canWithdraw`)
+are not readings, so `unavailable` overrides any zero or false value they
+show. `supplyUnavailable` means only that the market token's USD rate is
+missing, on an entry whose chain data was read and is current.
 
 Withdrawals and sweeps need no rate. Their 2 USD relayer fee cap is priced
 at the fee token's ticker rate when one is current (the market token for a
@@ -143,11 +163,85 @@ worth a few cents. The preview carries the minimum as `creationMinimum`
 named. Execute re-checks the minimum against the committed quote at the
 current rate before anything is persisted or sent.
 
+Token-side amounts (delivery, floor, creation fee and minimum) use the
+decimals of the token contract's `ft_metadata` at the read block. A swap
+catalog that lists the market token with other decimals is refused before
+a quote.
+
 Outcomes come from the receipt trees of the delivery transactions 1Click
 reports: Burrow `deposit` events and `ft_resolve_transfer` amounts for our
 MCA. `SUPPLIED`, `PARTIAL` (the rest refunded into the MCA), `STRANDED`
 (refunded into the MCA), or `DELIVERY_UNRESOLVED` (evidence incomplete or
 a refund outside the MCA), which stays active and is retried.
+
+A delivery is credited to a supply only when all of these hold:
+
+- it is the verifier's `ft_withdraw` to the recipient with the operation's
+  message, in a transaction 1Click reported for the swap;
+- that event's `intent_hash` is on the `intentHashes` list 1Click reported
+  with the transaction list (a missing or other hash leaves the operation
+  unresolved, and so does any other delivery with the same recipient and
+  message whose hash is not on the list);
+- the amount is at least the accepted floor (`minDelivered`);
+- no other operation already claims the transaction or the intent.
+
+The two lists are stored and replaced together (`nearTxHashes`,
+`intentHashes`): a change to either, a change to empty included, replaces
+both and voids every proof established on the old pair, so an old intent
+list never authorizes a new transaction list. Each list is deduplicated,
+and one longer than eight entries is not read. A status whose
+`quoteResponse` names another deposit address, asset, input amount,
+recipient, or recipient message than the committed quote is rejected.
+The credited delivery is recorded on the operation (`creditedTx`,
+`creditedIntent`) under the operation lock in the same write as the
+attribution, so of two operations offered the same delivery the first
+attributed is credited and the other stays unresolved, whichever order
+they are polled in.
+
+The binding rests on 1Click's report. A status for one of the wallet's
+supplies that copies both lists of another supply with the same recipient
+and message (two supplies to one MCA) credits that delivery to whichever
+operation is attributed first; the claim keeps it from being counted
+twice, but not from being recorded on the wrong operation. Receipts cannot
+tell the two apart, since the swap's deposit address does not appear on
+NEAR.
+
+A creating supply compares the account manager's fee events with the
+previewed creation fee; fees above it are noted on the operation and
+raised once as a warning notification. They do not change the outcome,
+which is read from what reached Burrow.
+
+A `REFUNDED` status reported with NEAR transactions is attributed before
+it is adopted, whatever state the leg was in: a refund may follow a
+delivery the recipient kept. The operation ends `REFUNDED` only on
+positive, bound evidence for the current transaction list: the delivery
+located and returned to the verifier in full (`verifierRefunded`).
+Transactions that show no delivery prove nothing about one that is
+missing, so the operation then stays `DELIVERY_UNRESOLVED`, its evidence
+not final, and a creation supply keeps holding the creation guard. A
+`REFUNDED` status with no transactions is adopted as before. The
+`received` mark (the recipient kept tokens) is recomputed from the current
+lists like the refund proof, and a list change clears both.
+
+Only one creation supply per identity may be unresolved at a time, so a
+second creation cannot race the first to the AM. A creation supply in
+`DELIVERY_UNRESOLVED` stops holding that guard, and stops blocking sweeps
+of its token, once it carries a no-account proof (`noAccountProof`):
+
+- 1Click reports a list of NEAR transactions, every one is read final and
+  fully reported, and exactly one carries the operation's message;
+- that delivery created no MCA;
+- the quote deadline has passed;
+- a final block above every block of the delivery transaction exists at
+  which every configured RPC endpoint reports no MCA for the identity.
+
+Any read failure, or one endpoint reporting an account, leaves the guard
+in place. A change in the reported transaction list voids the proof, a
+change to an empty list included, and a proof is established only from a
+list read from 1Click in the same pass, never from a stored one. The
+residual risk is a delivery 1Click starts after reporting the list, past
+its own deadline; the proof cannot rule that out, and a later creation
+would then race it.
 
 ### Withdrawal
 
@@ -157,6 +251,17 @@ amount in internal units; the fee leaves supply through `simple_withdraw`),
 then, after two blocks, registration of and
 `ft_transfer` to a committed 1Click deposit address that pays the wallet.
 The quote's refund address is the MCA.
+
+The largest withdrawal offered is one token unit below the plain supplied
+balance net of the fee: Burrow's conversion from shares to tokens can
+leave a withdrawal of the full balance one unit short, which the
+`ft_transfer` of the full amount would then take from the MCA's plain
+balance.
+
+The MCA pays the business's storage deposits (0.00125 NEAR each: two
+when the MCA registers with the token, otherwise one) from its unlocked
+NEAR, and a withdrawal is refused, naming the MCA to fund, when that
+balance is below the deposits plus 3 yoctoNEAR of `ft_transfer` deposits.
 
 ### Sweep
 
@@ -182,20 +287,48 @@ balance read at the final block.
 
 The MCA must cover the fee and the business's attached deposits from its
 unlocked NEAR (balance less storage staking), without counting the deposit
-the relayer attaches to `exec`, which the signature does not bind. MCAs
-are created with about 0.1 NEAR and a sweep costs about 0.002 NEAR.
+the relayer attaches to `exec`, which the signature does not bind. A
+refusal names the MCA and the NEAR it needs. MCAs are created with about
+0.1 NEAR and a sweep costs about 0.002 NEAR.
+
+The signed request's `attach_deposit`, which the relayer attaches to
+`exec`, is 0.00125 NEAR per storage deposit the business pays: two for a
+withdrawal that registers the MCA, one for any other withdrawal or a sweep
+out, and none for a sweep into supply. The RHEA frontend sends 2.5e21 for
+a registering withdrawal.
 
 ### States
 
 | Kind | Path |
 | --- | --- |
 | Supply | 1Click leg states, `DELIVERED`, then `SUPPLIED`, `PARTIAL`, `STRANDED`, or `DELIVERY_UNRESOLVED` |
-| Withdrawal, sweep out | `SIGNED`, `SUBMITTED` or `SUBMIT_UNKNOWN`, then `DELIVERING` (1Click leg) to `WITHDRAWN`, or `REFUNDED` to `STRANDED`; a sweep out is `EXECUTED` while its evidence is unresolved |
+| Withdrawal, sweep out | `SIGNED`, `SUBMITTED` or `SUBMIT_UNKNOWN`, then `DELIVERING` (1Click leg) to `WITHDRAWN` (or `WITHDRAWN_FROM_ACCOUNT` when part of the transfer came from the MCA's plain balance), or `REFUNDED` to `STRANDED`; a sweep out is `EXECUTED` while its evidence is unresolved |
 | Sweep into supply | `SIGNED`, `SUBMITTED` or `SUBMIT_UNKNOWN`, then `SUPPLIED`, `PARTIAL`, or `EXEC_FAILED`; `EXECUTED` while the exec's evidence is missing or contradictory |
-| Any relayer business | `NOT_EXECUTED` (nonce unconsumed past the deadline), `EXEC_FAILED` (nothing reached the deposit address), `NONCE_CONSUMED_UNATTRIBUTED` (nonce consumed, no exec carrying the signature found) |
+| Any relayer business | `NOT_EXECUTED` (nonce unconsumed past the deadline, or consumed by a different business), `EXEC_FAILED` (nothing reached the deposit address), `NONCE_CONSUMED_UNATTRIBUTED` (nonce consumed, no exec carrying the business found) |
 
 A refunded withdrawal or sweep leg is not terminal: the refund returns to
 the MCA and must be attributed first.
+
+`evidenceFinal` marks an unresolved operation (`DELIVERY_UNRESOLVED`,
+`NONCE_CONSUMED_UNATTRIBUTED`, `EXECUTED`, `REFUNDED`) whose state rests on
+evidence that rereading cannot change: every transaction involved was read
+final and fully reported. For `NONCE_CONSUMED_UNATTRIBUTED` that includes
+the exec that consumed the operation's nonce: reaching the end of the
+relayer history without it is not final, since the nonce may have been
+consumed outside the relayer or by work the history does not index.
+
+### Dismissal
+
+`POST /rhea/ops/dismiss` (core `RheaDismissOp`) ends an unresolved
+operation whose evidence is final. A creation supply also needs its
+no-account proof. Dismissal moves no funds and changes no amounts,
+refunds, or notes: the operation leaves the active set, stops polling,
+releases any guard it held, and records the time and a note
+(`dismissal`). Dismissing a dismissed operation returns it unchanged. The
+check and the write happen under the operation lock, and every later
+update of a dismissed operation is refused, so a poll that read the
+operation before the dismissal cannot overwrite it or make it active
+again.
 
 ## Evidence rules
 
@@ -211,19 +344,64 @@ evidence:
 - every transaction 1Click reports must be established before a refund is
   attributed; one unreadable hash keeps the operation unresolved;
 - negative conclusions about discovery are corroborated across RPC
-  endpoints, since responses are unauthenticated.
+  endpoints, since responses are unauthenticated;
+- the Burrow amounts that enter available liquidity
+  (`margin_pending_debt`, `reserved`, `prot_fee`) must be present in a
+  market's view: a missing one fails the read rather than counting as
+  zero.
 
 ### Relayer submission
 
-The signed request is persisted before any network call. A lost reply is
+The signed request is persisted before any network call. A business is
+refused while another on the MCA may still be admitted, and when another
+operation on the MCA, other than a `NOT_EXECUTED` one, already used its
+nonce. A lost reply is
 `SUBMIT_UNKNOWN`: before the deadline the identical request is resubmitted
-at most once a minute (it cannot execute twice); after the deadline plus
+at most once a minute (it cannot execute twice). Relayer error text, in
+errors and on the operation (`relayerError`), is made printable (invalid
+UTF-8 replaced, line breaks and control characters turned to spaces) and
+cut to 512 bytes. After the deadline plus
 two minutes at a final block, an unconsumed nonce is `NOT_EXECUTED`,
-flagged unconfirmed until U5 is checked. An exec counts as ours only when
-its arguments carry the persisted signature and the exact canonical
-business. A failed exec of the same business (an identical resubmission
-rejected after the original executed) is skipped in favor of the admitted
-one.
+flagged unconfirmed until U5 is checked. Since `NOT_EXECUTED` is terminal,
+every configured RPC endpoint must give that final block the same hash,
+height, and timestamp, and report the signed nonce unconsumed at it; a
+disagreement, an unknown block, or an unreachable endpoint defers the
+conclusion to a later pass. One endpoint's block time alone never retires
+a signature that can still execute. Execute claims the submission
+before the `SIGNED` operation is stored, and the poller claims it before
+every resubmission, so two submissions of one operation are never in
+flight together.
+
+An exec counts as the operation's when its business is canonically
+identical to the signed one and its signature recovers to the signing
+identity. Recovery accepts the encodings a relayer may re-emit: a `0x`
+prefix, either hex case, a raw 0/1 recovery byte, and the high-s form of
+the same signature. A failed exec of the same business (an identical
+resubmission rejected after the original executed) is skipped in favor of
+the admitted one.
+
+A different business admitted at the operation's nonce, in a transaction
+read final and fully reported, means the signed business can never be
+admitted: the operation is `NOT_EXECUTED`, with the superseding exec
+(`supersededBy`) and the SHA-256 of its canonical business
+(`supersedingBusiness`). A business that cannot be canonicalized proves
+nothing. When the nonce is consumed and no exec is attributable, the
+history search decides between `NONCE_CONSUMED_UNATTRIBUTED` with final
+evidence and without it; a relayer transaction in the history that cannot
+be read is an error, never an absence.
+
+Unresolved operations back off: the delay doubles from 30 seconds to two
+hours and covers every network read of the retry (relayer batch status,
+1Click status, history, and transactions), so an operation that never
+resolves costs a few reads every two hours. A failed pass (an endpoint
+error, for example) backs off the same way; a business that may still be
+admitted backs off at most a minute, so its submission is followed
+promptly once the failure clears. A state change restarts the delay. An
+operation that is backing off shows the time of its next attempt as
+`retryAt` in `GET /rhea/ops` and the account view; it is computed when
+read and never stored. Each new delay is logged once with the operation,
+the delay, and the reason, at debug level, or as a warning when the
+reason is an error.
 
 ### Withdrawal attribution
 
@@ -233,6 +411,20 @@ else failed), the fee (credited only with Burrow's `withdraw_succeeded`
 for the MCA in the subtree), and transfers from Burrow into the MCA less
 what was sent, recorded as `STRANDED`. Burrow's events must account for
 everything transferred; a discrepancy is noted on the operation.
+
+When more was sent than Burrow moved into the MCA (its withdrawal failed
+or delivered less), the difference came from the MCA's plain balance and
+stayed supplied. The operation records it (`drawnFromAccount`) and ends
+`WITHDRAWN_FROM_ACCOUNT` instead of `WITHDRAWN` when the leg succeeds.
+That plain balance may have been other operations' `STRANDED` tokens: the
+draw is allocated (`draws`) to the records of the same MCA and token,
+oldest first, taking what remains of each, part of the last one included,
+and the amounts allocated stop counting as funds in the account. Repeated
+draws reduce a record exactly. The allocation is made from the stored
+operations under the operation lock, in the same write that records the
+draw. Any part of a draw past the attributed records was recovered
+balance, which no record names. A moved sweep covering a partly drawn
+record settles what is left of it.
 
 ### Sweep attribution
 
@@ -253,8 +445,10 @@ amount, exactly one verifier payout (`dip4` `ft_withdraw`) of the token to
 the MCA for that amount was made with no message (so no MCA code ran on
 receipt), the NEP-141 transfer for it is in the payout's subtree, and no
 transfer of the token out of the MCA appears in any reported transaction.
-The payout shape for a NEAR-origin deposit is assumed, not yet observed;
-a different shape leaves the refund unattributed, which fails closed.
+A reported list longer than eight transactions is not read, and no
+prefix of it is credited. The payout shape for a NEAR-origin deposit is
+assumed, not yet observed; a different shape leaves the refund
+unattributed, which fails closed.
 
 ## Admission gate
 
@@ -276,7 +470,24 @@ Every relayer business (withdrawal, sweep) requires all of:
    balance).
 
 A gap in the nonce chain (a nonce consumed outside the relayer) leaves
-admission unresolved.
+admission unresolved. When every unverified nonce belongs to a local
+operation, the reason names those operations as the last ones awaiting
+verification instead. Once a local operation's exec at the checkpoint
+nonce is read admitted, final, and complete, the checkpoint moves past
+it; it never moves across a gap, so execs completing out of order wait
+for the walk.
+
+The walk bounds the relayer-submitted records it reads from the chain
+(2,000, one transaction status each) separately from the records of every
+type (10,000) and the pages (200), whatever page count the relayer
+reports. It stops early only when every needed nonce has final, complete
+evidence and an exec below the checkpoint has been seen; a walk from zero
+reads the whole history. An exec of a business signed by one of this
+wallet's identities that matches no local operation (same MCA, nonce, and
+canonical business) is recorded on the account record and shown on the
+account view (`foreignExecs`, at most 16): it indicates another
+installation on the same seed or a restored database. It does not close
+the gate.
 
 ## Fees
 
@@ -326,7 +537,7 @@ If a business can run through such an entry point, it consumes a nonce in
 a transaction that is not a relayer `exec`. Signed requests are public
 once submitted (the relayer's batch endpoint returns them without
 authentication). Such an execution runs exactly the signed business, but
-attribution finds no relayer exec carrying the signature, so the
+attribution finds no relayer exec carrying the business, so the
 operation stays `NONCE_CONSUMED_UNATTRIBUTED`, and the nonce walk finds a
 gap and holds admission unresolved. Both fail closed, at the cost of
 liveness: withdrawals and sweeps stay blocked until the execution is

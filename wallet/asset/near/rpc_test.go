@@ -17,9 +17,26 @@ import (
 	"time"
 
 	"github.com/bisoncraft/caribou/util"
+	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 )
 
 var testLogger = util.StdOutLogger("NEARTEST", util.LevelError)
+
+// jsonRPCRequest and jsonRPCResponse are the JSON-RPC wire shapes the fake
+// servers decode and encode.
+type jsonRPCRequest struct {
+	JSONRPC string `json:"jsonrpc"`
+	ID      string `json:"id"`
+	Method  string `json:"method"`
+	Params  any    `json:"params"`
+}
+
+type jsonRPCResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      string          `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *rpcError       `json:"error"`
+}
 
 // fakeRPCServer is a scriptable NEAR JSON-RPC server for driving the client
 // and wallet without a network.
@@ -155,7 +172,7 @@ func TestRPCFailover(t *testing.T) {
 func TestRPCOversizedResponse(t *testing.T) {
 	huge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(make([]byte, rpcResponseSizeLimit+1))
+		_, _ = w.Write(make([]byte, nearrpc.ResponseSizeLimit+1))
 	}))
 	t.Cleanup(huge.Close)
 	good := newFakeRPCServer(t)
@@ -631,7 +648,7 @@ func TestEstimateSendTxFee(t *testing.T) {
 
 func TestRPCEndpointsSetting(t *testing.T) {
 	w := &NearWallet{net: util.Mainnet, settings: map[string]string{}}
-	if eps := w.rpcEndpoints(); len(eps) != len(DefaultRPCEndpoints[util.Mainnet]) {
+	if eps := w.rpcEndpoints(); len(eps) != len(nearrpc.DefaultRPCEndpoints[util.Mainnet]) {
 		t.Fatalf("expected default endpoints, got %v", eps)
 	}
 	w.settings["rpcprovider"] = " https://a.example , https://b.example ,"

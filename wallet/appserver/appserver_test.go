@@ -73,6 +73,7 @@ type TCore struct {
 	rheaWithdrawPreview  *core.RheaWithdrawPreview
 	rheaSweepPreview     *core.RheaSweepPreview
 	rheaOps              []*core.RheaOp
+	rheaDismissed        []string
 	rheaErr              error
 	rheaPreviewCalls     int
 	rheaExecuteCalls     int
@@ -381,6 +382,14 @@ func (c *TCore) RheaAccount(context.Context) (*core.RheaAccountView, error) {
 
 func (c *TCore) RheaOps() ([]*core.RheaOp, error) {
 	return c.rheaOps, c.rheaErr
+}
+
+func (c *TCore) RheaDismissOp(id string) (*core.RheaOp, error) {
+	c.rheaDismissed = append(c.rheaDismissed, id)
+	if c.rheaErr != nil {
+		return nil, c.rheaErr
+	}
+	return &core.RheaOp{ID: id, Dismissal: &db.RheaDismissal{Note: "dismissed"}}, nil
 }
 
 func (c *TCore) RheaSupplyPreview(context.Context, uint32, string, uint64) (*core.RheaSupplyPreview, error) {

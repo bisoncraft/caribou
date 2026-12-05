@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -248,20 +249,21 @@ func TestAttributeCollateralDelivery(t *testing.T) {
 // Catalog prices are deliberately unlike the rig's fiat rates, which are
 // the only USD source for fee lines and the creation minimum.
 type oneClickMock struct {
-	t          *testing.T
-	srv        *httptest.Server
-	pub        ed25519.PublicKey
-	priv       ed25519.PrivateKey
-	mtx        sync.Mutex
-	out        string
-	minOut     string
-	lastReq    map[string]json.RawMessage
-	quotes     int
-	statuses   map[string]string
-	submitted  int
-	usdcPrice  float64
-	wnearPrice float64
-	zecNear    bool
+	t           *testing.T
+	srv         *httptest.Server
+	pub         ed25519.PublicKey
+	priv        ed25519.PrivateKey
+	mtx         sync.Mutex
+	out         string
+	minOut      string
+	lastReq     map[string]json.RawMessage
+	quotes      int
+	statuses    map[string]string
+	statusReads int
+	submitted   int
+	usdcPrice   float64
+	wnearPrice  float64
+	zecNear     bool
 }
 
 func newOneClickMock(t *testing.T) *oneClickMock {
@@ -315,6 +317,7 @@ func (m *oneClickMock) handle(w http.ResponseWriter, r *http.Request) {
 			"quoteRequest": json.RawMessage(body), "quote": json.RawMessage(rawQuote),
 		})
 	case "/v0/status":
+		m.statusReads++
 		st, ok := m.statuses[r.URL.Query().Get("depositAddress")]
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
@@ -345,11 +348,31 @@ func (m *oneClickMock) setQuote(out, minOut string) {
 	m.out, m.minOut = out, minOut
 }
 
+// Intent hashes of the ft_withdraw events in the captured deliveries
+// tx-create-supply-1aqcDa8Y and tx-supply-existing-Ey4MNC5d.
+const (
+	createIntentHash   = "Fu7wvsVdXHpwsVytQNqBRRroQgoJHso2sw2nUyoyXjjT"
+	existingIntentHash = "58LfFEnGUjNU84Ku67Evbu1AS4RbWNZkP36LxVLNbpsv"
+)
+
+// setStatus sets a status reporting nearTxs. A status with transactions
+// reports the captured deliveries' intent hashes; setStatusIntents reports
+// a chosen list.
 func (m *oneClickMock) setStatus(addr, status string, nearTxs ...string) {
+	var ihs []string
+	if len(nearTxs) > 0 {
+		ihs = []string{createIntentHash, existingIntentHash}
+	}
+	m.setStatusIntents(addr, status, ihs, nearTxs...)
+}
+
+func (m *oneClickMock) setStatusIntents(addr, status string, intentHashes []string, nearTxs ...string) {
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
 	hashes, _ := json.Marshal(nearTxs)
-	m.statuses[addr] = fmt.Sprintf(`{"status":%q,"updatedAt":"x","swapDetails":{"nearTxHashes":%s}}`, status, hashes)
+	ihs, _ := json.Marshal(intentHashes)
+	m.statuses[addr] = fmt.Sprintf(`{"status":%q,"updatedAt":"x","swapDetails":{"nearTxHashes":%s,"intentHashes":%s}}`,
+		status, hashes, ihs)
 }
 
 func (m *oneClickMock) requestField(field string) string {
@@ -367,6 +390,13 @@ type copyCrypter struct{ tCrypter }
 
 func (c *copyCrypter) Decrypt(b []byte) ([]byte, error) {
 	return append([]byte(nil), b...), c.decryptErr
+}
+
+// elapse moves the engine's clock forward by d, past attribution backoffs
+// and resubmission intervals.
+func (r *supplyRig) elapse(d time.Duration) {
+	prev := r.eng.now
+	r.eng.now = func() time.Time { return prev().Add(d) }
 }
 
 type supplyRig struct {
@@ -959,7 +989,7 @@ func TestRheaAttributeOp(t *testing.T) {
 		AccountManager: rhea.Mainnet.AccountManager, CreatedAt: time.Now(),
 		Leg: &db.RheaLeg{
 			DepositAddress: supplyDepositAddr, Recipient: rhea.Mainnet.AccountManager, Status: intents.StatusSuccess,
-			CustomRecipientMsg: createTreeMsg(t, raw), NearTxHashes: []string{"deposittx", createTxHash},
+			CustomRecipientMsg: createTreeMsg(t, raw), NearTxHashes: []string{"deposittx", createTxHash}, IntentHashes: []string{createIntentHash},
 			// The operation's own deposit is reported too; its role is
 			// known, so it is not read.
 			DepositTxID: "deposittx",
@@ -1141,6 +1171,8 @@ func TestRheaSupplyUnresolvedReconciles(t *testing.T) {
 		t.Fatalf("verifier refund before the report: %+v (%s)", got, got.Notes)
 	}
 	r.mock.setStatus(supplyDepositAddr, intents.StatusRefunded, createTxHash, "unknownhash")
+	// The attribution backoff covers the status read too.
+	r.elapse(rheaAttrMaxDelay)
 	if err := r.eng.pollSupply(tCtx, state(r)); err != nil {
 		t.Fatal(err)
 	}
@@ -1192,8 +1224,16 @@ func TestRheaSupplyUnresolvedReconciles(t *testing.T) {
 	if r.chain.txCalls != 0 {
 		t.Fatalf("attribution retried during backoff: %d lookups", r.chain.txCalls)
 	}
-	// A corrected list restarts it at once and the delivery resolves.
+	// The backoff covers the 1Click status read too, so a corrected list is
+	// read at the next attempt, and the delivery resolves.
 	r.mock.setStatus(supplyDepositAddr, intents.StatusSuccess, createTxHash)
+	if err := r.eng.pollSupply(tCtx, state(r)); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(r); got.State != db.RheaStateDeliveryUnresolved {
+		t.Fatalf("status read during backoff: %+v", got)
+	}
+	r.elapse(rheaAttrMaxDelay)
 	if err := r.eng.pollSupply(tCtx, state(r)); err != nil {
 		t.Fatal(err)
 	}
@@ -1203,7 +1243,7 @@ func TestRheaSupplyUnresolvedReconciles(t *testing.T) {
 
 	// The backoff doubles and is capped.
 	for range 10 {
-		r.eng.deferAttribution("x")
+		r.eng.deferAttribution("x", "test")
 	}
 	if d := r.eng.attrDelay["x"]; d != rheaAttrMaxDelay {
 		t.Fatalf("backoff %s", d)
@@ -1232,7 +1272,7 @@ func TestRheaAttributeOpSelection(t *testing.T) {
 			AccountManager: rhea.Mainnet.AccountManager, CreatedAt: time.Now(),
 			Leg: &db.RheaLeg{
 				DepositAddress: supplyDepositAddr, Recipient: rhea.Mainnet.AccountManager, Status: intents.StatusSuccess,
-				CustomRecipientMsg: msg, NearTxHashes: hashes,
+				CustomRecipientMsg: msg, NearTxHashes: hashes, IntentHashes: []string{createIntentHash},
 			},
 		}
 		if err := r.rig.db.StoreRheaOp(op); err != nil {
@@ -1244,7 +1284,7 @@ func TestRheaAttributeOpSelection(t *testing.T) {
 	// A status for another transaction than the one asked for is refused.
 	op, r := run("different-hash")
 	r.chain.txs["different-hash"] = raw
-	if err := r.eng.attributeOp(tCtx, op); err != nil {
+	if err := r.eng.attributeOp(tCtx, op, true); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := r.rig.db.RheaOp("op"); got.State != db.RheaStateDeliveryUnresolved || !strings.Contains(got.Notes, "describes") {
@@ -1265,7 +1305,7 @@ func TestRheaAttributeOpSelection(t *testing.T) {
 			}
 		}
 	})
-	if err := r.eng.attributeOp(tCtx, op); err != nil {
+	if err := r.eng.attributeOp(tCtx, op, true); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := r.rig.db.RheaOp("op"); got.State != db.RheaStateSupplied {
@@ -1276,7 +1316,7 @@ func TestRheaAttributeOpSelection(t *testing.T) {
 	op, r = run(createTxHash, "copy")
 	r.chain.txs[createTxHash] = raw
 	r.chain.txs["copy"] = rehash("copy", nil)
-	if err := r.eng.attributeOp(tCtx, op); err != nil {
+	if err := r.eng.attributeOp(tCtx, op, true); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := r.rig.db.RheaOp("op"); got.State != db.RheaStateDeliveryUnresolved || !strings.Contains(got.Notes, "2 reported") {
@@ -1300,7 +1340,7 @@ func TestRheaAttributeOpSelection(t *testing.T) {
 			out["logs"] = kept
 		}
 	})
-	if err := r.eng.attributeOp(tCtx, op); err != nil {
+	if err := r.eng.attributeOp(tCtx, op, true); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := r.rig.db.RheaOp("op"); got.State != db.RheaStateDeliveryUnresolved || !strings.Contains(got.Notes, "not final") {
@@ -1310,10 +1350,26 @@ func TestRheaAttributeOpSelection(t *testing.T) {
 	// A repeated hash is the same transaction, not a second delivery.
 	op, r = run(createTxHash, createTxHash)
 	r.chain.txs[createTxHash] = raw
-	if err := r.eng.attributeOp(tCtx, op); err != nil {
+	if err := r.eng.attributeOp(tCtx, op, true); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := r.rig.db.RheaOp("op"); got.State != db.RheaStateSupplied {
 		t.Fatalf("repeated hash: %s (%s)", got.State, got.Notes)
+	}
+}
+
+// TestRheaSupplyDecimalsMismatch refuses a supply quote when the swap
+// catalog's decimals for the market token disagree with the token
+// contract's metadata.
+func TestRheaSupplyDecimalsMismatch(t *testing.T) {
+	r := newSupplyRig(t, false)
+	r.chain.setView(usdtToken, "ft_metadata", `{}`, `{"spec":"ft-1.0.0","name":"Tether USD","symbol":"USDt","decimals":8}`)
+	_, err := r.rig.core.RheaSupplyPreview(tCtx, 0, usdtToken, 100_000)
+	if err == nil || !strings.Contains(err.Error(), "6 decimals, but the token contract has 8") {
+		t.Fatalf("decimals mismatch: %v", err)
+	}
+	r.chain.viewErr[usdtToken+" ft_metadata"] = errors.New("endpoint down")
+	if _, err = r.rig.core.RheaSupplyPreview(tCtx, 0, usdtToken, 100_000); err == nil || !strings.Contains(err.Error(), "metadata") {
+		t.Fatalf("unreadable metadata: %v", err)
 	}
 }

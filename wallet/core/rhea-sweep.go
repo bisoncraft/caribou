@@ -18,11 +18,12 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/bisoncraft/caribou/util/encode"
-	"github.com/bisoncraft/caribou/wallet/asset/near"
+	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 	"github.com/bisoncraft/caribou/wallet/db"
 	"github.com/bisoncraft/caribou/wallet/intents"
 	"github.com/bisoncraft/caribou/wallet/rhea"
@@ -35,6 +36,48 @@ const rheaGasFiatTicker = "NEAR"
 // per byte; an account's NEAR balance below storage_usage at this price is
 // locked.
 var storageAmountPerByteYocto = new(big.Int).Exp(big.NewInt(10), big.NewInt(19), nil)
+
+// unlockedNEAR returns an account's NEAR balance less the part locked for
+// storage, in yoctoNEAR, from an account view read at the block it names.
+func unlockedNEAR(v *nearrpc.AccountView) (*big.Int, error) {
+	bal, err := parseTokenAmount(v.Amount)
+	if err != nil {
+		return nil, fmt.Errorf("bad account balance: %w", err)
+	}
+	locked := new(big.Int).Mul(new(big.Int).SetUint64(v.StorageUsage), storageAmountPerByteYocto)
+	bal.Sub(bal, locked)
+	if bal.Sign() < 0 {
+		bal.SetInt64(0)
+	}
+	return bal, nil
+}
+
+// readUnlockedNEAR reads an MCA's unlocked NEAR at block B.
+func (e *rheaEngine) readUnlockedNEAR(ctx context.Context, mca, B string) (*big.Int, error) {
+	v, err := e.chain.ViewAccount(ctx, mca, B)
+	if err != nil {
+		return nil, err
+	}
+	if v.BlockHash != B {
+		return nil, fmt.Errorf("account %s read at block %s, requested %s", mca, v.BlockHash, B)
+	}
+	return unlockedNEAR(v)
+}
+
+// rheaFundNEAR is the refusal for an MCA whose own NEAR cannot pay what a
+// business attaches: it names the account to fund.
+func rheaFundNEAR(mca string, have, need *big.Int) error {
+	return fmt.Errorf("the lending account %s has %s NEAR unlocked and needs %s for this operation's deposits and fees; "+
+		"send NEAR to %s and try again", mca, formatYoctoNEAR(have), formatYoctoNEAR(need), mca)
+}
+
+// formatYoctoNEAR formats a yoctoNEAR amount in NEAR, trimming trailing
+// zeros.
+func formatYoctoNEAR(y *big.Int) string {
+	s := new(big.Rat).SetFrac(y, yoctoPerNEARBig).FloatString(24)
+	s = strings.TrimRight(s, "0")
+	return strings.TrimSuffix(s, ".")
+}
 
 // RheaSweepPreview is a preview of a sweep. Token amounts are market-token
 // base units; NEAR amounts are yoctoNEAR.
@@ -73,7 +116,7 @@ type rheaSweepPlan struct {
 	eng          *rheaEngine
 	ieng         *intentsEngine
 	market       *rhea.Market
-	block        *near.BlockHeader
+	block        *nearrpc.BlockHeader
 	identity     rheaIdentity
 	mca          string
 	nonce        uint64
@@ -107,40 +150,112 @@ func sweepMoved(op *RheaOp) bool {
 	return op.Kind == db.RheaOpSweep && (op.Supplied != "" || (op.Leg != nil && op.Leg.DepositTxID != ""))
 }
 
-// attributedStranded totals what operations recorded as left in the MCA's
-// plain balance of a token and no sweep has since moved, with the IDs of
-// those operations. A sweep that moved its tokens settles every operation
-// it covers; whatever the sweep itself left in the account (a partial
-// supply, a refunded leg) is its own STRANDED record.
-func attributedStranded(ops []*RheaOp, mca, tokenID string) (*big.Int, []string) {
+// strandedRecord is an operation's STRANDED record with the part of it no
+// sweep or withdrawal has used up.
+type strandedRecord struct {
+	op        *RheaOp
+	remaining *big.Int
+}
+
+// strandedRemaining lists the operations whose STRANDED records in the MCA's
+// plain balance of a token still count as funds there, in the order of ops,
+// each with the amount remaining. A sweep that moved its tokens settles
+// every record it covers in full. A withdrawal that drew on the plain
+// balance settles the amounts its Draws name, record by record, so
+// repeated partial draws reduce a record exactly. Whatever a sweep itself
+// left in the account (a partial supply, a refunded leg) is its own
+// STRANDED record.
+func strandedRemaining(ops []*RheaOp, mca, tokenID string) []*strandedRecord {
 	swept := make(map[string]bool)
+	drawn := make(map[string]*big.Int)
 	for _, op := range ops {
 		if sweepMoved(op) {
 			for _, id := range op.Covers {
 				swept[id] = true
 			}
 		}
+		if op.Kind == db.RheaOpWithdraw && op.DrawnFromAccount != "" {
+			for _, d := range op.Draws {
+				a, err := parseTokenAmount(d.Amount)
+				if err != nil {
+					continue
+				}
+				if drawn[d.OpID] == nil {
+					drawn[d.OpID] = new(big.Int)
+				}
+				drawn[d.OpID].Add(drawn[d.OpID], a)
+			}
+		}
 	}
-	v := new(big.Int)
-	var ids []string
+	var out []*strandedRecord
 	for _, op := range ops {
 		if op.MCA != mca || op.TokenID != tokenID || op.Stranded == "" || swept[op.ID] {
 			continue
 		}
-		if a, err := parseTokenAmount(op.Stranded); err == nil && a.Sign() > 0 {
-			v.Add(v, a)
-			ids = append(ids, op.ID)
+		a, err := parseTokenAmount(op.Stranded)
+		if err != nil {
+			continue
 		}
+		if d := drawn[op.ID]; d != nil {
+			a.Sub(a, d)
+		}
+		if a.Sign() > 0 {
+			out = append(out, &strandedRecord{op: op, remaining: a})
+		}
+	}
+	return out
+}
+
+// attributedStranded totals what operations recorded as left in the MCA's
+// plain balance of a token and no sweep or withdrawal has since used up,
+// with the IDs of those operations, in the order of ops (see
+// strandedRemaining).
+func attributedStranded(ops []*RheaOp, mca, tokenID string) (*big.Int, []string) {
+	v := new(big.Int)
+	var ids []string
+	for _, r := range strandedRemaining(ops, mca, tokenID) {
+		v.Add(v, r.remaining)
+		ids = append(ids, r.op.ID)
 	}
 	return v, ids
 }
 
+// strandedDraws allocates a withdrawal's draw on the MCA's plain balance to
+// the STRANDED records of the same MCA and token, oldest first, taking what
+// remains of each until the draw is used up. Whatever exceeds the
+// attributed records was recovered balance, which no record names.
+func strandedDraws(all []*RheaOp, w *RheaOp, drawn *big.Int) []db.RheaDraw {
+	var recs []*strandedRecord
+	for _, r := range strandedRemaining(all, w.MCA, w.TokenID) {
+		if r.op.ID != w.ID {
+			recs = append(recs, r)
+		}
+	}
+	sort.SliceStable(recs, func(i, j int) bool { return recs[i].op.CreatedAt.Before(recs[j].op.CreatedAt) })
+	var draws []db.RheaDraw
+	left := new(big.Int).Set(drawn)
+	for _, r := range recs {
+		if left.Sign() == 0 {
+			break
+		}
+		take := r.remaining
+		if take.Cmp(left) > 0 {
+			take = left
+		}
+		draws = append(draws, db.RheaDraw{OpID: r.op.ID, Amount: take.String()})
+		left = new(big.Int).Sub(left, take)
+	}
+	return draws
+}
+
 // supplyDelivering refuses a sweep of a token while a supply of it to the
 // MCA is delivered but not yet attributed: the delivery can still change
-// the MCA's balance of the token.
+// the MCA's balance of the token. A creation supply that can no longer
+// create an account (RheaOp.NoAccountProof) cannot reach this MCA.
 func supplyDelivering(active []*RheaOp, mca, tokenID string) error {
 	for _, op := range active {
-		if op.Kind == db.RheaOpSupply && op.TokenID == tokenID && supplyAttributing(op) && (op.MCA == mca || op.MCA == "") {
+		if op.Kind == db.RheaOpSupply && op.TokenID == tokenID && supplyAttributing(op) &&
+			(op.MCA == mca || (op.MCA == "" && op.NoAccountProof == nil)) {
 			return fmt.Errorf("supply %s of this token is still being delivered", op.ID)
 		}
 	}
@@ -289,24 +404,11 @@ func (c *Core) planSweep(ctx context.Context, tokenID string, dest *uint32, amou
 	if p.fee, err = rhea.RelayerFee(gasFee, yoctoPerNEARBig, storage); err != nil {
 		return nil, err
 	}
-	acctView, err := eng.chain.ViewAccount(ctx, p.mca, B)
-	if err != nil {
+	if p.nearAvail, err = eng.readUnlockedNEAR(ctx, p.mca, B); err != nil {
 		return nil, err
 	}
-	if acctView.BlockHash != B {
-		return nil, fmt.Errorf("account %s read at block %s, requested %s", p.mca, acctView.BlockHash, B)
-	}
-	nearBal, err := parseTokenAmount(acctView.Amount)
-	if err != nil {
-		return nil, fmt.Errorf("bad account balance: %w", err)
-	}
-	locked := new(big.Int).Mul(new(big.Int).SetUint64(acctView.StorageUsage), storageAmountPerByteYocto)
-	p.nearAvail = new(big.Int).Sub(nearBal, locked)
-	if p.nearAvail.Sign() < 0 {
-		p.nearAvail.SetInt64(0)
-	}
 	if need := new(big.Int).Add(p.fee, deposits); p.nearAvail.Cmp(need) < 0 {
-		return nil, fmt.Errorf("the account's unlocked NEAR (%s yocto) cannot pay the relayer fee and deposits of %s", p.nearAvail, need)
+		return nil, rheaFundNEAR(p.mca, p.nearAvail, need)
 	}
 
 	// The catalog is read when the cap needs its wNEAR price or a sweep out
@@ -565,7 +667,7 @@ func (c *Core) RheaSweepExecute(pw []byte, tokenID string, destAssetID *uint32, 
 		op.USDOut = parseUSD(q.AmountOutUsd)
 	}
 	eng.opMtx.Lock()
-	if err := eng.checkPendingBusiness(p.mca); err != nil {
+	if err := eng.checkPendingBusiness(p.mca, p.nonce); err != nil {
 		eng.opMtx.Unlock()
 		return nil, err
 	}
@@ -577,8 +679,12 @@ func (c *Core) RheaSweepExecute(pw []byte, tokenID string, destAssetID *uint32, 
 		eng.opMtx.Unlock()
 		return nil, err
 	}
+	// Claimed before the SIGNED operation is visible to the poller; see
+	// RheaWithdrawExecute.
+	eng.claimSubmit(op.ID, true)
 	if err := eng.db.StoreRheaOp(op); err != nil {
 		eng.opMtx.Unlock()
+		eng.abandonSubmit(op.ID)
 		return nil, fmt.Errorf("error persisting lending operation: %w", err)
 	}
 	eng.opMtx.Unlock()
@@ -611,17 +717,25 @@ func (e *rheaEngine) reattributeSweep(ctx context.Context, op *RheaOp) error {
 	if err != nil {
 		return fmt.Errorf("persisted signed request: %w", err)
 	}
-	x, _, err := e.findOurExec(ctx, op.Relayer.TxHash, op, sr)
-	if err == nil && x == nil {
-		err = fmt.Errorf("exec %s does not carry the sweep's business", op.Relayer.TxHash)
-	}
+	var x *rheaOurExec
+	scan, err := e.findOurExec(ctx, op.Relayer.TxHash, op, sr)
 	if err == nil {
-		if err = x.tree.Complete(); err == nil {
-			err = x.tree.EvidenceAvailable()
+		if x = scan.ours; x == nil {
+			err = fmt.Errorf("exec %s does not carry the sweep's business", op.Relayer.TxHash)
+		} else {
+			err = scan.incomplete
 		}
 	}
 	if err != nil {
-		e.deferAttribution(op.ID)
+		if _, uerr := e.updateOp(op.ID, func(o *RheaOp) bool {
+			if !o.EvidenceFinal {
+				return false
+			}
+			o.EvidenceFinal = false
+			return true
+		}); uerr != nil {
+			e.log.Errorf("Error updating sweep %s: %v", op.ID, uerr)
+		}
 		return err
 	}
 	return e.attributeExec(ctx, op, x)
@@ -764,9 +878,12 @@ func (e *rheaEngine) attributeSweepExec(ctx context.Context, op *RheaOp, x *rhea
 		if !sweepResolving(o) {
 			return false
 		}
-		if state == db.RheaStateExecuted && o.State == state && o.Relayer.TxHash == x.txHash && o.Notes == noteText {
+		if state == db.RheaStateExecuted && o.State == state && o.Relayer.TxHash == x.txHash && o.Notes == noteText && o.EvidenceFinal {
 			return false
 		}
+		// The exec's tree is final and fully reported (attributeExec checks),
+		// so an EXECUTED outcome rests on final evidence.
+		o.EvidenceFinal = state == db.RheaStateExecuted
 		o.Relayer.TxHash = x.txHash
 		if gasPaid {
 			o.Fees = fee.String()
@@ -790,7 +907,7 @@ func (e *rheaEngine) attributeSweepExec(ctx context.Context, op *RheaOp, x *rhea
 		return err
 	}
 	if state == db.RheaStateExecuted {
-		e.deferAttribution(op.ID)
+		e.deferAttribution(op.ID, noteText)
 	} else {
 		e.clearAttributionBackoff(op.ID)
 	}

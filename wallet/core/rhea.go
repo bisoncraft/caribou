@@ -16,19 +16,22 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/bisoncraft/caribou/util"
 	"github.com/bisoncraft/caribou/util/encode"
-	"github.com/bisoncraft/caribou/wallet/asset/near"
+	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 	"github.com/bisoncraft/caribou/wallet/db"
 	"github.com/bisoncraft/caribou/wallet/rhea"
 )
@@ -41,11 +44,15 @@ const (
 	rheaPokeInterval = 30 * time.Second
 	// rheaHistoryPageSize is the relayer history page size.
 	rheaHistoryPageSize = 50
-	// rheaMaxHistoryRecords bounds the relayer records one nonce walk
-	// receives, of every type, and rheaMaxHistoryPages the pages it
-	// requests. A history longer than this leaves recovery admission
-	// unresolved rather than walking without limit.
-	rheaMaxHistoryRecords = 2000
+	// rheaMaxWalkExecs bounds the relayer-submitted records one nonce walk
+	// reads from the chain, one transaction status each. Supply records
+	// cost no chain read and count only toward rheaMaxHistoryRecords, which
+	// bounds the records of every type a walk receives, and
+	// rheaMaxHistoryPages the pages it requests. A history longer than these
+	// leaves recovery admission unresolved rather than walking without
+	// limit.
+	rheaMaxWalkExecs      = 2000
+	rheaMaxHistoryRecords = 10000
 	rheaMaxHistoryPages   = rheaMaxHistoryRecords / rheaHistoryPageSize
 	// rheaWindowMargin pads the signature window. Earlier signatures are
 	// considered admissible until a final block is this much past the
@@ -91,14 +98,18 @@ type rheaChain interface {
 	// CallFunctionAll runs a view on every configured endpoint at a named
 	// block; any endpoint failing to answer fails the call.
 	CallFunctionAll(ctx context.Context, contractID, method string, args []byte, blockHash string) ([]*rhea.ViewResult, error)
-	FinalBlock(ctx context.Context) (*near.BlockHeader, error)
-	ViewAccount(ctx context.Context, accountID, blockHash string) (*near.AccountView, error)
+	FinalBlock(ctx context.Context) (*nearrpc.BlockHeader, error)
+	BlockByHash(ctx context.Context, blockHash string) (*nearrpc.BlockHeader, error)
+	// BlockByHashAll reads a block header from every configured endpoint;
+	// any endpoint failing to answer fails the call.
+	BlockByHashAll(ctx context.Context, blockHash string) ([]*nearrpc.BlockHeader, error)
+	ViewAccount(ctx context.Context, accountID, blockHash string) (*nearrpc.AccountView, error)
 	TxStatus(ctx context.Context, txHash, senderID, waitUntil string) (json.RawMessage, error)
 }
 
-// nearRheaChain adapts a near.ViewClient to rheaChain.
+// nearRheaChain adapts a nearrpc.ViewClient to rheaChain.
 type nearRheaChain struct {
-	*near.ViewClient
+	*nearrpc.ViewClient
 }
 
 // CallFunction satisfies rhea.Viewer.
@@ -138,7 +149,8 @@ type rheaIdentity struct {
 // supported derivation version from the decrypted app seed. Called at
 // login; a seed restore reaches it through the first login.
 func (c *Core) setRheaIdentities(appSeed []byte) {
-	evmSeed, _ := AssetSeedAndPass(rheaEVMSeedAssetID, appSeed)
+	evmSeed, evmPass := AssetSeedAndPass(rheaEVMSeedAssetID, appSeed)
+	encode.ClearBytes(evmPass)
 	defer encode.ClearBytes(evmSeed)
 	ids := make([]rheaIdentity, 0, len(rhea.DerivationVersions))
 	for _, v := range rhea.DerivationVersions {
@@ -208,6 +220,9 @@ type rheaEngine struct {
 	attrMtx   sync.Mutex
 	attrNext  map[string]time.Time     // by operation ID: next attribution attempt
 	attrDelay map[string]time.Duration // by operation ID: current backoff
+	// submitting holds the operations with a relayer submission in flight
+	// (claimSubmit).
+	submitting map[string]bool
 }
 
 func newRheaEngine(log util.Logger, dep *rhea.Deployment, chain rheaChain, history rheaHistory, store db.DB, identities func() []rheaIdentity) *rheaEngine {
@@ -225,6 +240,7 @@ func newRheaEngine(log util.Logger, dep *rhea.Deployment, chain rheaChain, histo
 		opTrigger:  make(chan struct{}, 1),
 		attrNext:   make(map[string]time.Time),
 		attrDelay:  make(map[string]time.Duration),
+		submitting: make(map[string]bool),
 		oneClick:   func() (*intentsEngine, error) { return nil, errors.New("cross-chain swap engine not available") },
 		notify:     func(Notification) {},
 	}
@@ -255,7 +271,7 @@ func (c *Core) startRheaEngine(ctx context.Context) {
 			relayerURL = tc.RelayerURL
 		}
 	}
-	view, err := near.NewViewClient(&near.ViewClientConfig{
+	view, err := nearrpc.NewViewClient(&nearrpc.ViewClientConfig{
 		Net:               c.net,
 		Endpoints:         rpcEps,
 		ArchivalEndpoints: archEps,
@@ -480,7 +496,7 @@ func (e *rheaEngine) discover(ctx context.Context, ids []rheaIdentity, blockHash
 // it with the given block as first-seen when this installation has not seen
 // the binding before. A stored record for a different MCA is replaced: its
 // first-seen time and checkpoint belong to the other account.
-func (e *rheaEngine) recordAccount(b *RheaBinding, block *near.BlockHeader) (*db.RheaAccount, error) {
+func (e *rheaEngine) recordAccount(b *RheaBinding, block *nearrpc.BlockHeader) (*db.RheaAccount, error) {
 	e.acctMtx.Lock()
 	defer e.acctMtx.Unlock()
 	a, err := e.db.RheaAccount(b.AccountManager, b.Version, b.Identity)
@@ -531,33 +547,38 @@ type rheaExec struct {
 // the first nonce it could not verify; recovery admission then stays
 // unresolved. A nonce consumed outside the relayer leaves a gap and is
 // reported the same way, and two executed businesses claiming one nonce
-// (which the one-nonce-per-exec assumption rules out) stop the walk.
+// (which the one-nonce-per-exec assumption rules out) stop the walk. An
+// exec of a business signed by one of this wallet's identities that matches
+// no local operation is recorded on the account (RheaAccount.ForeignExecs)
+// without closing the gate.
 func (e *rheaEngine) walkNonces(ctx context.Context, acct *db.RheaAccount, nonce uint64) error {
 	from := acct.VerifiedBelow
 	if from >= nonce {
 		return nil
 	}
 	found := make(map[uint64]*rheaExec)
+	var execs []*rheaAdmitted // admitted businesses with needed nonces
 	var fetchErrs []string
-	allFound := func() bool {
+	allComplete := func() bool {
 		for n := from; n < nonce; n++ {
-			if found[n] == nil {
+			if found[n] == nil || found[n].complete != nil {
 				return false
 			}
 		}
 		return true
 	}
-	// The walk stops once every needed nonce is found and an exec below the
-	// checkpoint has been seen: history is newest first, so a second exec
-	// claiming a needed nonce would appear before older ones. A walk from
-	// zero reads the whole history. The relayer's pagination is untrusted:
-	// every received record counts toward the bound, pages are capped
-	// independently of the reported page count, and a page with no new
-	// records ends the reading.
+	// The walk stops early only once every needed nonce has final, complete
+	// evidence and an exec below the checkpoint has been seen: history is
+	// newest first, and a second exec claiming a needed nonce would appear
+	// before older ones. A walk from zero has nothing below and reads the
+	// whole history. The relayer's pagination is
+	// untrusted: relayer-submitted records are bounded by rheaMaxWalkExecs,
+	// records of every type and pages by their own bounds, regardless of the
+	// reported page count, and a page with no new records ends the reading.
 	seenBelow := false
-	done := func() bool { return seenBelow && allFound() }
+	done := func() bool { return seenBelow && allComplete() }
 	var stopped error // why reading ended before the history did
-	received := 0
+	received, relayed := 0, 0
 	seen := make(map[string]bool)
 read:
 	for page := 1; ; page++ {
@@ -594,6 +615,10 @@ read:
 			if rec.Type != rhea.HistoryTypeRelayer {
 				continue
 			}
+			if relayed++; relayed > rheaMaxWalkExecs {
+				stopped = fmt.Errorf("history exceeds %d relayer-submitted records", rheaMaxWalkExecs)
+				break read
+			}
 			x, err := e.execsInTx(ctx, rec.RequestHash, acct.MCA)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -602,7 +627,8 @@ read:
 				fetchErrs = append(fetchErrs, fmt.Sprintf("%s: %v", rec.RequestHash, err))
 				continue
 			}
-			for _, n := range x.nonces {
+			for _, a := range x.admitted {
+				n := a.nonce
 				if n < from {
 					seenBelow = true
 					continue
@@ -612,6 +638,9 @@ read:
 				}
 				if prev := found[n]; prev != nil && prev.txHash != rec.RequestHash {
 					return fmt.Errorf("two executed businesses carry nonce %d (%s, %s)", n, prev.txHash, rec.RequestHash)
+				}
+				if found[n] == nil {
+					execs = append(execs, a)
 				}
 				found[n] = &rheaExec{txHash: rec.RequestHash, complete: x.incomplete}
 			}
@@ -627,6 +656,7 @@ read:
 			break
 		}
 	}
+	e.recordForeignExecs(acct, execs)
 	verified := from
 	for verified < nonce && found[verified] != nil && found[verified].complete == nil {
 		verified++
@@ -654,6 +684,91 @@ read:
 	return err
 }
 
+// recordForeignExecs stores, on the account record, the execs among execs
+// whose business one of this wallet's identities signed but that match no
+// local operation on the MCA (same nonce, canonically identical business).
+// They indicate another installation using the same seed, or a restored
+// database, and are surfaced on the account view; the gate stays as the
+// nonce chain leaves it.
+func (e *rheaEngine) recordForeignExecs(acct *db.RheaAccount, execs []*rheaAdmitted) {
+	if len(execs) == 0 {
+		return
+	}
+	ours := make(map[rhea.Identity]bool)
+	for _, id := range e.identities() {
+		ours[id.Identity] = true
+	}
+	ops, err := e.db.RheaOps()
+	if err != nil {
+		e.log.Errorf("Error loading lending operations: %v", err)
+		return
+	}
+	local := make(map[uint64][][]byte)
+	for _, op := range ops {
+		if op.MCA != acct.MCA || op.Relayer == nil {
+			continue
+		}
+		sr, err := rhea.ParseSignedRequest(op.Relayer.SignedRequest)
+		if err != nil {
+			continue
+		}
+		if b, err := sr.Business.Canonical(); err == nil {
+			local[op.Relayer.Nonce] = append(local[op.Relayer.Nonce], b)
+		}
+	}
+	var foreign []db.RheaForeignExec
+	for _, a := range execs {
+		if !ours[a.signer] {
+			continue
+		}
+		matched := false
+		for _, b := range local[a.nonce] {
+			if a.business != nil && bytes.Equal(a.business, b) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			foreign = append(foreign, db.RheaForeignExec{Nonce: a.nonce, TxHash: a.txHash})
+		}
+	}
+	if len(foreign) == 0 {
+		return
+	}
+	e.acctMtx.Lock()
+	defer e.acctMtx.Unlock()
+	rec, err := e.db.RheaAccount(acct.AccountManager, acct.DerivationVersion, acct.Identity)
+	if err != nil || rec.MCA != acct.MCA {
+		return
+	}
+	known := make(map[db.RheaForeignExec]bool, len(rec.ForeignExecs))
+	for _, f := range rec.ForeignExecs {
+		known[f] = true
+	}
+	added := 0
+	for _, f := range foreign {
+		if !known[f] {
+			rec.ForeignExecs = append(rec.ForeignExecs, f)
+			known[f] = true
+			added++
+		}
+	}
+	if added == 0 {
+		return
+	}
+	sort.Slice(rec.ForeignExecs, func(i, j int) bool { return rec.ForeignExecs[i].Nonce < rec.ForeignExecs[j].Nonce })
+	if n := len(rec.ForeignExecs); n > db.RheaMaxForeignExecs {
+		rec.ForeignExecs = rec.ForeignExecs[n-db.RheaMaxForeignExecs:]
+	}
+	if err := e.db.StoreRheaAccount(rec); err != nil {
+		e.log.Errorf("Error storing the lending account record: %v", err)
+		return
+	}
+	acct.ForeignExecs = rec.ForeignExecs
+	e.log.Warnf("%d executed businesses on %s were signed by this wallet's lending key but match no local operation (first: nonce %d, %s)",
+		added, acct.MCA, foreign[0].Nonce, foreign[0].TxHash)
+}
+
 // rheaHistoryKey identifies a history record for duplicate detection.
 func rheaHistoryKey(rec *rhea.HistoryRecord) string {
 	if rec.ID != 0 {
@@ -664,16 +779,16 @@ func rheaHistoryKey(rec *rhea.HistoryRecord) string {
 
 // rheaTxExecs is what an exec transaction shows about an MCA's nonces.
 type rheaTxExecs struct {
-	// nonces are the nonces of the businesses executed on the MCA. An exec
-	// whose own receipt failed was not admitted and consumed no nonce.
-	nonces []uint64
+	// admitted are the businesses executed on the MCA. An exec whose own
+	// receipt failed was not admitted and consumed no nonce.
+	admitted []*rheaAdmitted
 	// incomplete is nil when the receipt tree is final and fully reported.
 	incomplete error
 }
 
 // execsInTx reads an exec transaction from the chain.
 func (e *rheaEngine) execsInTx(ctx context.Context, txHash, mca string) (*rheaTxExecs, error) {
-	raw, err := e.chain.TxStatus(ctx, txHash, e.dep.Relayer, near.TxWaitNone)
+	raw, err := e.chain.TxStatus(ctx, txHash, e.dep.Relayer, nearrpc.TxWaitNone)
 	if err != nil {
 		return nil, err
 	}
@@ -697,7 +812,14 @@ func (e *rheaEngine) execsInTx(ctx context.Context, txHash, mca string) (*rheaTx
 		if err != nil {
 			return nil, err
 		}
-		x.nonces = append(x.nonces, n)
+		a := &rheaAdmitted{txHash: txHash, nonce: n}
+		if b, err := c.Args.Business.Canonical(); err == nil {
+			a.business = b
+		}
+		if signer, err := c.Args.Business.EncodedSigner(c.Args.Signature); err == nil {
+			a.signer = signer
+		}
+		x.admitted = append(x.admitted, a)
 	}
 	if x.incomplete = tree.Complete(); x.incomplete == nil {
 		x.incomplete = tree.EvidenceAvailable()
@@ -727,6 +849,31 @@ func (e *rheaEngine) advanceCheckpoint(acct *db.RheaAccount, verified uint64) er
 	acct.VerifiedBelow = verified
 	e.log.Infof("Verified %s businesses below nonce %d", a.MCA, verified)
 	return nil
+}
+
+// advanceCheckpointPast raises the nonce checkpoint by one when it stands
+// at nonce: a local operation's exec at the checkpoint nonce was read
+// admitted, final, and fully reported. It never moves the checkpoint across
+// a gap; nonces above the checkpoint are left to the walk.
+func (e *rheaEngine) advanceCheckpointPast(op *RheaOp, nonce uint64) {
+	e.acctMtx.Lock()
+	defer e.acctMtx.Unlock()
+	a, err := e.db.RheaAccount(op.AccountManager, op.DerivationVersion, op.Identity)
+	if err != nil {
+		if !errors.Is(err, db.ErrRheaAccountNotFound) {
+			e.log.Errorf("Error loading the lending account record: %v", err)
+		}
+		return
+	}
+	if a.MCA != op.MCA || a.VerifiedBelow != nonce {
+		return
+	}
+	a.VerifiedBelow = nonce + 1
+	if err := e.db.StoreRheaAccount(a); err != nil {
+		e.log.Errorf("Error storing the nonce checkpoint: %v", err)
+		return
+	}
+	e.log.Infof("Verified %s businesses below nonce %d (operation %s)", a.MCA, a.VerifiedBelow, op.ID)
 }
 
 // RheaWalk is the outcome of the last nonce verification.
@@ -766,6 +913,9 @@ type rheaAdmissionInput struct {
 	blockTime time.Time
 	now       time.Time
 	activeOps []*db.RheaOp
+	// localNonces maps the nonces of this installation's businesses on the
+	// MCA, other than NOT_EXECUTED ones, to their operation IDs.
+	localNonces map[uint64]string
 }
 
 // rheaAdmission evaluates the admission gate. Every condition it cannot
@@ -795,6 +945,23 @@ func rheaAdmission(in *rheaAdmissionInput) *RheaAdmission {
 		}
 		switch {
 		case in.account.VerifiedBelow < in.nonce:
+			// Unverified nonces that all belong to this installation's own
+			// operations are its last operations awaiting verification, not
+			// a recovery.
+			var ownIDs []string
+			for n := in.account.VerifiedBelow; n < in.nonce; n++ {
+				id, ok := in.localNonces[n]
+				if !ok {
+					ownIDs = nil
+					break
+				}
+				ownIDs = append(ownIDs, id)
+			}
+			if len(ownIDs) > 0 {
+				closeFor("verifying the last operation (%s): nonces %d to %d are not yet verified complete",
+					strings.Join(ownIDs, ", "), in.account.VerifiedBelow, in.nonce-1)
+				break
+			}
 			adm.RecoveryUnresolved = true
 			closeFor("recovery admission unresolved: businesses with nonces %d to %d are not verified complete",
 				in.account.VerifiedBelow, in.nonce-1)
@@ -821,7 +988,7 @@ type RheaBlock struct {
 	Time   time.Time `json:"time"`
 }
 
-func rheaBlock(h *near.BlockHeader) RheaBlock {
+func rheaBlock(h *nearrpc.BlockHeader) RheaBlock {
 	return RheaBlock{Height: h.Height, Hash: h.Hash, Time: h.Timestamp}
 }
 
@@ -851,6 +1018,13 @@ type RheaMarket struct {
 	// is known for the market token. No supply to the market is planned
 	// until one is; withdrawals and sweeps are unaffected.
 	SupplyUnavailable string `json:"supplyUnavailable,omitempty"`
+	// Unavailable is set, with the reason, when the market's state could
+	// not be read at the block. Only the symbol and token IDs are then
+	// filled, and Unavailable overrides every zero or false field, the
+	// deposit and withdraw flags included, which are not readings. The
+	// other markets are unaffected. SupplyUnavailable, by contrast, marks
+	// only a missing USD rate on a market that was read.
+	Unavailable string `json:"unavailable,omitempty"`
 }
 
 // RheaMarketsView is the market list read at one final block.
@@ -879,13 +1053,21 @@ func (e *rheaEngine) markets(ctx context.Context) (*RheaMarketsView, error) {
 	}
 	view := &RheaMarketsView{Block: rheaBlock(block)}
 	for _, m := range e.dep.Markets {
+		unavailable := func(err error) {
+			e.log.Meter("market-view:"+m.TokenID, 10*time.Minute).Warnf("Lending market %s unavailable: %v", m.Symbol, err)
+			view.Markets = append(view.Markets, &RheaMarket{
+				Symbol: m.Symbol, TokenID: m.TokenID, OneClickAssetID: m.OneClickAssetID, Unavailable: err.Error(),
+			})
+		}
 		a, _, err := e.reader.Asset(ctx, m.TokenID, block.Hash)
 		if err != nil {
-			return nil, err
+			unavailable(err)
+			continue
 		}
 		md, _, err := e.reader.FTMetadata(ctx, m.TokenID, block.Hash)
 		if err != nil {
-			return nil, err
+			unavailable(err)
+			continue
 		}
 		x := a.Config.ExtraDecimals
 		mk := &RheaMarket{
@@ -943,6 +1125,13 @@ type RheaPosition struct {
 	// SupplyUnavailable is set, with the reason, while no current USD rate
 	// is known for the market token (see RheaMarket.SupplyUnavailable).
 	SupplyUnavailable string `json:"supplyUnavailable,omitempty"`
+	// Unavailable is set, with the reason, when the market's state or the
+	// MCA's token balance could not be read at the block. The token-unit
+	// amounts are then empty and CanWithdraw is not a reading;
+	// SuppliedInternal, read with the account's positions, is still exact.
+	// SupplyUnavailable, by contrast, marks only a missing USD rate on a
+	// position that was read.
+	Unavailable string `json:"unavailable,omitempty"`
 }
 
 // RheaHolding is a Burrow balance in a token outside the allowlist, in
@@ -965,6 +1154,10 @@ type RheaAccountView struct {
 	// CodeHash is the MCA's global contract code hash; LatestCodeHash is
 	// the account manager's latest. They differ for an MCA running older
 	// code.
+	// UnlockedNEAR is the MCA's NEAR balance less its storage lock, in
+	// yoctoNEAR. Withdrawals and sweeps pay their deposits and the sweep
+	// fee from it; when it runs short, NEAR sent to the MCA tops it up.
+	UnlockedNEAR   string          `json:"unlockedNEAR,omitempty"`
 	CodeHash       string          `json:"codeHash,omitempty"`
 	LatestCodeHash string          `json:"latestCodeHash,omitempty"`
 	CodeIsLatest   bool            `json:"codeIsLatest"`
@@ -976,6 +1169,11 @@ type RheaAccountView struct {
 	BurrowAccount  bool            `json:"burrowAccount"`
 	Ops            []*db.RheaOp    `json:"ops"`
 	Admission      *RheaAdmission  `json:"admission"`
+	// ForeignExecs warns of executed businesses this wallet's lending key
+	// signed that no local operation recorded: another installation on the
+	// same seed, or a restored database. They do not close the admission
+	// gate.
+	ForeignExecs []db.RheaForeignExec `json:"foreignExecs,omitempty"`
 	// CreationFees is set when discovery finds no account: per
 	// allowlisted market, the one-time fee a first supply there pays to
 	// create the account and the creation minimum that supply must
@@ -1012,6 +1210,7 @@ func (e *rheaEngine) account(ctx context.Context) (*RheaAccountView, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error loading lending operations: %w", err)
 	}
+	e.stampRetryAt(active)
 	disc := e.discover(ctx, ids, block.Hash)
 	view := &RheaAccountView{
 		Block:      rheaBlock(block),
@@ -1049,12 +1248,23 @@ func (e *rheaEngine) account(ctx context.Context) (*RheaAccountView, error) {
 	} else {
 		in.account = acct
 		view.FirstSeen = &RheaBlock{Height: acct.FirstSeenHeight, Hash: acct.FirstSeenHash, Time: acct.FirstSeenTime}
+		view.ForeignExecs = acct.ForeignExecs
+	}
+	all, err := e.db.RheaOps()
+	if err != nil {
+		return nil, fmt.Errorf("error loading lending operations: %w", err)
+	}
+	in.localNonces = make(map[uint64]string)
+	for _, op := range all {
+		if op.MCA == mca && op.Relayer != nil && op.State != db.RheaStateNotExecuted {
+			in.localNonces[op.Relayer.Nonce] = op.ID
+		}
 	}
 	view.Admission = rheaAdmission(in)
 	e.walkMtx.Lock()
 	view.Admission.LastWalk = e.lastWalks[mca]
 	e.walkMtx.Unlock()
-	if view.Admission.RecoveryUnresolved {
+	if view.Admission.VerifiedBelow < view.Admission.Nonce {
 		e.poke()
 	}
 	return view, nil
@@ -1119,6 +1329,9 @@ func (e *rheaEngine) readAccount(ctx context.Context, view *RheaAccountView, ids
 	if err != nil {
 		return err
 	}
+	if near, err := unlockedNEAR(acctView); err == nil {
+		view.UnlockedNEAR = near.String()
+	}
 	view.CodeHash, view.LatestCodeHash = acctView.GlobalContractHash, latest
 	view.CodeIsLatest = acctView.GlobalContractHash != "" && acctView.GlobalContractHash == latest
 
@@ -1150,20 +1363,29 @@ func (e *rheaEngine) readAccount(ctx context.Context, view *RheaAccountView, ids
 	listed := make(map[string]bool, len(e.dep.Markets))
 	for _, m := range e.dep.Markets {
 		listed[m.TokenID] = true
+		supplied := pos.SuppliedBalance(m.TokenID)
+		unavailable := func(err error) {
+			e.log.Meter("position-view:"+m.TokenID, 10*time.Minute).Warnf("Lending position in %s unavailable: %v", m.Symbol, err)
+			view.Positions = append(view.Positions, &RheaPosition{
+				Symbol: m.Symbol, TokenID: m.TokenID, SuppliedInternal: supplied.String(), Unavailable: err.Error(),
+			})
+		}
 		a, _, err := e.reader.Asset(ctx, m.TokenID, blockHash)
 		if err != nil {
-			return err
+			unavailable(err)
+			continue
 		}
 		md, _, err := e.reader.FTMetadata(ctx, m.TokenID, blockHash)
 		if err != nil {
-			return err
+			unavailable(err)
+			continue
 		}
 		bal, _, err := e.reader.FTBalance(ctx, m.TokenID, mca, blockHash)
 		if err != nil {
-			return err
+			unavailable(err)
+			continue
 		}
 		x := a.Config.ExtraDecimals
-		supplied := pos.SuppliedBalance(m.TokenID)
 		var supplyUnavailable string
 		if _, err := e.marketUSDRate(m); err != nil {
 			supplyUnavailable = err.Error()
@@ -1200,7 +1422,72 @@ func (e *rheaEngine) readAccount(ctx context.Context, view *RheaAccountView, ids
 // in wallet/db.
 type RheaOp = db.RheaOp
 
-// RheaOps returns every lending operation, newest first.
+// RheaOps returns every lending operation, newest first. An operation that
+// is backing off carries the time of its next attempt (RetryAt).
 func (c *Core) RheaOps() ([]*RheaOp, error) {
-	return c.db.RheaOps()
+	ops, err := c.db.RheaOps()
+	if err != nil {
+		return nil, err
+	}
+	if eng, err := c.rheaEngine(); err == nil {
+		eng.stampRetryAt(ops)
+	}
+	return ops, nil
+}
+
+// RheaDismissOp dismisses an unresolved lending operation whose evidence is
+// final (RheaOp.EvidenceFinal): a supply whose delivery is unresolved, a
+// withdrawal or sweep whose nonce was consumed by an exec that could not be
+// attributed, a sweep whose exec evidence is contradictory, or a withdrawal
+// or sweep leg refund that could not be attributed. A creation supply can
+// be dismissed only once it can no longer create the account. Dismissal
+// moves no funds and changes no amounts; the operation stops polling, leaves
+// the active set, releases any guard it held, and keeps its history with a
+// dismissal note. Dismissing a dismissed operation returns it unchanged.
+func (c *Core) RheaDismissOp(id string) (*RheaOp, error) {
+	eng, err := c.rheaEngine()
+	if err != nil {
+		return nil, err
+	}
+	return eng.dismissOp(id)
+}
+
+func (e *rheaEngine) dismissOp(id string) (*RheaOp, error) {
+	e.opMtx.Lock()
+	op, err := e.db.RheaOp(id)
+	if err != nil {
+		e.opMtx.Unlock()
+		return nil, err
+	}
+	if op.Dismissal != nil {
+		e.opMtx.Unlock()
+		return op, nil
+	}
+	if !db.RheaUnresolvedStates[op.State] || op.Terminal() {
+		e.opMtx.Unlock()
+		return nil, fmt.Errorf("operation %s is %s, which cannot be dismissed", id, op.State)
+	}
+	if !op.EvidenceFinal {
+		e.opMtx.Unlock()
+		return nil, fmt.Errorf("operation %s cannot be dismissed until its evidence is final", id)
+	}
+	if op.Kind == db.RheaOpSupply && op.Creation && op.NoAccountProof == nil {
+		e.opMtx.Unlock()
+		return nil, fmt.Errorf("operation %s may still create the lending account and cannot be dismissed", id)
+	}
+	op.Dismissal = &db.RheaDismissal{
+		At:   e.now(),
+		Note: fmt.Sprintf("dismissed in %s on final evidence; no funds moved", op.State),
+	}
+	if err := e.db.StoreRheaOp(op); err != nil {
+		e.opMtx.Unlock()
+		return nil, fmt.Errorf("error storing the dismissal: %w", err)
+	}
+	e.opMtx.Unlock()
+	e.clearAttributionBackoff(id)
+	e.clearResubmitInterval(id)
+	e.log.Infof("Operation %s dismissed in %s: %s", id, op.State, op.Notes)
+	e.notify(newRheaOpNote(op, "Operation dismissed",
+		fmt.Sprintf("Lending operation %s was dismissed. No funds were moved.", id), db.Data))
+	return op, nil
 }
