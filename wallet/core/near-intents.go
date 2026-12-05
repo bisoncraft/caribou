@@ -1145,6 +1145,27 @@ func intentsWalletAddress(w *xcWallet, rotate bool) (string, error) {
 	return "", fmt.Errorf("the %s address has no transparent receiver for a swap to pay", unbip(w.AssetID))
 }
 
+// intentsSwapAddress is intentsWalletAddress for a wallet of core. A deposit
+// address that the call changed is stored and announced in a wallet state
+// note, as NewDepositAddress does. Without that the database and the
+// receive views keep the address the wallet has moved on from, and after a
+// restart core returns to it, possibly to an address a swap has already
+// been paid at. The address is stored whether or not the call then fails,
+// since the wallet holds the new one either way. A failure to store it is
+// logged and does not fail the quote: the address the swap names is the
+// wallet's own in any case.
+func (c *Core) intentsSwapAddress(w *xcWallet, rotate bool) (string, error) {
+	held := w.currentDepositAddress()
+	addr, err := intentsWalletAddress(w, rotate)
+	if current := w.currentDepositAddress(); current != held {
+		if dbErr := c.storeDepositAddress(w.AssetID, current); dbErr != nil {
+			c.log.Errorf("Error storing the new %s deposit address: %v", unbip(w.AssetID), dbErr)
+		}
+		c.notify(newWalletStateNote(w.state()))
+	}
+	return addr, err
+}
+
 // intentsPair resolves both legs of a swap pair against the catalog and
 // the wallet set. Chain natives resolve via the catalog's native entry;
 // tokens resolve by contract address.
@@ -1175,9 +1196,10 @@ func (c *Core) intentsPair(ctx context.Context, eng *intentsEngine, originAssetI
 // recipient addresses are always the wallets' own (seed-derived), so every
 // value path terminates at recoverable addresses. For a wallet that already
 // holds an address, only a quote for a swap (dry clear) asks for a new one; a
-// preview asks only when none is held (see intentsWalletAddress). atoms is denominated in
-// the origin wallet's atomic unit for an EXACT_INPUT quote and the
-// destination wallet's for EXACT_OUTPUT, matching the service's amount
+// preview asks only when none is held (see intentsWalletAddress). An address
+// that changes is stored and announced (see intentsSwapAddress). atoms is
+// denominated in the origin wallet's atomic unit for an EXACT_INPUT quote and
+// the destination wallet's for EXACT_OUTPUT, matching the service's amount
 // semantics for each swap type.
 func (c *Core) intentsQuoteRequest(dry, exactOutput bool, origin, dest *intents.Token, originWallet, destWallet *xcWallet, atoms uint64, slippageBps int) (*intents.QuoteRequest, error) {
 	swapType := intents.SwapTypeExactInput
@@ -1190,11 +1212,11 @@ func (c *Core) intentsQuoteRequest(dry, exactOutput bool, origin, dest *intents.
 	if err != nil {
 		return nil, err
 	}
-	refundTo, err := intentsWalletAddress(originWallet, !dry)
+	refundTo, err := c.intentsSwapAddress(originWallet, !dry)
 	if err != nil {
 		return nil, fmt.Errorf("error getting refund address: %w", err)
 	}
-	recipient, err := intentsWalletAddress(destWallet, !dry)
+	recipient, err := c.intentsSwapAddress(destWallet, !dry)
 	if err != nil {
 		return nil, fmt.Errorf("error getting recipient address: %w", err)
 	}

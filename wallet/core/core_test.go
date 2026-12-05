@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -103,6 +104,12 @@ type TDB struct {
 	// argument. nil means the method was never called.
 	savedDisabledRateSources []string
 
+	// walletAddrs records the address of each SetWalletAddress call by
+	// asset, and setWalletAddrErr is what the calls return.
+	walletAddrMtx    sync.Mutex
+	walletAddrs      map[uint32][]string
+	setWalletAddrErr error
+
 	// intentsSwaps is a live in-memory implementation of the IntentsSwap
 	// methods, keyed by deposit address, so the swap engine's
 	// read-modify-write paths can run against the stub.
@@ -126,7 +133,21 @@ func (tdb *TDB) SetWalletPassword(assetID uint32, newPW []byte) error {
 }
 
 func (tdb *TDB) SetWalletAddress(assetID uint32, addr string) error {
-	return nil
+	tdb.walletAddrMtx.Lock()
+	defer tdb.walletAddrMtx.Unlock()
+	if tdb.walletAddrs == nil {
+		tdb.walletAddrs = make(map[uint32][]string)
+	}
+	tdb.walletAddrs[assetID] = append(tdb.walletAddrs[assetID], addr)
+	return tdb.setWalletAddrErr
+}
+
+// storedWalletAddrs returns the addresses SetWalletAddress was given for an
+// asset, in order.
+func (tdb *TDB) storedWalletAddrs(assetID uint32) []string {
+	tdb.walletAddrMtx.Lock()
+	defer tdb.walletAddrMtx.Unlock()
+	return slices.Clone(tdb.walletAddrs[assetID])
 }
 
 func (tdb *TDB) UpdateBalance(assetID uint32, balance *db.Balance) error {

@@ -93,7 +93,9 @@ core-level feature rather than a NEAR-wallet feature.
   amount and the deposit address public, not the funds it was paid from. A
   refund address that is never paid is known to the service and need not
   appear on the chain. Each swap asks the wallet for a new address, and the
-  wallet gives the held one again until it has seen it used. A preview, a
+  wallet gives the held one again until it has seen it used. A new address
+  becomes the wallet's deposit address: it is stored and announced like one
+  asked for from the receive view. A preview, a
   dry quote, names the held address and asks for one only when none is
   held, so that the previews of an open swap form neither read the
   wallet's history each time nor move the rotation on. The rotation
