@@ -379,6 +379,24 @@ func (t *TxTree) Complete() error {
 	return nil
 }
 
+// BlockHashes returns the distinct hashes of the blocks that hold the
+// transaction outcome and every receipt outcome, in reported order.
+func (t *TxTree) BlockHashes() []string {
+	var hs []string
+	seen := make(map[string]bool)
+	add := func(o *Outcome) {
+		if o != nil && o.BlockHash != "" && !seen[o.BlockHash] {
+			seen[o.BlockHash] = true
+			hs = append(hs, o.BlockHash)
+		}
+	}
+	add(t.Outcome)
+	for _, id := range t.order {
+		add(t.receipts[id].Outcome)
+	}
+	return hs
+}
+
 // EvidenceAvailable returns nil when every receipt with an outcome was
 // also reported as a receipt (with its actions, for action receipts). The
 // call-based extractors require it.
@@ -573,7 +591,10 @@ func (t *TxTree) BurrowEvents(burrow string) ([]*BurrowEvent, error) {
 // verifier paid Amount of Token out of AccountID's balance to ReceiverID,
 // with Msg when the payout was an ft_transfer_call.
 type VerifierWithdrawal struct {
-	ReceiptID  string
+	ReceiptID string
+	// IntentHash is the hash of the intent that withdrew, which the 1Click
+	// status lists among the swap's intentHashes.
+	IntentHash string
 	AccountID  string
 	Token      string
 	ReceiverID string
@@ -584,6 +605,7 @@ type VerifierWithdrawal struct {
 // VerifierWithdrawals returns the verifier's ft_withdraw events.
 func (t *TxTree) VerifierWithdrawals(verifier string) ([]*VerifierWithdrawal, error) {
 	type item struct {
+		IntentHash string `json:"intent_hash"`
 		AccountID  string `json:"account_id"`
 		Token      string `json:"token"`
 		ReceiverID string `json:"receiver_id"`
@@ -597,7 +619,8 @@ func (t *TxTree) VerifierWithdrawals(verifier string) ([]*VerifierWithdrawal, er
 			return err
 		}
 		out = append(out, &VerifierWithdrawal{
-			ReceiptID: e.ReceiptID, AccountID: it.AccountID, Token: it.Token, ReceiverID: it.ReceiverID, Amount: amt, Msg: it.Msg,
+			ReceiptID: e.ReceiptID, IntentHash: it.IntentHash, AccountID: it.AccountID, Token: it.Token, ReceiverID: it.ReceiverID,
+			Amount: amt, Msg: it.Msg,
 		})
 		return nil
 	})

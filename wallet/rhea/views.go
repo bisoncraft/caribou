@@ -257,14 +257,14 @@ type Asset struct {
 
 func (a *Asset) UnmarshalJSON(b []byte) error {
 	var v struct {
-		TokenID           string `json:"token_id"`
-		Supplied          Pool   `json:"supplied"`
-		Borrowed          Pool   `json:"borrowed"`
-		MarginDebt        Pool   `json:"margin_debt"`
-		MarginPendingDebt string `json:"margin_pending_debt"`
-		Reserved          string `json:"reserved"`
-		ProtFee           string `json:"prot_fee"`
-		SupplyAPR         string `json:"supply_apr"`
+		TokenID           string  `json:"token_id"`
+		Supplied          Pool    `json:"supplied"`
+		Borrowed          Pool    `json:"borrowed"`
+		MarginDebt        Pool    `json:"margin_debt"`
+		MarginPendingDebt *string `json:"margin_pending_debt"`
+		Reserved          *string `json:"reserved"`
+		ProtFee           *string `json:"prot_fee"`
+		SupplyAPR         string  `json:"supply_apr"`
 		Config            *struct {
 			ExtraDecimals *uint8  `json:"extra_decimals"`
 			CanDeposit    *bool   `json:"can_deposit"`
@@ -299,17 +299,24 @@ func (a *Asset) UnmarshalJSON(b []byte) error {
 	if a.MarginDebt.Balance == nil {
 		a.MarginDebt = Pool{Shares: new(big.Int), Balance: new(big.Int)}
 	}
+	// The amounts that enter AvailableLiquidity are required: a missing
+	// pending margin debt would read as zero and overstate what Burrow can
+	// pay out. Every current market reports all three.
 	var err error
 	for _, f := range []struct {
-		dst **big.Int
-		s   string
-	}{{&a.MarginPendingDebt, v.MarginPendingDebt}, {&a.Reserved, v.Reserved}, {&a.ProtFee, v.ProtFee}} {
-		if f.s == "" {
-			*f.dst = new(big.Int)
-			continue
+		name string
+		dst  **big.Int
+		s    *string
+	}{
+		{"margin_pending_debt", &a.MarginPendingDebt, v.MarginPendingDebt},
+		{"reserved", &a.Reserved, v.Reserved},
+		{"prot_fee", &a.ProtFee, v.ProtFee},
+	} {
+		if f.s == nil {
+			return fmt.Errorf("asset %s lacks %s", v.TokenID, f.name)
 		}
-		if *f.dst, err = parseAmount(f.s); err != nil {
-			return err
+		if *f.dst, err = parseAmount(*f.s); err != nil {
+			return fmt.Errorf("asset %s %s: %w", v.TokenID, f.name, err)
 		}
 	}
 	if c.SuppliedLimit != nil {

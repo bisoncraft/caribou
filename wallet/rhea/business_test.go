@@ -647,3 +647,26 @@ func TestSweepRelativeFeeCap(t *testing.T) {
 	p.Amount = big.NewInt(4750*50 - 1)
 	check("token fee above 2%", p, false)
 }
+
+// TestAttachDeposit attaches 0.00125 NEAR per storage deposit the business
+// pays: two for a withdrawal that registers the MCA with the token, one for
+// a plain withdrawal or a sweep out, none for a sweep into supply.
+func TestAttachDeposit(t *testing.T) {
+	w := validWithdrawParams()
+	reg := *w
+	reg.RegisterMCA = true
+	sweepOut := &SweepParams{DepositAddress: "0xabc"}
+	for name, tt := range map[string]struct {
+		deposits int
+		want     string
+	}{
+		"withdraw":          {w.StorageDeposits(), "1250000000000000000000"},
+		"withdraw register": {reg.StorageDeposits(), "2500000000000000000000"},
+		"sweep out":         {sweepOut.StorageDeposits(), "1250000000000000000000"},
+		"sweep to supply":   {(&SweepParams{}).StorageDeposits(), "0"},
+	} {
+		if got := AttachDeposit(tt.deposits); got != tt.want {
+			t.Errorf("%s: attach %s, want %s", name, got, tt.want)
+		}
+	}
+}

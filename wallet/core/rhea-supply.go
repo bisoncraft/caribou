@@ -25,7 +25,7 @@ import (
 
 	"github.com/bisoncraft/caribou/util/encode"
 	"github.com/bisoncraft/caribou/util/encrypt"
-	"github.com/bisoncraft/caribou/wallet/asset/near"
+	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 	"github.com/bisoncraft/caribou/wallet/db"
 	"github.com/bisoncraft/caribou/wallet/intents"
 	"github.com/bisoncraft/caribou/wallet/rhea"
@@ -118,7 +118,7 @@ type rheaSupplyPlan struct {
 	eng          *rheaEngine
 	ieng         *intentsEngine
 	market       *rhea.Market
-	block        *near.BlockHeader
+	block        *nearrpc.BlockHeader
 	identity     rheaIdentity
 	mca          string // empty when creating
 	creating     bool
@@ -126,13 +126,16 @@ type rheaSupplyPlan struct {
 	creationFee  *big.Int
 	creationMin  *big.Int
 	// usdRate is the market token's fiat rate (USD per whole token).
-	usdRate      float64
-	recipient    string
-	msg          string
-	asset        *rhea.Asset
-	wallet       *xcWallet
-	source       *intents.Token
-	dest         *intents.Token
+	usdRate   float64
+	recipient string
+	msg       string
+	asset     *rhea.Asset
+	wallet    *xcWallet
+	source    *intents.Token
+	dest      *intents.Token
+	// decimals is the market token's decimals from its on-chain metadata,
+	// used for every token-side amount.
+	decimals     int
 	req          *intents.QuoteRequest
 	resp         *intents.QuoteResponse
 	delivered    *big.Int
@@ -230,6 +233,18 @@ func (c *Core) planSupply(ctx context.Context, sourceAssetID uint32, tokenID str
 	if err := verifyMarketAsset(cat, p.dest.AssetID, p.market); err != nil {
 		return nil, err
 	}
+	// Token amounts are scaled by the token contract's own decimals. A
+	// catalog that disagrees describes a different token, or would price
+	// the delivery by the wrong scale, so the quote is refused.
+	md, _, err := eng.reader.FTMetadata(ctx, tokenID, B)
+	if err != nil {
+		return nil, fmt.Errorf("error reading the %s token metadata: %w", p.market.Symbol, err)
+	}
+	if int(md.Decimals) != p.dest.Decimals {
+		return nil, fmt.Errorf("the swap catalog lists %s with %d decimals, but the token contract has %d",
+			p.market.Symbol, p.dest.Decimals, md.Decimals)
+	}
+	p.decimals = int(md.Decimals)
 	var found bool
 	if p.wallet, found = c.wallet(sourceAssetID); !found {
 		return nil, newError(missingWalletErr, "no wallet found for %s", unbip(sourceAssetID))
@@ -305,7 +320,7 @@ func (c *Core) planSupply(ctx context.Context, sourceAssetID uint32, tokenID str
 		}
 	}
 	if p.creating {
-		if p.creationMin, err = creationMinimum(p.creationFee, p.dest.Decimals, p.usdRate); err != nil {
+		if p.creationMin, err = creationMinimum(p.creationFee, p.decimals, p.usdRate); err != nil {
 			return nil, err
 		}
 		if p.minDelivered.Cmp(p.creationMin) < 0 {
@@ -334,7 +349,7 @@ func creationMinimum(fee *big.Int, decimals int, price float64) (*big.Int, error
 // creationMinimumError names the creation minimum a quote's guaranteed
 // delivery falls short of.
 func (p *rheaSupplyPlan) creationMinimumError() error {
-	sym, d := p.market.Symbol, p.dest.Decimals
+	sym, d := p.market.Symbol, p.decimals
 	return fmt.Errorf("a supply that creates the lending account must guarantee a delivery of at least %s %s ($%s), "+
 		"the larger of twice the %s %s account creation fee and $%d; this quote guarantees %s %s; supply more",
 		formatBaseUnits(p.creationMin, d), sym, rheaUSD(p.creationMin, d, p.usdRate),
@@ -421,16 +436,62 @@ func (e *rheaEngine) corroborateNoMCA(ctx context.Context, id rhea.Identity, blo
 	return nil
 }
 
+// noAccountProof establishes that a creation supply in DELIVERY_UNRESOLVED
+// can no longer create its MCA. The caller has established that every
+// transaction 1Click reported for the delivery is final and fully reported,
+// and that delivery, the only one carrying the operation's message,
+// created no MCA. Beyond that the proof requires:
+//
+//   - the quote deadline passed, so 1Click starts no new swap for the
+//     deposit;
+//   - a final block above every block of the delivery transaction, at which
+//     every configured endpoint reports no MCA for the identity.
+//
+// Any read that fails, and any endpoint reporting an account, leaves the
+// guard in place.
+func (e *rheaEngine) noAccountProof(ctx context.Context, op *RheaOp, delivery *rhea.TxTree) (*db.RheaNoAccountProof, error) {
+	if !e.now().After(op.Leg.Deadline) {
+		return nil, fmt.Errorf("the quote deadline %s has not passed", op.Leg.Deadline.UTC().Format(time.RFC3339))
+	}
+	id, err := rhea.ParseIdentity(op.Identity)
+	if err != nil {
+		return nil, err
+	}
+	block, err := e.chain.FinalBlock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hashes := delivery.BlockHashes()
+	if len(hashes) == 0 {
+		return nil, errors.New("the delivery transaction names no blocks")
+	}
+	for _, h := range hashes {
+		b, err := e.chain.BlockByHash(ctx, h)
+		if err != nil {
+			return nil, fmt.Errorf("delivery block %s: %w", h, err)
+		}
+		if b.Height >= block.Height {
+			return nil, fmt.Errorf("delivery block %d is not below the final block %d", b.Height, block.Height)
+		}
+	}
+	if err := e.corroborateNoMCA(ctx, id, block.Hash); err != nil {
+		return nil, err
+	}
+	return &db.RheaNoAccountProof{DeliveryTx: delivery.Hash, BlockHeight: block.Height, BlockHash: block.Hash}, nil
+}
+
 // checkCreationGuard refuses a second creation supply for an identity
-// while an earlier one is unresolved locally. It is checked when planning
-// and again under opMtx immediately before the operation is persisted.
+// while an earlier one is unresolved locally. A creation that can no longer
+// create the account (RheaOp.NoAccountProof) holds no guard. It is checked
+// when planning and again under opMtx immediately before the operation is
+// persisted.
 func (e *rheaEngine) checkCreationGuard(id rheaIdentity) error {
 	active, err := e.db.ActiveRheaOps()
 	if err != nil {
 		return fmt.Errorf("error loading lending operations: %w", err)
 	}
 	for _, op := range active {
-		if op.Kind == db.RheaOpSupply && op.Creation && op.Identity == string(id.Identity) {
+		if op.Kind == db.RheaOpSupply && op.Creation && op.Identity == string(id.Identity) && op.NoAccountProof == nil {
 			return fmt.Errorf("an account creation supply (%s) is still in progress", op.ID)
 		}
 	}
@@ -647,7 +708,7 @@ func (c *Core) RheaSupplyPreview(ctx context.Context, sourceAssetID uint32, toke
 		SourceAssetID: sourceAssetID,
 		TokenID:       tokenID,
 		Symbol:        p.market.Symbol,
-		Decimals:      p.dest.Decimals,
+		Decimals:      p.decimals,
 		AtomsIn:       atomsIn,
 		AmountInUSD:   q.AmountInUsd,
 		Delivered:     p.delivered.String(),
@@ -662,10 +723,10 @@ func (c *Core) RheaSupplyPreview(ctx context.Context, sourceAssetID uint32, toke
 		Block:         rheaBlock(p.block),
 	}
 	if p.creating {
-		pv.CreationFee = creationFeeLine(p.market, p.dest.Decimals, p.creationCost, p.usdRate)
+		pv.CreationFee = creationFeeLine(p.market, p.decimals, p.creationCost, p.usdRate)
 		pv.CreationMinimum = &RheaCreationMinimum{
 			Amount: p.creationMin.String(),
-			USD:    rheaUSD(p.creationMin, p.dest.Decimals, p.usdRate),
+			USD:    rheaUSD(p.creationMin, p.decimals, p.usdRate),
 		}
 	}
 	return pv, nil
@@ -901,9 +962,105 @@ func supplyAttributing(op *RheaOp) bool {
 	return op.State == db.RheaStateDelivered || op.State == db.RheaStateDeliveryUnresolved
 }
 
+// creditHolder returns the operation other than id that claims the
+// delivery transaction or intent, or "" when none does. A failure to load
+// the operations is reported as a holder, so the claim fails closed. The
+// caller holds opMtx.
+func (e *rheaEngine) creditHolder(id, tx, intent string) string {
+	ops, err := e.db.RheaOps()
+	if err != nil {
+		e.log.Errorf("Error loading lending operations to check delivery claims: %v", err)
+		return "(operations unavailable)"
+	}
+	for _, op := range ops {
+		if op.ID == id || op.Leg == nil {
+			continue
+		}
+		if op.Leg.CreditedTx == tx || (intent != "" && op.Leg.CreditedIntent == intent) {
+			return op.ID
+		}
+	}
+	return ""
+}
+
+// rheaMaxReportedHashes bounds each hash list of a 1Click status that
+// attribution reads. A longer list leaves the operation unresolved without
+// a read per hash.
+const rheaMaxReportedHashes = 8
+
+// boundHashes drops empty and repeated hashes, keeping the reported order,
+// and keeps at most one more than rheaMaxReportedHashes, so a list over the
+// bound is still recognized as one.
+func boundHashes(hs []string) []string {
+	out := make([]string, 0, len(hs))
+	seen := make(map[string]bool, len(hs))
+	for _, h := range hs {
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+		if len(out) > rheaMaxReportedHashes {
+			break
+		}
+	}
+	return out
+}
+
+// legStatus reads the 1Click status of an operation's leg. A status whose
+// quote describes a different swap than the committed one (deposit
+// address, assets, input amount, recipient, or recipient message) is
+// rejected, and both hash lists are bounded and deduplicated.
+func (e *rheaEngine) legStatus(ctx context.Context, ieng *intentsEngine, op *RheaOp) (*intents.StatusResponse, error) {
+	st, err := ieng.client.Status(ctx, op.Leg.DepositAddress)
+	if err != nil {
+		return nil, err
+	}
+	if err := statusMatchesLeg(st, op.Leg); err != nil {
+		return nil, fmt.Errorf("1Click status for %s rejected: %w", op.ID, err)
+	}
+	st.SwapDetails.NearTxHashes = boundHashes(st.SwapDetails.NearTxHashes)
+	st.SwapDetails.IntentHashes = boundHashes(st.SwapDetails.IntentHashes)
+	return st, nil
+}
+
+// statusMatchesLeg checks the quote a status carries, when it carries one,
+// against the leg's committed quote. Fields the leg did not record are not
+// compared.
+func statusMatchesLeg(st *intents.StatusResponse, leg *db.RheaLeg) error {
+	q := st.QuoteResponse
+	if q == nil {
+		return nil
+	}
+	mismatch := func(field, got, want string, fold bool) error {
+		if want == "" || got == want || (fold && strings.EqualFold(got, want)) {
+			return nil
+		}
+		return fmt.Errorf("the status quote's %s is %q, not the committed %q", field, got, want)
+	}
+	for _, err := range []error{
+		mismatch("deposit address", q.Quote.DepositAddress, leg.DepositAddress, true),
+		mismatch("origin asset", q.Request.OriginAsset, leg.OriginAsset, false),
+		mismatch("destination asset", q.Request.DestinationAsset, leg.DestAsset, false),
+		mismatch("input amount", q.Quote.AmountIn, leg.AmountIn, false),
+		mismatch("recipient", q.Request.Recipient, leg.Recipient, true),
+		mismatch("recipient message", q.Request.CustomRecipientMsg, leg.CustomRecipientMsg, false),
+	} {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // updateOp applies f to the stored operation under opMtx and stores it when
 // f reports a change. It returns the stored operation, or nil when nothing
 // changed.
+//
+// A dismissed operation is never changed, so a poll in flight when the user
+// dismissed it cannot overwrite the dismissal or reactivate it. A state
+// change restarts the operation's attribution backoff, and leaving the
+// pending-business states ends its resubmission interval.
 func (e *rheaEngine) updateOp(id string, f func(op *RheaOp) bool) (*RheaOp, error) {
 	e.opMtx.Lock()
 	defer e.opMtx.Unlock()
@@ -911,11 +1068,21 @@ func (e *rheaEngine) updateOp(id string, f func(op *RheaOp) bool) (*RheaOp, erro
 	if err != nil {
 		return nil, err
 	}
+	if op.Dismissal != nil {
+		return nil, nil
+	}
+	prev := op.State
 	if !f(op) {
 		return nil, nil
 	}
 	if err := e.db.StoreRheaOp(op); err != nil {
 		return nil, err
+	}
+	if op.State != prev {
+		e.clearAttributionBackoff(id)
+		if !db.RheaPendingBusinessStates[op.State] {
+			e.clearResubmitInterval(id)
+		}
 	}
 	return op, nil
 }
@@ -955,7 +1122,7 @@ func (e *rheaEngine) pollSupply(ctx context.Context, op *RheaOp) error {
 		return errors.New("supply without a 1Click leg")
 	}
 	if supplyAttributing(op) {
-		return e.pollAttributing(ctx, op)
+		return e.backoffOnError(ctx, op, e.pollAttributing(ctx, op))
 	}
 	if opLeg(op).retireDue(e.now()) {
 		_, err := e.updateOp(op.ID, func(o *RheaOp) bool {
@@ -973,7 +1140,7 @@ func (e *rheaEngine) pollSupply(ctx context.Context, op *RheaOp) error {
 	if err != nil {
 		return err
 	}
-	status, err := ieng.client.Status(ctx, op.Leg.DepositAddress)
+	status, err := e.legStatus(ctx, ieng, op)
 	if err != nil && !errors.Is(err, intents.ErrSwapNotFound) {
 		return err
 	}
@@ -988,8 +1155,9 @@ func (e *rheaEngine) pollSupply(ctx context.Context, op *RheaOp) error {
 		if supplyAttributing(o) || !l.canAdopt(status.Status) {
 			return false
 		}
-		hashes := status.SwapDetails.NearTxHashes
-		changed := l.State != status.Status || l.Inferred || len(hashes) != len(o.Leg.NearTxHashes)
+		hashes, intentHashes := status.SwapDetails.NearTxHashes, status.SwapDetails.IntentHashes
+		changed := l.State != status.Status || l.Inferred || !sameStrings(hashes, o.Leg.NearTxHashes) ||
+			!sameStrings(intentHashes, o.Leg.IntentHashes)
 		if !changed {
 			return false
 		}
@@ -999,7 +1167,14 @@ func (e *rheaEngine) pollSupply(ctx context.Context, op *RheaOp) error {
 			l.RefundReason = r
 		}
 		setOpLeg(o, l)
-		o.Leg.NearTxHashes = hashes
+		o.Leg.NearTxHashes, o.Leg.IntentHashes = hashes, intentHashes
+		// A refund reported with NEAR transactions may follow a delivery
+		// the recipient kept: the operation is attributed from the
+		// receipts, and ends REFUNDED only on the proof pollAttributing
+		// requires (the delivery returned to the verifier in full).
+		if status.Status == intents.StatusRefunded && len(hashes) > 0 {
+			o.State = db.RheaStateDelivered
+		}
 		if o.State != prev {
 			e.log.Infof("Supply %s: %s → %s", o.ID, prev, o.State)
 		}
@@ -1014,7 +1189,10 @@ func (e *rheaEngine) pollSupply(ctx context.Context, op *RheaOp) error {
 			e.c.updateAssetBalance(updated.WalletAssetID)
 		}
 		if updated.State == db.RheaStateDelivered {
-			return e.attributeOp(ctx, updated)
+			if status.Status == intents.StatusRefunded {
+				return e.backoffOnError(ctx, updated, e.pollAttributing(ctx, updated))
+			}
+			return e.attributeOp(ctx, updated, true)
 		}
 	}
 	if fresh, err := e.db.RheaOp(op.ID); err == nil && !legTerminal(fresh.State) && !supplyAttributing(fresh) {
@@ -1099,26 +1277,40 @@ func (e *rheaEngine) applyOpTimeout(id string) {
 // recipient kept tokens (RheaLeg.Received). Every currently reported
 // transaction is examined before the refund is considered; missing or
 // unreadable evidence is never taken as proof nothing was received.
+//
+// The attribution backoff is checked before any network read, the 1Click
+// status included, so an operation that stays unresolved costs a few reads
+// per backoff interval.
 func (e *rheaEngine) pollAttributing(ctx context.Context, op *RheaOp) error {
+	if !e.attributionDue(op.ID) {
+		return nil
+	}
 	ieng, err := e.oneClick()
 	if err != nil {
 		return err
 	}
-	status, err := ieng.client.Status(ctx, op.Leg.DepositAddress)
+	status, err := e.legStatus(ctx, ieng, op)
 	if err != nil {
 		e.log.Meter("attr-status:"+op.ID, 10*time.Minute).Warnf("1Click status for supply %s unavailable: %v", op.ID, err)
 		status = nil
 	}
 	if status != nil {
-		hs := status.SwapDetails.NearTxHashes
+		hs, ihs := status.SwapDetails.NearTxHashes, status.SwapDetails.IntentHashes
 		updated, err := e.updateOp(op.ID, func(o *RheaOp) bool {
-			if !supplyAttributing(o) || len(hs) == 0 || sameStrings(hs, o.Leg.NearTxHashes) {
+			if !supplyAttributing(o) || (sameStrings(hs, o.Leg.NearTxHashes) && sameStrings(ihs, o.Leg.IntentHashes)) {
 				return false
 			}
-			o.Leg.NearTxHashes = hs
-			// The refund proof holds only for the transaction set it was
+			// A change to either list replaces both, an empty list
+			// included: evidence 1Click withdrew is never kept, and an old
+			// intent list never authorizes a new transaction list. The
+			// refund proof, the received mark, the final-evidence mark,
+			// and the no-account proof hold only for the lists they were
 			// established on.
+			o.Leg.NearTxHashes, o.Leg.IntentHashes = hs, ihs
 			o.Leg.VerifierRefunded = false
+			o.Leg.Received = false
+			o.EvidenceFinal = false
+			o.NoAccountProof = nil
 			return true
 		})
 		if err != nil {
@@ -1126,13 +1318,12 @@ func (e *rheaEngine) pollAttributing(ctx context.Context, op *RheaOp) error {
 		}
 		if updated != nil {
 			op = updated
-			e.clearAttributionBackoff(op.ID)
 		}
 	}
-	if e.attributionDue(op.ID) {
-		if err := e.attributeOp(ctx, op); err != nil {
-			return err
-		}
+	// Without a status read in this pass the stored list may be stale: it
+	// is attributed, but establishes no new no-account proof.
+	if err := e.attributeOp(ctx, op, status != nil); err != nil {
+		return err
 	}
 	if status == nil || status.Status != intents.StatusRefunded {
 		return nil
@@ -1182,12 +1373,14 @@ func sameStrings(a, b []string) bool {
 	return true
 }
 
-// Attribution backoff: an unresolved attribution is retried after a delay
-// that doubles from rheaAttrMinDelay to rheaAttrMaxDelay, and immediately
-// when the transaction list changes.
+// Attribution backoff: an unresolved operation is retried after a delay
+// that doubles from rheaAttrMinDelay to rheaAttrMaxDelay. The delay covers
+// every network read of the retry, so an operation that never resolves
+// costs a few reads every two hours. A state change restarts it
+// (updateOp).
 const (
 	rheaAttrMinDelay = 30 * time.Second
-	rheaAttrMaxDelay = 10 * time.Minute
+	rheaAttrMaxDelay = 2 * time.Hour
 )
 
 func (e *rheaEngine) attributionDue(id string) bool {
@@ -1197,18 +1390,70 @@ func (e *rheaEngine) attributionDue(id string) bool {
 	return !ok || !e.now().Before(next)
 }
 
-func (e *rheaEngine) deferAttribution(id string) {
+// backoff doubles an operation's attribution delay, bounded by
+// rheaAttrMinDelay and maxDelay, and schedules the next attempt. It returns
+// the new delay.
+func (e *rheaEngine) backoff(id string, maxDelay time.Duration) time.Duration {
 	e.attrMtx.Lock()
 	defer e.attrMtx.Unlock()
 	d := e.attrDelay[id] * 2
 	if d < rheaAttrMinDelay {
 		d = rheaAttrMinDelay
 	}
-	if d > rheaAttrMaxDelay {
-		d = rheaAttrMaxDelay
+	if d > maxDelay {
+		d = maxDelay
 	}
 	e.attrDelay[id] = d
 	e.attrNext[id] = e.now().Add(d)
+	return d
+}
+
+// deferAttribution backs off an operation whose evidence is inconclusive.
+func (e *rheaEngine) deferAttribution(id, reason string) {
+	d := e.backoff(id, rheaAttrMaxDelay)
+	e.log.Debugf("Lending operation %s: next attempt in %s: %s", id, d, reason)
+}
+
+// backoffOnError backs off an operation after a due pass failed, and
+// returns the error. A business that may still be admitted backs off at
+// most rheaResubmitInterval, so its submission is followed promptly once
+// the failure clears. A canceled pass is not a failure.
+func (e *rheaEngine) backoffOnError(ctx context.Context, op *RheaOp, err error) error {
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	maxDelay := rheaAttrMaxDelay
+	if db.RheaPendingBusinessStates[op.State] {
+		maxDelay = rheaResubmitInterval
+	}
+	d := e.backoff(op.ID, maxDelay)
+	e.log.Warnf("Lending operation %s: next attempt in %s after an error: %v", op.ID, d, err)
+	return err
+}
+
+// retryAt returns when an operation's next attribution attempt is
+// scheduled, if it is backing off.
+func (e *rheaEngine) retryAt(id string) (time.Time, bool) {
+	e.attrMtx.Lock()
+	defer e.attrMtx.Unlock()
+	next, ok := e.attrNext[id]
+	if !ok || !e.now().Before(next) {
+		return time.Time{}, false
+	}
+	return next, true
+}
+
+// stampRetryAt sets RetryAt on the operations that are backing off.
+func (e *rheaEngine) stampRetryAt(ops []*RheaOp) {
+	for _, op := range ops {
+		op.RetryAt = nil
+		if !op.Active() {
+			continue
+		}
+		if t, ok := e.retryAt(op.ID); ok {
+			op.RetryAt = &t
+		}
+	}
 }
 
 func (e *rheaEngine) clearAttributionBackoff(id string) {
@@ -1216,6 +1461,14 @@ func (e *rheaEngine) clearAttributionBackoff(id string) {
 	defer e.attrMtx.Unlock()
 	delete(e.attrDelay, id)
 	delete(e.attrNext, id)
+}
+
+// clearResubmitInterval drops an operation's resubmission interval once it
+// can no longer be resubmitted.
+func (e *rheaEngine) clearResubmitInterval(id string) {
+	e.attrMtx.Lock()
+	defer e.attrMtx.Unlock()
+	delete(e.attrNext, rheaResubmitKey(id))
 }
 
 // supplyAttribution is the outcome of a delivery read from receipts.
@@ -1235,6 +1488,19 @@ type supplyAttribution struct {
 	// recipient transfer returned in full, the evidence a later 1Click
 	// refund needs.
 	VerifierRefunded bool
+	// final is set when the outcome rests on a final, fully reported tree
+	// whose events were all readable, so rereading it cannot change the
+	// outcome.
+	final bool
+	// unreadable marks an outcome left unresolved because the tree's
+	// events could not be decoded.
+	unreadable bool
+	// feeExcess describes account manager fees above the previewed
+	// creation fee.
+	feeExcess string
+	// tx and intent identify the delivery attributed, when one was
+	// selected.
+	tx, intent string
 }
 
 // supplyAttributionParams names what a delivery must show.
@@ -1246,10 +1512,26 @@ type supplyAttributionParams struct {
 	tokenID       string
 	msg           string
 	extraDecimals uint8
+	// intents are the intent hashes 1Click reported for the swap. When
+	// set, the delivery's verifier withdrawal must carry one of them.
+	intents map[string]bool
+	// minDelivered is the delivery floor the user accepted; nil for none.
+	minDelivered *big.Int
+	// creationFee is the creation fee previewed for a creating supply; nil
+	// for none.
+	creationFee *big.Int
 }
 
 func unresolved(reason string, args ...any) *supplyAttribution {
 	return &supplyAttribution{State: db.RheaStateDeliveryUnresolved, Reason: fmt.Sprintf(reason, args...)}
+}
+
+// unreadableEvents is an unresolved outcome caused by events that could not
+// be decoded.
+func unreadableEvents(reason string, args ...any) *supplyAttribution {
+	x := unresolved(reason, args...)
+	x.unreadable = true
+	return x
 }
 
 // attributeSupply reads a delivery's outcome from the receipt tree of the
@@ -1272,9 +1554,17 @@ func attributeSupply(tree *rhea.TxTree, p *supplyAttributionParams) *supplyAttri
 	if err := tree.EvidenceAvailable(); err != nil {
 		return unresolved("delivery receipts not fully reported: %v", err)
 	}
+	x := attributeFinalTree(tree, p)
+	x.final = !x.unreadable
+	return x
+}
+
+// attributeFinalTree is attributeSupply for a tree already known to be
+// final and fully reported.
+func attributeFinalTree(tree *rhea.TxTree, p *supplyAttributionParams) *supplyAttribution {
 	ws, err := tree.VerifierWithdrawals(p.verifier)
 	if err != nil {
-		return unresolved("verifier events unreadable: %v", err)
+		return unreadableEvents("verifier events unreadable: %v", err)
 	}
 	var w *rhea.VerifierWithdrawal
 	for _, x := range ws {
@@ -1288,9 +1578,17 @@ func attributeSupply(tree *rhea.TxTree, p *supplyAttributionParams) *supplyAttri
 	if w == nil {
 		return unresolved("no delivery to %s with this operation's message in %s", p.recipient, tree.Hash)
 	}
+	// The selected withdrawal itself must belong to this swap: its intent
+	// hash on the list 1Click reported for it.
+	if p.intents != nil && (w.IntentHash == "" || !p.intents[w.IntentHash]) {
+		return unresolved("the delivery in %s belongs to intent %q, not one reported for this swap", tree.Hash, w.IntentHash)
+	}
+	if p.minDelivered != nil && w.Amount.Cmp(p.minDelivered) < 0 {
+		return unresolved("the delivery of %s in %s is below the accepted floor of %s", w.Amount, tree.Hash, p.minDelivered)
+	}
 	res, err := tree.ResolvedTransfers()
 	if err != nil {
-		return unresolved("transfer resolutions unavailable: %v", err)
+		return unreadableEvents("transfer resolutions unavailable: %v", err)
 	}
 	find := func(sender, receiver string) (*rhea.ResolvedTransfer, error) {
 		var hit *rhea.ResolvedTransfer
@@ -1307,7 +1605,7 @@ func attributeSupply(tree *rhea.TxTree, p *supplyAttributionParams) *supplyAttri
 		}
 		return hit, nil
 	}
-	out := &supplyAttribution{Delivered: w.Amount, Fees: new(big.Int)}
+	out := &supplyAttribution{Delivered: w.Amount, Fees: new(big.Int), tx: tree.Hash, intent: w.IntentHash}
 
 	hop1, err := find(p.verifier, p.recipient)
 	if err != nil {
@@ -1336,7 +1634,9 @@ func attributeSupply(tree *rhea.TxTree, p *supplyAttributionParams) *supplyAttri
 	if p.mca == "" {
 		fees, err := tree.AccountManagerFees(p.dep.AccountManager)
 		if err != nil {
-			return unresolvedReceived("account manager events unreadable: %v", err)
+			x := unresolvedReceived("account manager events unreadable: %v", err)
+			x.unreadable = true
+			return x
 		}
 		for _, f := range fees {
 			if f.TokenID != p.tokenID {
@@ -1386,7 +1686,9 @@ func attributeSupply(tree *rhea.TxTree, p *supplyAttributionParams) *supplyAttri
 	}
 	evs, err := tree.BurrowEvents(p.dep.Burrow)
 	if err != nil {
-		return unresolvedReceived("Burrow events unreadable: %v", err)
+		x := unresolvedReceived("Burrow events unreadable: %v", err)
+		x.unreadable = true
+		return x
 	}
 	deposited := new(big.Int)
 	for _, ev := range evs {
@@ -1413,32 +1715,62 @@ func attributeSupply(tree *rhea.TxTree, p *supplyAttributionParams) *supplyAttri
 		out.Refunds = []db.RheaRefund{{Account: mca, Amount: out.Stranded.String()}}
 		out.Reason = fmt.Sprintf("%s refunded into the account", out.Stranded)
 	}
+	// The account manager takes its fees on chain; one above the previewed
+	// creation fee does not change what reached Burrow, and is noted.
+	if p.creationFee != nil && out.Fees.Cmp(p.creationFee) > 0 {
+		out.feeExcess = fmt.Sprintf("the account manager took %s in fees, more than the previewed creation fee of %s", out.Fees, p.creationFee)
+		out.Reason = strings.TrimPrefix(out.Reason+"; "+out.feeExcess, "; ")
+	}
 	return out
 }
 
 // attributeOp attributes a delivered supply from the receipt trees of the
 // NEAR transactions 1Click reported for it, refreshing the list from 1Click
 // when it is empty.
-func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp) error {
-	hashes := op.Leg.NearTxHashes
+//
+// fresh reports whether the operation's transaction list came from a 1Click
+// status read in the current pass; only a fresh list establishes a
+// no-account proof.
+func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, fresh bool) error {
+	hashes, intentHashes := op.Leg.NearTxHashes, op.Leg.IntentHashes
 	if len(hashes) == 0 {
+		fresh = true
 		ieng, err := e.oneClick()
 		if err != nil {
 			return err
 		}
-		status, err := ieng.client.Status(ctx, op.Leg.DepositAddress)
+		status, err := e.legStatus(ctx, ieng, op)
 		if err != nil {
 			return err
 		}
-		hashes = status.SwapDetails.NearTxHashes
+		hashes, intentHashes = status.SwapDetails.NearTxHashes, status.SwapDetails.IntentHashes
 		if len(hashes) > 0 {
 			if _, err := e.updateOp(op.ID, func(o *RheaOp) bool {
-				o.Leg.NearTxHashes = hashes
+				o.Leg.NearTxHashes, o.Leg.IntentHashes = hashes, intentHashes
 				return true
 			}); err != nil {
 				return err
 			}
 		}
+	}
+	if len(hashes) > rheaMaxReportedHashes || len(intentHashes) > rheaMaxReportedHashes {
+		reason := fmt.Sprintf("1Click reported more than %d NEAR transactions or intents; not read", rheaMaxReportedHashes)
+		if _, err := e.updateOp(op.ID, func(o *RheaOp) bool {
+			if !supplyAttributing(o) || (o.State == db.RheaStateDeliveryUnresolved && o.Notes == reason) {
+				return false
+			}
+			o.State, o.Notes, o.EvidenceFinal = db.RheaStateDeliveryUnresolved, reason, false
+			o.Leg.VerifierRefunded = false
+			return true
+		}); err != nil {
+			return err
+		}
+		e.deferAttribution(op.ID, reason)
+		return nil
+	}
+	intentSet := make(map[string]bool, len(intentHashes))
+	for _, h := range intentHashes {
+		intentSet[h] = true
 	}
 	extra := uint8(0)
 	if a, _, err := e.reader.Asset(ctx, op.TokenID, ""); err == nil {
@@ -1457,6 +1789,18 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp) error {
 	}
 	if op.Creation {
 		params.mca = ""
+	}
+	params.intents = intentSet
+	var err error
+	if op.MinDelivered != "" {
+		if params.minDelivered, err = parseTokenAmount(op.MinDelivered); err != nil {
+			return fmt.Errorf("bad persisted delivery floor: %w", err)
+		}
+	}
+	if op.Creation && op.CreationFee != "" {
+		if params.creationFee, err = parseTokenAmount(op.CreationFee); err != nil {
+			return fmt.Errorf("bad persisted creation fee: %w", err)
+		}
 	}
 	// Every reported transaction is read, strictly: the delivery must be
 	// carried by exactly one of them, as a delivery of this operation's
@@ -1477,7 +1821,7 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp) error {
 			continue
 		}
 		seen[h] = true
-		raw, err := e.chain.TxStatus(ctx, h, rheaVerifier, near.TxWaitNone)
+		raw, err := e.chain.TxStatus(ctx, h, rheaVerifier, nearrpc.TxWaitNone)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", h, err))
 			continue
@@ -1496,12 +1840,25 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp) error {
 			errs = append(errs, fmt.Sprintf("%s: %v", h, err))
 			continue
 		}
-		carries := false
+		// A withdrawal to the recipient with this operation's message
+		// counts as this swap's delivery only when its intent hash is on
+		// the reported list. One with any other intent hash is another
+		// swap's delivery, which keeps the attribution unresolved.
+		carries, foreign := false, false
+		var foreignIntent string
 		for _, w := range ws {
-			if w.ReceiverID == params.recipient && w.Token == params.tokenID && w.Msg == params.msg {
-				carries = true
-				break
+			if w.ReceiverID != params.recipient || w.Token != params.tokenID || w.Msg != params.msg {
+				continue
 			}
+			if w.IntentHash != "" && intentSet[w.IntentHash] {
+				carries = true
+			} else {
+				foreign, foreignIntent = true, w.IntentHash
+			}
+		}
+		if foreign {
+			errs = append(errs, fmt.Sprintf("%s: carries a delivery for intent %q, not one reported for this swap", h, foreignIntent))
+			continue
 		}
 		if carries {
 			matches = append(matches, tree)
@@ -1543,18 +1900,42 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp) error {
 	if len(matches) != 1 || len(errs) > 0 {
 		result.VerifierRefunded = false
 	}
-	if result.State == db.RheaStateDeliveryUnresolved {
-		e.deferAttribution(op.ID)
-	} else {
-		e.clearAttributionBackoff(op.ID)
+	unresolvedState := result.State == db.RheaStateDeliveryUnresolved
+	evidenceFinal := unresolvedState && len(errs) == 0 && len(matches) == 1 && result.final
+	var proof *db.RheaNoAccountProof
+	if fresh && evidenceFinal && op.Creation && op.NoAccountProof == nil && result.MCA == "" {
+		var perr error
+		if proof, perr = e.noAccountProof(ctx, op, matches[0]); perr != nil {
+			e.log.Meter("no-account:"+op.ID, 30*time.Minute).Infof("Creation supply %s still holds the creation guard: %v", op.ID, perr)
+		}
 	}
 	updated, err := e.updateOp(op.ID, func(o *RheaOp) bool {
 		if !supplyAttributing(o) {
 			return false
 		}
-		changed := o.State != result.State || o.Notes != result.Reason
+		// Crediting a delivery claims its transaction and intent, checked
+		// and stored under opMtx with the attribution: a delivery already
+		// credited to another operation leaves this one unresolved,
+		// whichever operation is attributed first.
+		if !unresolvedState && result.tx != "" {
+			if holder := e.creditHolder(o.ID, result.tx, result.intent); holder != "" {
+				reason := fmt.Sprintf("the delivery in %s is already credited to operation %s", result.tx, holder)
+				unresolvedState = true
+				changed := o.State != db.RheaStateDeliveryUnresolved || o.Notes != reason || o.EvidenceFinal
+				o.State, o.Notes, o.EvidenceFinal = db.RheaStateDeliveryUnresolved, reason, false
+				o.Leg.VerifierRefunded = false
+				return changed
+			}
+			o.Leg.CreditedTx, o.Leg.CreditedIntent = result.tx, result.intent
+		}
+		changed := o.State != result.State || o.Notes != result.Reason || o.EvidenceFinal != evidenceFinal
 		o.State = result.State
 		o.Notes = result.Reason
+		o.EvidenceFinal = evidenceFinal
+		if proof != nil && o.NoAccountProof == nil && sameStrings(o.Leg.NearTxHashes, hashes) {
+			o.NoAccountProof = proof
+			changed = true
+		}
 		if result.MCA != "" && o.MCA == "" {
 			o.MCA = result.MCA
 		}
@@ -1570,12 +1951,14 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp) error {
 		if result.Stranded != nil && result.Stranded.Sign() > 0 {
 			o.Stranded = result.Stranded.String()
 		}
-		if result.Received && !o.Leg.Received {
-			o.Leg.Received = true
+		// The received mark and the refund proof are recomputed from the
+		// current lists by every attribution. An unresolved or ambiguous
+		// one clears the refund proof, so a received mark lost to an
+		// unreadable transaction never lets a refund through on its own.
+		if o.Leg.Received != result.Received {
+			o.Leg.Received = result.Received
 			changed = true
 		}
-		// The refund proof is recomputed by every attribution: an
-		// unresolved or ambiguous one clears it. Received stays set.
 		if o.Leg.VerifierRefunded != result.VerifierRefunded {
 			o.Leg.VerifierRefunded = result.VerifierRefunded
 			changed = true
@@ -1583,8 +1966,19 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp) error {
 		o.Refunds = result.Refunds
 		return changed
 	})
+	// The backoff is set after the update, which restarts it on a state
+	// change.
 	if err != nil {
 		return err
+	}
+	if unresolvedState {
+		e.deferAttribution(op.ID, result.Reason)
+	} else {
+		e.clearAttributionBackoff(op.ID)
+	}
+	if updated != nil && updated.NoAccountProof != nil && op.NoAccountProof == nil {
+		e.log.Infof("Creation supply %s can no longer create the account: delivery %s is final and created none, and every endpoint reports no account at block %d",
+			updated.ID, updated.NoAccountProof.DeliveryTx, updated.NoAccountProof.BlockHeight)
 	}
 	if updated != nil {
 		if updated.State == db.RheaStateDeliveryUnresolved {
@@ -1594,6 +1988,12 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp) error {
 				updated.ID, updated.State, updated.Delivered, updated.Fees, updated.Supplied, updated.MCA)
 		}
 		e.notifyOp(updated)
+		// Fees above the preview are raised once, when first recorded.
+		if x := result.feeExcess; x != "" && strings.Contains(updated.Notes, x) && !strings.Contains(op.Notes, x) {
+			e.log.Warnf("Supply %s: %s", updated.ID, x)
+			e.notify(newRheaOpNote(updated, "Account creation cost more than previewed",
+				fmt.Sprintf("Supply %s: %s", updated.ID, x), db.WarningLevel))
+		}
 	}
 	return nil
 }

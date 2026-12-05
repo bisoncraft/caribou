@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bisoncraft/caribou/util"
 )
@@ -212,4 +213,62 @@ func TestRelayerResponseLimits(t *testing.T) {
 	if _, err := c.History(context.Background(), "rhea001569.multica.near", 1, 5); err == nil {
 		t.Fatalf("HTTP error accepted")
 	}
+}
+
+func TestErrorText(t *testing.T) {
+	if got := ErrorText("bad\r\nnonce\x00 \xff!"); got != "bad  nonce  �!" {
+		t.Fatalf("sanitized %q", got)
+	}
+	long := strings.Repeat("é", ErrorTextLimit) // two bytes each
+	got := ErrorText(long)
+	if len(got) > ErrorTextLimit || !utf8.ValidString(got) || !strings.HasSuffix(got, "…") {
+		t.Fatalf("cut to %d bytes, valid %t: %q", len(got), utf8.ValidString(got), got[len(got)-8:])
+	}
+	if s := strings.Repeat("a", ErrorTextLimit); ErrorText(s) != s {
+		t.Fatalf("text at the limit changed")
+	}
+}
+
+func TestRelayerErrorBody(t *testing.T) {
+	body := "line one\r\nline two " + strings.Repeat("x", 4*ErrorTextLimit)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	c := NewRelayerClient(srv.URL, "", testLogger)
+	_, err := c.Config(context.Background())
+	if err == nil {
+		t.Fatal("error status accepted")
+	}
+	if msg := err.Error(); strings.ContainsAny(msg, "\r\n") || len(msg) > ErrorTextLimit+100 || !strings.Contains(msg, "line one  line two") {
+		t.Fatalf("error body not bounded or sanitized: %d bytes %q", len(msg), msg[:60])
+	}
+}
+
+// TestRelayerJSONErrorBound bounds and sanitizes a relayer error delivered
+// as HTTP 200 with a nonzero code, both in the RelayerError message and in
+// its Error text, including one built directly with raw text.
+func TestRelayerJSONErrorBound(t *testing.T) {
+	payload := strings.Repeat("x", 1<<20) + "\r\nFAKE LOG LINE"
+	body, _ := json.Marshal(map[string]any{"code": 500, "msg": payload})
+	var submitted map[string]any
+	srv := newRelayerServer(t, string(body), &submitted)
+	c := NewRelayerClient(srv.URL, "", testLogger)
+	key, req := signedTestRequest(t)
+	defer key.Zero()
+	_, err := c.Submit(context.Background(), testMCA, req)
+	var re *RelayerError
+	if !errors.As(err, &re) {
+		t.Fatalf("not a relayer error: %v", err)
+	}
+	bounded := func(what, s string) {
+		t.Helper()
+		if len(s) > ErrorTextLimit+100 || strings.ContainsAny(s, "\r\n") {
+			t.Fatalf("%s escaped the sanitizer: %d bytes, line break %t", what, len(s), strings.ContainsAny(s, "\r\n"))
+		}
+	}
+	bounded("Error", err.Error())
+	bounded("Msg", re.Msg)
+	bounded("Error of a raw RelayerError", (&RelayerError{Code: 1, Msg: payload}).Error())
 }

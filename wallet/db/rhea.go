@@ -83,6 +83,11 @@ const (
 	// RheaStateWithdrawn: the withdrawal's 1Click leg delivered to the
 	// wallet. Terminal.
 	RheaStateWithdrawn = "WITHDRAWN"
+	// RheaStateWithdrawnFromAccount: the withdrawal's 1Click leg delivered
+	// to the wallet, but the exec's Burrow withdrawal moved less into the
+	// MCA than was sent: the shortfall (RheaOp.DrawnFromAccount) came from
+	// the MCA's plain balance, and that much stayed supplied. Terminal.
+	RheaStateWithdrawnFromAccount = "WITHDRAWN_FROM_ACCOUNT"
 	// RheaStateNotExecuted: finalized chain state past the deadline shows
 	// the signed nonce unconsumed. Terminal.
 	RheaStateNotExecuted = "NOT_EXECUTED"
@@ -101,16 +106,17 @@ const (
 // refunds is not terminal: the refund returns to the MCA and is attributed
 // as STRANDED funds (see Terminal).
 var rheaTerminalStates = map[string]bool{
-	RheaStateSupplied:         true,
-	RheaStatePartial:          true,
-	RheaStateStranded:         true,
-	RheaStateWithdrawn:        true,
-	RheaStateNotExecuted:      true,
-	RheaStateExecFailed:       true,
-	IntentsStateExpired:       true,
-	IntentsStateDepositFailed: true,
-	intents.StatusRefunded:    true,
-	intents.StatusFailed:      true,
+	RheaStateSupplied:             true,
+	RheaStatePartial:              true,
+	RheaStateStranded:             true,
+	RheaStateWithdrawn:            true,
+	RheaStateWithdrawnFromAccount: true,
+	RheaStateNotExecuted:          true,
+	RheaStateExecFailed:           true,
+	IntentsStateExpired:           true,
+	IntentsStateDepositFailed:     true,
+	intents.StatusRefunded:        true,
+	intents.StatusFailed:          true,
 }
 
 // RheaPendingBusinessStates are the states in which a signed business may
@@ -119,6 +125,13 @@ var RheaPendingBusinessStates = map[string]bool{
 	RheaStateSigned:        true,
 	RheaStateSubmitted:     true,
 	RheaStateSubmitUnknown: true,
+}
+
+// RheaDraw is the part of another operation's STRANDED record that a
+// withdrawal's draw on the MCA's plain balance used up, in token base units.
+type RheaDraw struct {
+	OpID   string `json:"opID"`
+	Amount string `json:"amount"`
 }
 
 // RheaLeg is an operation's 1Click leg. Amounts are the quote's base-unit
@@ -146,9 +159,21 @@ type RheaLeg struct {
 	Status        string   `json:"status,omitempty"`
 	RefundReason  string   `json:"refundReason,omitempty"`
 	NearTxHashes  []string `json:"nearTxHashes,omitempty"`
+	// IntentHashes is the intent hash list 1Click reported with
+	// NearTxHashes, stored and replaced together with it: a delivery is
+	// attributed only through a verifier withdrawal whose intent hash is on
+	// the list reported with the transaction that carries it.
+	IntentHashes []string `json:"intentHashes,omitempty"`
+	// CreditedTx and CreditedIntent claim the delivery a supply was
+	// credited with: the transaction and the verifier withdrawal's intent
+	// hash. No two operations claim the same transaction or intent.
+	CreditedTx     string `json:"creditedTx,omitempty"`
+	CreditedIntent string `json:"creditedIntent,omitempty"`
 	// Received marks a delivery whose receipts show the recipient kept some
 	// of the tokens. A later 1Click refund report then contradicts the
-	// chain and is not adopted.
+	// chain and is not adopted. Like VerifierRefunded it is recomputed by
+	// every attribution from the current lists, and a list change clears
+	// it.
 	Received bool `json:"received,omitempty"`
 	// VerifierRefunded marks a delivery whose receipts, in a unique, final,
 	// fully reported transaction, show the verifier → recipient transfer
@@ -173,13 +198,42 @@ type RheaRelayerLeg struct {
 	Deadline time.Time `json:"deadline"`
 	BatchID  string    `json:"batchID,omitempty"`
 	TxHash   string    `json:"txHash,omitempty"`
-	// RelayerError is the relayer's error text, if any. It is not evidence
-	// that nothing was submitted.
+	// RelayerError is the relayer's error text, if any, made printable and
+	// cut to rhea.ErrorTextLimit bytes. It is not evidence that nothing was
+	// submitted.
 	RelayerError string `json:"relayerError,omitempty"`
 	// Unconfirmed marks a NOT_EXECUTED conclusion that rests on the MCA's
 	// nonce and deadline semantics (a stale or expired business cannot
 	// execute), which a funded test has yet to confirm.
 	Unconfirmed bool `json:"unconfirmed,omitempty"`
+	// SupersededBy and SupersedingBusiness name the exec that consumed the
+	// signed nonce with a different business: its transaction hash and the
+	// SHA-256 of that business's canonical encoding, in hex. Set with
+	// NOT_EXECUTED when the exec's receipt tree was final and fully
+	// reported; the nonce only rises, so the signed business can never be
+	// admitted.
+	SupersededBy        string `json:"supersededBy,omitempty"`
+	SupersedingBusiness string `json:"supersedingBusiness,omitempty"`
+}
+
+// RheaNoAccountProof is the evidence that a creation supply can no longer
+// create its MCA: the transaction carrying its delivery is final and fully
+// reported, it created no MCA, and every configured endpoint reported no
+// MCA for the identity at a final block above every block of that
+// transaction.
+type RheaNoAccountProof struct {
+	DeliveryTx  string `json:"deliveryTx"`
+	BlockHeight uint64 `json:"blockHeight"`
+	BlockHash   string `json:"blockHash"`
+}
+
+// RheaDismissal records that the user dismissed an unresolved operation. It
+// moves no funds and changes no amounts: the operation keeps its state,
+// amounts, refunds, and notes, and leaves the active set.
+type RheaDismissal struct {
+	At time.Time `json:"at"`
+	// Note says what was dismissed and on what evidence.
+	Note string `json:"note"`
 }
 
 // RheaRefund is an amount attributed to a refund and the account it went
@@ -216,6 +270,14 @@ type RheaOp struct {
 	// them within the swept amount. Once the sweep's exec moved its tokens,
 	// the covered records no longer count as funds in the MCA.
 	Covers []string `json:"covers,omitempty"`
+	// DrawnFromAccount is set on a withdrawal whose exec sent more than its
+	// Burrow withdrawal moved into the MCA: the token base units taken from
+	// the MCA's plain balance instead.
+	DrawnFromAccount string `json:"drawnFromAccount,omitempty"`
+	// Draws allocates DrawnFromAccount to the STRANDED records it used up,
+	// oldest first; each drawn amount no longer counts as funds in the MCA.
+	// Any rest of the draw was recovered balance, which no record names.
+	Draws []RheaDraw `json:"draws,omitempty"`
 
 	// Creation marks a supply that creates the MCA; CreationFee is the
 	// fee previewed for it and MinDelivered the delivery floor the user
@@ -236,6 +298,24 @@ type RheaOp struct {
 	USDIn  float64 `json:"usdIn,omitempty"`
 	USDOut float64 `json:"usdOut,omitempty"`
 
+	// EvidenceFinal is set while an unresolved operation's state rests on
+	// final, complete evidence: every transaction its resolution depends on
+	// was read final and fully reported, and that evidence still does not
+	// settle the outcome. Only such an operation can be dismissed. Each
+	// resolution pass recomputes it.
+	EvidenceFinal bool `json:"evidenceFinal,omitempty"`
+	// NoAccountProof is set on a creation supply in DELIVERY_UNRESOLVED once
+	// it can no longer create the MCA (see RheaNoAccountProof). It then no
+	// longer holds the creation guard or blocks sweeps. A changed 1Click
+	// transaction list clears it.
+	NoAccountProof *RheaNoAccountProof `json:"noAccountProof,omitempty"`
+	// Dismissal is set when the user dismissed the operation.
+	Dismissal *RheaDismissal `json:"dismissal,omitempty"`
+	// RetryAt is when an operation that is backing off will next be read.
+	// Core sets it when an operation is read for display; it is never
+	// stored (StoreRheaOp drops it).
+	RetryAt *time.Time `json:"retryAt,omitempty"`
+
 	Notes     string    `json:"notes,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
@@ -243,9 +323,13 @@ type RheaOp struct {
 
 // Terminal reports whether the operation's state is final. A withdrawal
 // or sweep leg that 1Click refunded is not: the refund still has to be
-// attributed. A terminal state the engine inferred locally (Leg.Inferred)
-// can still be superseded; see Active.
+// attributed. A dismissed operation is terminal whatever its state. A
+// terminal state the engine inferred locally (Leg.Inferred) can still be
+// superseded; see Active.
 func (op *RheaOp) Terminal() bool {
+	if op.Dismissal != nil {
+		return true
+	}
 	if op.Kind != RheaOpSupply && op.State == intents.StatusRefunded {
 		return false
 	}
@@ -259,7 +343,19 @@ func (op *RheaOp) Terminal() bool {
 // in the active set until a service-reported status supersedes the
 // inference or the engine retires it (RetireInference).
 func (op *RheaOp) Active() bool {
+	if op.Dismissal != nil {
+		return false
+	}
 	return !op.Terminal() || (op.Leg != nil && op.Leg.Inferred)
+}
+
+// RheaUnresolvedStates are the states an operation can be dismissed from:
+// active states in which the evidence does not settle the outcome.
+var RheaUnresolvedStates = map[string]bool{
+	RheaStateDeliveryUnresolved:        true,
+	RheaStateNonceConsumedUnattributed: true,
+	RheaStateExecuted:                  true,
+	intents.StatusRefunded:             true,
 }
 
 // RetireInference makes a locally inferred terminal leg state final,
@@ -329,7 +425,9 @@ func (d *kvDB) StoreRheaOp(op *RheaOp) error {
 		return errors.New("no operation ID")
 	}
 	op.UpdatedAt = time.Now()
-	return d.rheaOps.Set([]byte(op.ID), op, kvstore.WithReplace())
+	stored := *op
+	stored.RetryAt = nil
+	return d.rheaOps.Set([]byte(op.ID), &stored, kvstore.WithReplace())
 }
 
 // RheaOp fetches an operation by ID. It is ErrRheaOpNotFound if no record
@@ -399,10 +497,25 @@ type RheaAccount struct {
 	// verified, which is also the state of an MCA that has never admitted a
 	// business. A lost database restarts the walk from zero.
 	VerifiedBelow uint64 `json:"verifiedBelow"`
+	// ForeignExecs are execs on the MCA, found by the nonce walk, whose
+	// business was signed by this identity but matches no operation this
+	// installation recorded: another installation on the same seed, or a
+	// restored database. The most recent RheaMaxForeignExecs are kept.
+	ForeignExecs []RheaForeignExec `json:"foreignExecs,omitempty"`
 	// LastLookup is the local time of the last discovery that confirmed the
 	// binding.
 	LastLookup time.Time `json:"lastLookup"`
 	UpdatedAt  time.Time `json:"updatedAt"`
+}
+
+// RheaMaxForeignExecs bounds RheaAccount.ForeignExecs.
+const RheaMaxForeignExecs = 16
+
+// RheaForeignExec is an exec of a business this identity signed that no
+// local operation recorded.
+type RheaForeignExec struct {
+	Nonce  uint64 `json:"nonce"`
+	TxHash string `json:"txHash"`
 }
 
 // MarshalBinary encodes the stored record: version(1) || JSON.

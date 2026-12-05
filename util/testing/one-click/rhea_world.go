@@ -344,8 +344,11 @@ type rheaWorld struct {
 	// poke tells the 1Click side that a deposit address received tokens.
 	poke func(addr, txHash string)
 
-	mtx       sync.Mutex
-	st        *rheaState
+	mtx sync.Mutex
+	st  *rheaState
+	// intents maps a payout transaction to the intent hash its ft_withdraw
+	// event carries, which the swap's status lists in intentHashes.
+	intents   map[string]string
 	blocks    []*rheaBlock
 	byHash    map[string]*rheaBlock
 	warp      time.Duration
@@ -379,6 +382,7 @@ func newRheaWorld(cfg *RheaConfig, logger *log.Logger) *rheaWorld {
 		st:       newRheaState(),
 		byHash:   make(map[string]*rheaBlock),
 		txs:      make(map[string]*rheaTx),
+		intents:  make(map[string]string),
 		batches:  make(map[string]*rheaBatch),
 		history:  make(map[string][]*rheaHistory),
 		faults:   RheaFaults{FinalLag: 2},
@@ -633,8 +637,10 @@ func burrowLog(event, account, token string, amount *big.Int) string {
 	return eventLog("burrow", event, map[string]any{"account_id": account, "token_id": token, "amount": amount.String()})
 }
 
-func dip4WithdrawLog(account, token, receiver string, amount *big.Int, msg string) string {
-	d := map[string]any{"account_id": account, "token": token, "receiver_id": receiver, "amount": amount.String()}
+func dip4WithdrawLog(intentHash, account, token, receiver string, amount *big.Int, msg string) string {
+	d := map[string]any{
+		"intent_hash": intentHash, "account_id": account, "token": token, "receiver_id": receiver, "amount": amount.String(),
+	}
 	if msg != "" {
 		d["msg"] = msg
 	}

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bisoncraft/caribou/wallet/asset/near"
+	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 	"github.com/bisoncraft/caribou/wallet/db"
 	"github.com/bisoncraft/caribou/wallet/intents"
 	"github.com/bisoncraft/caribou/wallet/rhea"
@@ -356,6 +356,10 @@ func TestRheaSweepSupply(t *testing.T) {
 		if tt.state != db.RheaStateExecuted {
 			continue
 		}
+		// Contradictory evidence in a final, fully reported exec is final.
+		if !got.EvidenceFinal {
+			t.Errorf("%s: unresolved sweep evidence not final", tt.name)
+		}
 		// The dispatcher retries a sweep into supply without a 1Click leg,
 		// and corrected evidence resolves it.
 		r.chain.sweepSupplyTree("sweeptx", args, sweepGasFeeNEAR, "1000000", "1000000", true)
@@ -382,8 +386,8 @@ func TestRheaSweepRefusals(t *testing.T) {
 		{"no NEAR fee", nil, "", func(r *withdrawRig) { delete(r.sub.cfg.GasFee, rhea.GasTokenNEAR) }, "no NEAR fee"},
 		{"wrong fee account", nil, "", func(r *withdrawRig) { r.sub.cfg.CollectFeeAccountID = "evil.near" }, "collects fees"},
 		{"too little NEAR", nil, "", func(r *withdrawRig) {
-			r.chain.accounts[rheaTestMCA] = &near.AccountView{Amount: "5000000000000000000000", StorageUsage: 494, BlockHash: rheaTestBlockHash}
-		}, "unlocked NEAR"},
+			r.chain.accounts[rheaTestMCA] = &nearrpc.AccountView{Amount: "5000000000000000000000", StorageUsage: 494, BlockHash: rheaTestBlockHash}
+		}, "send NEAR to " + rheaTestMCA},
 		{"supply being delivered", nil, "", func(r *withdrawRig) {
 			if err := r.rig.db.StoreRheaOp(&db.RheaOp{ID: "s1", Kind: db.RheaOpSupply, State: db.RheaStateDelivered, MCA: rheaTestMCA,
 				TokenID: usdcTokenForTest, Leg: &db.RheaLeg{DepositAddress: "x", Status: intents.StatusSuccess}, CreatedAt: time.Now()}); err != nil {

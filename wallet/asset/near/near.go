@@ -28,6 +28,7 @@ import (
 	"github.com/bisoncraft/caribou/util/keygen"
 	"github.com/bisoncraft/caribou/wallet/asset"
 	"github.com/bisoncraft/caribou/wallet/asset/keystore"
+	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 	"github.com/bisoncraft/caribou/wallet/txdb"
 	"github.com/decred/base58"
 	"github.com/decred/dcrd/hdkeychain/v3"
@@ -1789,10 +1790,10 @@ func (w *NearWallet) rpcEndpoints() []string {
 			return eps
 		}
 	}
-	if eps, ok := DefaultRPCEndpoints[w.net]; ok {
+	if eps, ok := nearrpc.DefaultRPCEndpoints[w.net]; ok {
 		return eps
 	}
-	return DefaultRPCEndpoints[util.Mainnet]
+	return nearrpc.DefaultRPCEndpoints[util.Mainnet]
 }
 
 // pubKeyBase58 returns the NEAR-formatted public key string "ed25519:<base58>".

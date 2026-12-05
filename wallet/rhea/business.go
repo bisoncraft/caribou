@@ -382,6 +382,16 @@ func (bz *Business) Signer(sig string) (Identity, error) {
 	return RecoverPersonal(msg, sig)
 }
 
+// EncodedSigner recovers the identity behind a signature over the business
+// in any re-emitted encoding (see RecoverEncodedPersonal).
+func (bz *Business) EncodedSigner(sig string) (Identity, error) {
+	msg, err := bz.Canonical()
+	if err != nil {
+		return "", err
+	}
+	return RecoverEncodedPersonal(msg, sig)
+}
+
 // DeadlineFrom returns the deadline Caribou signs for a business prepared
 // against a final block with timestamp blockTime: DeadlineWindow later, at
 // millisecond precision.
@@ -752,6 +762,16 @@ type SweepParams struct {
 	DepositAddress string
 }
 
+// StorageDeposits is the number of NEP-145 storage deposits the business
+// makes: the deposit address's registration on a sweep out, none on a
+// sweep into supply.
+func (p *SweepParams) StorageDeposits() int {
+	if p.DepositAddress != "" {
+		return 1
+	}
+	return 0
+}
+
 func (p *SweepParams) validate(dep *Deployment) error {
 	w := &signingWindow{mca: p.MCA, tokenID: p.TokenID, blockTime: p.BlockTime, deadline: p.Deadline}
 	if err := w.validate(dep); err != nil {
@@ -878,7 +898,10 @@ func sameBusiness(got, want *Business) error {
 
 // SignedRequest is a signed business as the relayer accepts it.
 // AttachDeposit is the NEAR deposit the relayer attaches to exec; it is
-// outside the signature.
+// outside the signature. Caribou requests 0.00125 NEAR per storage deposit
+// the business makes, as the RHEA frontend does (two when it registers the
+// MCA with the token), but never relies on it: planning requires the MCA's
+// own unlocked NEAR to cover every deposit.
 type SignedRequest struct {
 	SignerWallet  Wallet
 	Business      *Business
@@ -928,7 +951,17 @@ func ParseSignedRequest(b []byte) (*SignedRequest, error) {
 	return &SignedRequest{SignerWallet: *v.SignerWallet, Business: v.Business, Signature: v.Signature, AttachDeposit: v.AttachDeposit}, nil
 }
 
-func (k *Key) signBusiness(b *Business) (*SignedRequest, error) {
+// AttachDeposit returns the exec deposit requested for a business making
+// the given number of NEP-145 storage deposits: StorageDeposit each.
+func AttachDeposit(storageDeposits int) string {
+	if storageDeposits <= 0 {
+		return "0"
+	}
+	d, _ := new(big.Int).SetString(StorageDeposit, 10)
+	return d.Mul(d, big.NewInt(int64(storageDeposits))).String()
+}
+
+func (k *Key) signBusiness(b *Business, storageDeposits int) (*SignedRequest, error) {
 	msg, err := b.Canonical()
 	if err != nil {
 		return nil, err
@@ -941,7 +974,7 @@ func (k *Key) signBusiness(b *Business) (*SignedRequest, error) {
 		SignerWallet:  k.id.Wallet(),
 		Business:      b,
 		Signature:     sig,
-		AttachDeposit: StorageDeposit,
+		AttachDeposit: AttachDeposit(storageDeposits),
 	}, nil
 }
 
@@ -952,7 +985,7 @@ func (k *Key) SignWithdraw(dep *Deployment, b *Business, p *WithdrawParams, now 
 	if err := ValidateWithdraw(dep, b, p, now); err != nil {
 		return nil, fmt.Errorf("refusing to sign: %w", err)
 	}
-	return k.signBusiness(b)
+	return k.signBusiness(b, p.StorageDeposits())
 }
 
 // SignSweep validates a sweep business against its approved parameters
@@ -961,7 +994,7 @@ func (k *Key) SignSweep(dep *Deployment, b *Business, p *SweepParams, now time.T
 	if err := ValidateSweep(dep, b, p, now); err != nil {
 		return nil, fmt.Errorf("refusing to sign: %w", err)
 	}
-	return k.signBusiness(b)
+	return k.signBusiness(b, p.StorageDeposits())
 }
 
 // ExecArgs are the arguments of an MCA exec call: a signed business.

@@ -335,3 +335,32 @@ func TestAPIRheaRateFieldsJSON(t *testing.T) {
 		t.Fatalf("unpriced market %s", markets[1]["supplyUnavailable"])
 	}
 }
+
+func TestAPIRheaDismissOp(t *testing.T) {
+	s, c, shutdown := newTServer(t, false)
+	defer shutdown()
+	post := func(body any) map[string]json.RawMessage {
+		t.Helper()
+		b, _ := json.Marshal(body)
+		rec := httptest.NewRecorder()
+		s.apiRheaDismissOp(rec, httptest.NewRequest(http.MethodPost, "/api/rhea/ops/dismiss", bytes.NewReader(b)))
+		var resp map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("bad response %q: %v", rec.Body.String(), err)
+		}
+		return resp
+	}
+	if resp := post(map[string]any{}); string(resp["ok"]) == "true" || len(c.rheaDismissed) != 0 {
+		t.Fatalf("dismiss without an ID: %v", resp)
+	}
+	resp := post(map[string]any{"id": "op1"})
+	var op core.RheaOp
+	if string(resp["ok"]) != "true" || json.Unmarshal(resp["op"], &op) != nil || op.ID != "op1" || op.Dismissal == nil ||
+		len(c.rheaDismissed) != 1 || c.rheaDismissed[0] != "op1" {
+		t.Fatalf("dismiss response %v, calls %v", resp, c.rheaDismissed)
+	}
+	c.rheaErr = errors.New("operation op1 cannot be dismissed until its evidence is final")
+	if resp := post(map[string]any{"id": "op1"}); string(resp["ok"]) == "true" {
+		t.Fatalf("refused dismissal reported as ok: %v", resp)
+	}
+}

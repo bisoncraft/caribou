@@ -1,7 +1,7 @@
 // This code is available on the terms of the project LICENSE.md file,
 // also available online at https://blueoakcouncil.org/license/1.0.0.
 
-package near
+package nearrpc
 
 import (
 	"context"
@@ -12,19 +12,6 @@ import (
 
 	"github.com/bisoncraft/caribou/util"
 )
-
-// DefaultArchivalRPCEndpoints ranks archival RPC providers per network.
-// Regular endpoints garbage-collect transactions after a few epochs
-// (roughly two to three days); TxStatus falls back to these for older
-// transactions. Both mainnet endpoints were verified on 2026-11-17 to serve
-// EXPERIMENTAL_tx_status, block, and historical query requests for
-// transactions the regular endpoints report as unknown.
-var DefaultArchivalRPCEndpoints = map[util.Network][]string{
-	util.Mainnet: {
-		"https://archival-rpc.mainnet.fastnear.com",
-		"https://archival-rpc.mainnet.near.org",
-	},
-}
 
 // ViewClientConfig configures a ViewClient.
 type ViewClientConfig struct {
@@ -46,8 +33,8 @@ type ViewClientConfig struct {
 // the wallet's endpoint failover. Responses are unauthenticated; finality
 // and block references describe what the answering endpoint reported.
 type ViewClient struct {
-	rpc      *rpcClient
-	archival *rpcClient // nil when no archival endpoint is configured
+	rpc      *Client
+	archival *Client // nil when no archival endpoint is configured
 }
 
 // NewViewClient creates a ViewClient.
@@ -59,7 +46,7 @@ func NewViewClient(cfg *ViewClientConfig, log util.Logger) (*ViewClient, error) 
 	if len(eps) == 0 {
 		return nil, fmt.Errorf("no NEAR RPC endpoints for network %s", cfg.Net)
 	}
-	rpc, err := newRPCClient(eps, cfg.TorProxy, log)
+	rpc, err := NewClient(eps, cfg.TorProxy, log)
 	if err != nil {
 		return nil, err
 	}
@@ -69,7 +56,7 @@ func NewViewClient(cfg *ViewClientConfig, log util.Logger) (*ViewClient, error) 
 		archEps = DefaultArchivalRPCEndpoints[cfg.Net]
 	}
 	if len(archEps) > 0 {
-		if c.archival, err = newRPCClient(archEps, cfg.TorProxy, log.SubLogger("ARCHIVAL")); err != nil {
+		if c.archival, err = NewClient(archEps, cfg.TorProxy, log.SubLogger("ARCHIVAL")); err != nil {
 			return nil, err
 		}
 	}
@@ -107,7 +94,7 @@ func (c *ViewClient) CallFunction(ctx context.Context, contractID, method string
 	if len(args) == 0 {
 		args = []byte("{}")
 	}
-	raw, err := c.rpc.call(ctx, "query", blockParams(map[string]any{
+	raw, err := c.rpc.Call(ctx, "query", blockParams(map[string]any{
 		"request_type": "call_function",
 		"account_id":   contractID,
 		"method_name":  method,
@@ -161,7 +148,7 @@ func (c *ViewClient) CallFunctionAll(ctx context.Context, contractID, method str
 	if len(args) == 0 {
 		args = []byte("{}")
 	}
-	raws, err := c.rpc.callEach(ctx, "query", map[string]any{
+	raws, err := c.rpc.CallEach(ctx, "query", map[string]any{
 		"request_type": "call_function",
 		"account_id":   contractID,
 		"method_name":  method,
@@ -215,7 +202,7 @@ type AccountView struct {
 // latest final block when blockHash is empty. A result for a block other
 // than the one named is an error.
 func (c *ViewClient) ViewAccount(ctx context.Context, accountID, blockHash string) (*AccountView, error) {
-	raw, err := c.rpc.call(ctx, "query", blockParams(map[string]any{
+	raw, err := c.rpc.Call(ctx, "query", blockParams(map[string]any{
 		"request_type": "view_account",
 		"account_id":   accountID,
 	}, blockHash))
@@ -254,10 +241,14 @@ type rpcBlockHeader struct {
 }
 
 func (c *ViewClient) block(ctx context.Context, params map[string]any) (*BlockHeader, error) {
-	raw, err := c.rpc.call(ctx, "block", params)
+	raw, err := c.rpc.Call(ctx, "block", params)
 	if err != nil {
 		return nil, err
 	}
+	return decodeBlock(raw)
+}
+
+func decodeBlock(raw json.RawMessage) (*BlockHeader, error) {
 	var resp struct {
 		Header rpcBlockHeader `json:"header"`
 	}
@@ -295,6 +286,33 @@ func (c *ViewClient) BlockByHash(ctx context.Context, blockHash string) (*BlockH
 	return h, nil
 }
 
+// BlockByHashAll returns the header of the block with the given hash as
+// every configured endpoint reports it, in configuration order. It is for
+// corroborating a block's height and time before acting on them
+// irreversibly: any endpoint that fails to answer, answers with an error,
+// or answers for another block fails the call.
+func (c *ViewClient) BlockByHashAll(ctx context.Context, blockHash string) ([]*BlockHeader, error) {
+	if blockHash == "" {
+		return nil, fmt.Errorf("BlockByHashAll needs a named block")
+	}
+	raws, err := c.rpc.CallEach(ctx, "block", map[string]any{"block_id": blockHash})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*BlockHeader, 0, len(raws))
+	for _, raw := range raws {
+		h, err := decodeBlock(raw)
+		if err != nil {
+			return nil, err
+		}
+		if h.Hash != blockHash {
+			return nil, fmt.Errorf("requested block %s, an endpoint returned %s", blockHash, h.Hash)
+		}
+		out = append(out, h)
+	}
+	return out, nil
+}
+
 // Transaction wait levels for TxStatus, in increasing order of finality.
 // TxWaitNone answers with whatever the endpoint currently knows; TxWaitFinal
 // holds the request until the transaction and all of its receipts are in
@@ -316,9 +334,9 @@ func (c *ViewClient) TxStatus(ctx context.Context, txHash, senderID, waitUntil s
 		"sender_account_id": senderID,
 		"wait_until":        waitUntil,
 	}
-	raw, err := c.rpc.call(ctx, "EXPERIMENTAL_tx_status", params)
-	if err != nil && c.archival != nil && (isUnknownTransaction(err) || isGarbageCollectedBlock(err)) {
-		raw, err = c.archival.call(ctx, "EXPERIMENTAL_tx_status", params)
+	raw, err := c.rpc.Call(ctx, "EXPERIMENTAL_tx_status", params)
+	if err != nil && c.archival != nil && (IsUnknownTransaction(err) || IsGarbageCollectedBlock(err)) {
+		raw, err = c.archival.Call(ctx, "EXPERIMENTAL_tx_status", params)
 	}
 	if err != nil {
 		return nil, err
@@ -331,12 +349,5 @@ func (c *ViewClient) TxStatus(ctx context.Context, txHash, senderID, waitUntil s
 // the transaction does not exist: it may not have seen it yet, or may have
 // dropped it.
 func IsUnknownTransaction(err error) bool {
-	return isUnknownTransaction(err)
-}
-
-// IsTimeout reports whether err is an endpoint's statement that a
-// transaction did not reach the requested wait level within its wait
-// window.
-func IsTimeout(err error) bool {
-	return isTimeoutError(err)
+	return IsCause(err, "UNKNOWN_TRANSACTION")
 }

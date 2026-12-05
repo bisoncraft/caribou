@@ -109,6 +109,10 @@ named. Record whether the fee amount matches what the account manager's
 fee events report for the creation.
 Execute. Expect the operation to reach `SUPPLIED`, the account to report
 the new MCA, and the supply in the positions. Record the MCA as `$MCA`.
+Expect the operation's leg to carry `intentHashes` alongside
+`nearTxHashes`, `creditedTx` equal to the delivery transaction, and
+`creditedIntent` equal to the `intent_hash` of its `ft_withdraw` event,
+with no note about account manager fees above the previewed creation fee.
 
 ### 2. Second supply
 
@@ -124,7 +128,8 @@ reaches `DELIVERING` (its exec is attributed), for step 4. Expect
 previewed fee. The relayer accepting
 the computed fee is the U1 observation. On the explorer the exec shows
 `simple_withdraw` of the fee, `execute` with `Withdraw`, and the transfer
-to the deposit address.
+to the deposit address, with 0.00125 NEAR attached to `exec` (one storage
+deposit). Before executing, record the account view's `unlockedNEAR`.
 
 ### 4. Identical resubmission (U5, nonce)
 
@@ -231,7 +236,10 @@ into an empty data directory, and log in.
   while finalized chain time is within the first-seen window (ten minutes
   plus margin) and while the in-flight exec is not final.
 - The in-flight withdrawal completes on its own; its payout arrives as an
-  ordinary wallet receive and is not tracked as a lending operation.
+  ordinary wallet receive and is not tracked as a lending operation. Once
+  the nonce walk reads its exec, the account view lists it under
+  `foreignExecs` (signed by this seed, no local operation) without closing
+  admission.
 - After the window, admission opens only once the relayer history covers
   the current nonce with final execs. Record how long that took.
 
@@ -250,12 +258,13 @@ MCA's NEAR balance lower by the fee plus one yoctoNEAR.
 Send 1 USDC from `$NEARACCT` straight to the MCA (`ft_transfer` to
 `$MCA`). Preview a sweep of USDC to the source asset. Expect a fee of
 0.00225 NEAR (one storage deposit). Execute. Expect `DELIVERING`, then
-`WITHDRAWN`.
+`WITHDRAWN`, with 0.00125 NEAR attached to `exec`.
 
 ### 10. Full withdrawal
 
-Withdraw with an empty amount (the most available). Expect `WITHDRAWN` and
-no remaining supply beyond internal-precision dust.
+Withdraw with an empty amount (the most available). Expect `WITHDRAWN`,
+not `WITHDRAWN_FROM_ACCOUNT`, and no remaining supply beyond one token
+unit and internal-precision dust.
 
 ## Optional checks with funds at risk
 

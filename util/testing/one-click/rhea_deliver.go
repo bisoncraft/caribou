@@ -23,6 +23,14 @@ import (
 // captures: tx-supply-existing-Ey4MNC5d and tx-create-supply-1aqcDa8Y in
 // wallet/rhea/testdata.
 
+// intentHash returns the intent hash of a payout transaction's
+// ft_withdraw event, or "" for a transaction that is not a payout.
+func (w *rheaWorld) intentHash(tx string) string {
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
+	return w.intents[tx]
+}
+
 // payout pays amount of token from the verifier to recipient and returns
 // the transaction hash. depositAccount is the 1Click account the tokens
 // come from (the swap's deposit address).
@@ -34,8 +42,10 @@ func (w *rheaWorld) payout(token, recipient string, amount *big.Int, msg, deposi
 	})
 	args, _ := json.Marshal(map[string]any{"signed": []any{map[string]any{"payload": map[string]any{"message": string(intent)}}}})
 	tx := w.newTx(rheaVerifier, rheaVerifier, []any{callAction("execute_intents", args, 300_000_000_000_000, "0")}, time.Now())
+	intentHash := randomHash()
+	w.intents[tx.hash] = intentHash
 	w.firstReceipt(tx, func(r *rheaReceipt) {
-		r.logs = append(r.logs, dip4WithdrawLog(depositAccount, token, recipient, amount, msg))
+		r.logs = append(r.logs, dip4WithdrawLog(intentHash, depositAccount, token, recipient, amount, msg))
 		if msg == "" {
 			xargs, _ := json.Marshal(map[string]any{"receiver_id": recipient, "amount": amount.String(), "memo": nil})
 			x := w.child(r, rheaVerifier, token, []any{callAction("ft_transfer", xargs, 15_000_000_000_000, "1")}, func(r *rheaReceipt) {

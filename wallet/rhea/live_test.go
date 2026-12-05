@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/bisoncraft/caribou/util"
-	"github.com/bisoncraft/caribou/wallet/asset/near"
+	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 	"github.com/bisoncraft/caribou/wallet/intents"
 )
 
@@ -33,7 +33,7 @@ const (
 )
 
 type liveViewer struct {
-	*near.ViewClient
+	*nearrpc.ViewClient
 }
 
 func (v liveViewer) CallFunction(ctx context.Context, contract, method string, args []byte, blockHash string) (*ViewResult, error) {
@@ -44,9 +44,9 @@ func (v liveViewer) CallFunction(ctx context.Context, contract, method string, a
 	return &ViewResult{Result: res.Result, BlockHeight: res.BlockHeight, BlockHash: res.BlockHash}, nil
 }
 
-func liveClient(t *testing.T) *near.ViewClient {
+func liveClient(t *testing.T) *nearrpc.ViewClient {
 	t.Helper()
-	c, err := near.NewViewClient(&near.ViewClientConfig{Net: util.Mainnet}, util.StdOutLogger(t.Name(), util.LevelInfo))
+	c, err := nearrpc.NewViewClient(&nearrpc.ViewClientConfig{Net: util.Mainnet}, util.StdOutLogger(t.Name(), util.LevelInfo))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestLiveReceipts(t *testing.T) {
 		fixture := loadTree(t, name)
 		// As the engine reads them: whatever the endpoint knows, with the
 		// archival fallback for transactions regular endpoints dropped.
-		raw, err := c.TxStatus(ctx, fixture.Hash, fixture.SignerID, near.TxWaitNone)
+		raw, err := c.TxStatus(ctx, fixture.Hash, fixture.SignerID, nearrpc.TxWaitNone)
 		if err != nil {
 			t.Fatalf("%s: TxStatus: %v", name, err)
 		}

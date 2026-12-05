@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -231,6 +232,51 @@ func RecoverPersonal(msg []byte, sigHex string) (Identity, error) {
 	}
 	sig[64] -= 27
 	pub, err := crypto.SigToPub(personalHash(msg), sig)
+	if err != nil {
+		return "", fmt.Errorf("error recovering signer: %w", err)
+	}
+	return IdentityFromAddress(crypto.PubkeyToAddress(*pub)), nil
+}
+
+// secp256k1HalfN is half the secp256k1 group order, the bound of a low-s
+// signature.
+var secp256k1HalfN = new(big.Int).Rsh(crypto.S256().Params().N, 1)
+
+// RecoverEncodedPersonal recovers the identity behind an EIP-191 signature
+// over msg in any encoding a relayer or contract might re-emit: with or
+// without a 0x prefix, hex in either case, a recovery byte of 0, 1, 27, or
+// 28, and s in either half of the group order (a high-s signature is the
+// same signature, malleated). It is for recognizing a signature already
+// made, never for accepting a new one: RecoverPersonal is the strict form.
+func RecoverEncodedPersonal(msg []byte, sigHex string) (Identity, error) {
+	sig, err := hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(sigHex, "0x"), "0X"))
+	if err != nil {
+		return "", fmt.Errorf("signature is not hex: %w", err)
+	}
+	if len(sig) != crypto.SignatureLength {
+		return "", fmt.Errorf("signature is %d bytes, want %d", len(sig), crypto.SignatureLength)
+	}
+	v := sig[64]
+	if v >= 27 {
+		v -= 27
+	}
+	if v > 1 {
+		return "", fmt.Errorf("signature recovery byte %d", sig[64])
+	}
+	n := crypto.S256().Params().N
+	r, sv := new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:64])
+	if r.Sign() == 0 || r.Cmp(n) >= 0 || sv.Sign() == 0 || sv.Cmp(n) >= 0 {
+		return "", errors.New("signature values out of range")
+	}
+	if sv.Cmp(secp256k1HalfN) > 0 {
+		sv.Sub(n, sv)
+		v ^= 1
+	}
+	norm := make([]byte, crypto.SignatureLength)
+	copy(norm, sig[:32])
+	sv.FillBytes(norm[32:64])
+	norm[64] = v
+	pub, err := crypto.SigToPub(personalHash(msg), norm)
 	if err != nil {
 		return "", fmt.Errorf("error recovering signer: %w", err)
 	}

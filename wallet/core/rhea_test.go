@@ -16,7 +16,8 @@ import (
 	"time"
 
 	"github.com/bisoncraft/caribou/util"
-	"github.com/bisoncraft/caribou/wallet/asset/near"
+	"github.com/bisoncraft/caribou/wallet/asset"
+	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 	"github.com/bisoncraft/caribou/wallet/db"
 	"github.com/bisoncraft/caribou/wallet/rhea"
 )
@@ -51,10 +52,10 @@ func rheaCanonArgs(t *testing.T, b []byte) string {
 type fakeRheaChain struct {
 	t        *testing.T
 	mtx      sync.Mutex
-	block    *near.BlockHeader
+	block    *nearrpc.BlockHeader
 	views    map[string][]byte // contract method args -> result
 	viewErr  map[string]error  // contract method -> error
-	accounts map[string]*near.AccountView
+	accounts map[string]*nearrpc.AccountView
 	txs      map[string][]byte
 	txErr    map[string]error
 	txCalls  int
@@ -62,6 +63,14 @@ type fakeRheaChain struct {
 	// answers it reports beside the captured one.
 	allErr     error
 	allAnswers []string
+	// allBlockTimes are extra endpoints' timestamps for the current block
+	// in BlockByHashAll.
+	allBlockTimes []time.Time
+	// finalErr fails FinalBlock.
+	finalErr error
+	// blockHeights sets BlockByHash heights; any other hash reports a block
+	// ten below the final block.
+	blockHeights map[string]uint64
 }
 
 func newFakeRheaChain(t *testing.T) *fakeRheaChain {
@@ -78,8 +87,8 @@ func newFakeRheaChain(t *testing.T) *fakeRheaChain {
 			Result   *string         `json:"result"`
 		} `json:"views"`
 		Accounts []struct {
-			AccountID string           `json:"account_id"`
-			View      near.AccountView `json:"view"`
+			AccountID string              `json:"account_id"`
+			View      nearrpc.AccountView `json:"view"`
 		} `json:"accounts"`
 	}
 	if err := json.Unmarshal(b, &cv); err != nil {
@@ -87,10 +96,10 @@ func newFakeRheaChain(t *testing.T) *fakeRheaChain {
 	}
 	f := &fakeRheaChain{
 		t:        t,
-		block:    &near.BlockHeader{Height: rheaTestBlockHeight, Hash: rheaTestBlockHash, Timestamp: rheaTestBlockTime},
+		block:    &nearrpc.BlockHeader{Height: rheaTestBlockHeight, Hash: rheaTestBlockHash, Timestamp: rheaTestBlockTime},
 		views:    make(map[string][]byte),
 		viewErr:  make(map[string]error),
-		accounts: make(map[string]*near.AccountView),
+		accounts: make(map[string]*nearrpc.AccountView),
 		txs:      make(map[string][]byte),
 		txErr:    make(map[string]error),
 	}
@@ -147,14 +156,46 @@ func (f *fakeRheaChain) CallFunctionAll(ctx context.Context, contract, method st
 	return out, nil
 }
 
-func (f *fakeRheaChain) FinalBlock(context.Context) (*near.BlockHeader, error) {
+func (f *fakeRheaChain) FinalBlock(context.Context) (*nearrpc.BlockHeader, error) {
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
+	if f.finalErr != nil {
+		return nil, f.finalErr
+	}
 	h := *f.block
 	return &h, nil
 }
 
-func (f *fakeRheaChain) ViewAccount(_ context.Context, accountID, blockHash string) (*near.AccountView, error) {
+func (f *fakeRheaChain) BlockByHash(_ context.Context, hash string) (*nearrpc.BlockHeader, error) {
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+	h, ok := f.blockHeights[hash]
+	if !ok {
+		h = f.block.Height - 10
+	}
+	return &nearrpc.BlockHeader{Height: h, Hash: hash, Timestamp: f.block.Timestamp}, nil
+}
+
+func (f *fakeRheaChain) BlockByHashAll(_ context.Context, hash string) ([]*nearrpc.BlockHeader, error) {
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+	if f.allErr != nil {
+		return nil, f.allErr
+	}
+	if hash != f.block.Hash {
+		return nil, errors.New("unknown block")
+	}
+	h := *f.block
+	out := []*nearrpc.BlockHeader{&h}
+	for _, ts := range f.allBlockTimes {
+		x := *f.block
+		x.Timestamp = ts
+		out = append(out, &x)
+	}
+	return out, nil
+}
+
+func (f *fakeRheaChain) ViewAccount(_ context.Context, accountID, blockHash string) (*nearrpc.AccountView, error) {
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
 	if a := f.accounts[accountID]; a != nil {
@@ -185,6 +226,11 @@ func (f *fakeRheaChain) TxStatus(_ context.Context, txHash, senderID, _ string) 
 // succeeded.
 func (f *fakeRheaChain) execTx(hash, mca string, nonce uint64, final, execOK bool) {
 	args := fmt.Sprintf(`{"business":{"nonce":"%d","deadline":"1","tx_requests":[]},"signature":"00","signer_wallet":{"EVM":"00"}}`, nonce)
+	f.execTxArgs(hash, mca, args, final, execOK)
+}
+
+// execTxArgs is execTx with the exec arguments given.
+func (f *fakeRheaChain) execTxArgs(hash, mca, args string, final, execOK bool) {
 	action := map[string]any{"FunctionCall": map[string]any{
 		"method_name": "exec", "args": base64.StdEncoding.EncodeToString([]byte(args)), "gas": 300000000000000, "deposit": rhea.StorageDeposit,
 	}}
@@ -340,14 +386,14 @@ func TestRheaDiscovery(t *testing.T) {
 func TestRheaRecordAccount(t *testing.T) {
 	r := newRheaTestRig(t)
 	b := &RheaBinding{Version: 1, Identity: string(rheaTestIdentity), AccountManager: "multica.near", Status: RheaFound, MCA: rheaTestMCA}
-	block := &near.BlockHeader{Height: 10, Hash: "H10", Timestamp: time.Unix(1000, 0)}
+	block := &nearrpc.BlockHeader{Height: 10, Hash: "H10", Timestamp: time.Unix(1000, 0)}
 	a, err := r.eng.recordAccount(b, block)
 	if err != nil || a.FirstSeenHeight != 10 || a.FirstSeenHash != "H10" || !a.FirstSeenTime.Equal(block.Timestamp) {
 		t.Fatalf("new record %+v, %v", a, err)
 	}
 	// A later sighting keeps the first-seen block.
 	r.now = r.now.Add(time.Hour)
-	later := &near.BlockHeader{Height: 20, Hash: "H20", Timestamp: time.Unix(2000, 0)}
+	later := &nearrpc.BlockHeader{Height: 20, Hash: "H20", Timestamp: time.Unix(2000, 0)}
 	if a, err = r.eng.recordAccount(b, later); err != nil || a.FirstSeenHeight != 10 {
 		t.Fatalf("re-sighting %+v, %v", a, err)
 	}
@@ -429,6 +475,20 @@ func TestRheaAdmission(t *testing.T) {
 	}
 	if adm := rheaAdmission(in); !adm.Open {
 		t.Fatalf("unrelated ops closed the gate: %+v", adm)
+	}
+	// Unverified nonces that all belong to local operations are the last
+	// operation awaiting verification, not a recovery; one nonce without a
+	// local operation is.
+	in = base()
+	in.nonce = 92
+	in.localNonces = map[uint64]string{90: "a", 91: "b"}
+	adm := rheaAdmission(in)
+	if adm.Open || adm.RecoveryUnresolved || len(adm.Reasons) != 1 || !strings.Contains(adm.Reasons[0], "verifying the last operation (a, b)") {
+		t.Fatalf("own operations: %+v", adm)
+	}
+	in.localNonces = map[uint64]string{91: "b"}
+	if adm := rheaAdmission(in); adm.Open || !adm.RecoveryUnresolved {
+		t.Fatalf("partly own operations: %+v", adm)
 	}
 }
 
@@ -685,16 +745,31 @@ func TestRheaAccountView(t *testing.T) {
 		t.Fatalf("outdated code: %+v, %v", view, err)
 	}
 
-	// No identities: no view. A failed read fails the view rather than
-	// reporting zero balances.
+	// No identities: no view. A failed market read marks that position
+	// unavailable rather than reporting zero balances, and leaves the
+	// others intact.
 	r.ids = nil
 	if _, err = r.eng.account(ctx); err == nil {
 		t.Fatalf("account view without identities")
 	}
 	r.ids = []rheaIdentity{{Version: rhea.DerivationV1, Identity: rheaTestIdentity}}
 	r.chain.viewErr[usdcTokenForTest+" ft_balance_of"] = errors.New("endpoint down")
-	if _, err = r.eng.account(ctx); err == nil {
-		t.Fatalf("failed balance read hidden")
+	if view, err = r.eng.account(ctx); err != nil {
+		t.Fatalf("account view with one balance unreadable: %v", err)
+	}
+	var marked, intact int
+	for _, p := range view.Positions {
+		if p.TokenID == usdcTokenForTest {
+			if !strings.Contains(p.Unavailable, "endpoint down") || p.PlainBalance != "" || p.Supplied != "" || p.SuppliedInternal == "" {
+				t.Fatalf("unreadable position %+v", p)
+			}
+			marked++
+		} else if p.Unavailable == "" && p.PlainBalance != "" {
+			intact++
+		}
+	}
+	if marked != 1 || intact != len(view.Positions)-1 {
+		t.Fatalf("positions %d marked, %d intact of %d", marked, intact, len(view.Positions))
 	}
 	delete(r.chain.viewErr, usdcTokenForTest+" ft_balance_of")
 
@@ -972,8 +1047,26 @@ func TestRheaMarkets(t *testing.T) {
 		}
 	}
 	r.chain.viewErr["zec.omft.near ft_metadata"] = errors.New("endpoint down")
+	if view, err = r.eng.markets(context.Background()); err != nil {
+		t.Fatalf("markets with one unreadable: %v", err)
+	}
+	for _, mk := range view.Markets {
+		if (mk.TokenID == "zec.omft.near") != (mk.Unavailable != "") {
+			t.Fatalf("market %+v", mk)
+		}
+		if mk.Unavailable != "" && (mk.Supplied != "" || mk.AvailableLiquidity != "" || mk.Symbol == "") {
+			t.Fatalf("unavailable market carries amounts: %+v", mk)
+		}
+	}
+	if len(view.Markets) != len(r.eng.dep.Markets) {
+		t.Fatalf("%d of %d markets listed", len(view.Markets), len(r.eng.dep.Markets))
+	}
+	// A failed final block read still fails the view.
+	r.chain.mtx.Lock()
+	r.chain.finalErr = errors.New("no final block")
+	r.chain.mtx.Unlock()
 	if _, err := r.eng.markets(context.Background()); err == nil {
-		t.Fatalf("partial markets returned")
+		t.Fatalf("markets without a final block")
 	}
 }
 
@@ -998,15 +1091,21 @@ func TestStartRheaEngine(t *testing.T) {
 	}
 	// The engine reads the app's ticker rates: an asset's fresh fiat rate
 	// under its normalized ticker, and nothing for an expired one.
+	// The asset registered here exists only to carry a ticker; core
+	// registers no real asset of its own.
+	const rateAssetID = 0x7e57a7e
+	asset.Register(rateAssetID, &tDriver{winfo: &asset.WalletInfo{
+		UnitInfo: util.UnitInfo{Conventional: util.Denomination{Unit: "TRATE", ConversionFactor: 1e8}},
+	}}, true)
 	src := newCommonRateSource(nil)
-	src.fiatRates[near.BipID] = &fiatRateInfo{rate: 3, lastUpdate: time.Now()}
+	src.fiatRates[rateAssetID] = &fiatRateInfo{rate: 3, lastUpdate: time.Now()}
 	c.fiatRateSources = map[string]*commonRateSource{"test": src}
-	if rate, ok := eng.tickerRate("NEAR"); !ok || rate != 3 {
-		t.Fatalf("engine NEAR rate %v, %v", rate, ok)
+	if rate, ok := eng.tickerRate("TRATE"); !ok || rate != 3 {
+		t.Fatalf("engine TRATE rate %v, %v", rate, ok)
 	}
-	src.fiatRates[near.BipID].lastUpdate = time.Now().Add(-fiatRateDataExpiry)
-	if rate, ok := eng.tickerRate("NEAR"); ok {
-		t.Fatalf("expired NEAR rate %v used", rate)
+	src.fiatRates[rateAssetID].lastUpdate = time.Now().Add(-fiatRateDataExpiry)
+	if rate, ok := eng.tickerRate("TRATE"); ok {
+		t.Fatalf("expired TRATE rate %v used", rate)
 	}
 	// Elsewhere the engine needs a test configuration.
 	if _, err := start(util.Simnet, nil).rheaEngine(); err == nil {

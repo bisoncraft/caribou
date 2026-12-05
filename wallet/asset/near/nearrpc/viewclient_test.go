@@ -1,4 +1,4 @@
-package near
+package nearrpc
 
 import (
 	"context"
@@ -38,7 +38,7 @@ func newTestViewClient(t *testing.T, regular, archival *fakeRPCServer) *ViewClie
 func TestViewClientCallFunction(t *testing.T) {
 	srv := newFakeRPCServer(t)
 	var lastParams map[string]any
-	srv.handle("query", func(params json.RawMessage) (any, *rpcError) {
+	srv.handle("query", func(params json.RawMessage) (any, *Error) {
 		lastParams = nil
 		_ = json.Unmarshal(params, &lastParams)
 		args, _ := base64.StdEncoding.DecodeString(lastParams["args_base64"].(string))
@@ -59,7 +59,7 @@ func TestViewClientCallFunction(t *testing.T) {
 		case "otherblock":
 			return map[string]any{"result": byteArray("1"), "block_height": 9, "block_hash": "HASH9"}, nil
 		}
-		return nil, &rpcError{Code: -32000, Message: "Server error", Cause: &rpcErrorCause{Name: "UNKNOWN_ACCOUNT"}}
+		return nil, &Error{Code: -32000, Message: "Server error", Cause: &ErrorCause{Name: "UNKNOWN_ACCOUNT"}}
 	})
 	c := newTestViewClient(t, srv, nil)
 	ctx := context.Background()
@@ -115,7 +115,7 @@ func TestViewClientCallFunction(t *testing.T) {
 
 func TestViewClientViewAccount(t *testing.T) {
 	srv := newFakeRPCServer(t)
-	srv.handle("query", func(json.RawMessage) (any, *rpcError) {
+	srv.handle("query", func(json.RawMessage) (any, *Error) {
 		return map[string]any{
 			"amount":               "157608019447165699999630",
 			"locked":               "0",
@@ -145,7 +145,7 @@ func TestViewClientViewAccount(t *testing.T) {
 func TestViewClientBlocks(t *testing.T) {
 	srv := newFakeRPCServer(t)
 	const ts = 1794949549020383055
-	srv.handle("block", func(params json.RawMessage) (any, *rpcError) {
+	srv.handle("block", func(params json.RawMessage) (any, *Error) {
 		var p map[string]any
 		_ = json.Unmarshal(params, &p)
 		hash := "FINALHASH"
@@ -178,15 +178,15 @@ func TestViewClientBlocks(t *testing.T) {
 }
 
 func TestViewClientTxStatusArchivalFallback(t *testing.T) {
-	unknown := &rpcError{Code: -32000, Name: "HANDLER_ERROR", Message: "Server error",
-		Cause: &rpcErrorCause{Name: "UNKNOWN_TRANSACTION"}}
+	unknown := &Error{Code: -32000, Name: "HANDLER_ERROR", Message: "Server error",
+		Cause: &ErrorCause{Name: "UNKNOWN_TRANSACTION"}}
 	result := map[string]any{"final_execution_status": "FINAL", "receipts_outcome": []any{}}
 
 	regular := newFakeRPCServer(t)
 	archival := newFakeRPCServer(t)
 	var regularKnows bool
 	var waitSeen string
-	regular.handle("EXPERIMENTAL_tx_status", func(params json.RawMessage) (any, *rpcError) {
+	regular.handle("EXPERIMENTAL_tx_status", func(params json.RawMessage) (any, *Error) {
 		var p map[string]string
 		_ = json.Unmarshal(params, &p)
 		waitSeen = p["wait_until"]
@@ -198,7 +198,7 @@ func TestViewClientTxStatusArchivalFallback(t *testing.T) {
 		}
 		return nil, unknown
 	})
-	archival.handle("EXPERIMENTAL_tx_status", func(json.RawMessage) (any, *rpcError) {
+	archival.handle("EXPERIMENTAL_tx_status", func(json.RawMessage) (any, *Error) {
 		return result, nil
 	})
 	c := newTestViewClient(t, regular, archival)
@@ -224,7 +224,7 @@ func TestViewClientTxStatusArchivalFallback(t *testing.T) {
 
 	// Unknown everywhere: the classification survives.
 	regularKnows = false
-	archival.handle("EXPERIMENTAL_tx_status", func(json.RawMessage) (any, *rpcError) { return nil, unknown })
+	archival.handle("EXPERIMENTAL_tx_status", func(json.RawMessage) (any, *Error) { return nil, unknown })
 	if _, err = c.TxStatus(ctx, "1aqc", "intents.near", TxWaitNone); !IsUnknownTransaction(err) {
 		t.Fatalf("expected unknown transaction, got %v", err)
 	}
@@ -237,8 +237,8 @@ func TestViewClientTxStatusArchivalFallback(t *testing.T) {
 }
 
 func TestViewClientCallFunctionAll(t *testing.T) {
-	answer := func(result string, hash string) func(json.RawMessage) (any, *rpcError) {
-		return func(json.RawMessage) (any, *rpcError) {
+	answer := func(result string, hash string) func(json.RawMessage) (any, *Error) {
+		return func(json.RawMessage) (any, *Error) {
 			return map[string]any{"result": byteArray(result), "block_height": 7, "block_hash": hash}, nil
 		}
 	}
@@ -267,8 +267,8 @@ func TestViewClientCallFunctionAll(t *testing.T) {
 		t.Fatalf("unreachable endpoint ignored")
 	}
 	b.setHTTPErr(false)
-	b.handle("query", func(json.RawMessage) (any, *rpcError) {
-		return nil, &rpcError{Code: -32000, Message: "Server error", Cause: &rpcErrorCause{Name: "UNKNOWN_BLOCK"}}
+	b.handle("query", func(json.RawMessage) (any, *Error) {
+		return nil, &Error{Code: -32000, Message: "Server error", Cause: &ErrorCause{Name: "UNKNOWN_BLOCK"}}
 	})
 	if _, err := c.CallFunctionAll(ctx, "multica.near", "get_mca_by_wallet", nil, "HASH7"); err == nil {
 		t.Fatalf("erroring endpoint ignored")
@@ -276,5 +276,39 @@ func TestViewClientCallFunctionAll(t *testing.T) {
 	b.handle("query", answer("null", "HASH6"))
 	if _, err := c.CallFunctionAll(ctx, "multica.near", "get_mca_by_wallet", nil, "HASH7"); err == nil {
 		t.Fatalf("other-block answer ignored")
+	}
+}
+
+func TestViewClientBlockByHashAll(t *testing.T) {
+	header := func(hash string, ts uint64) func(json.RawMessage) (any, *Error) {
+		return func(json.RawMessage) (any, *Error) {
+			return map[string]any{"header": map[string]any{"height": 7, "hash": hash, "prev_hash": "PREV", "timestamp": ts}}, nil
+		}
+	}
+	a, b := newFakeRPCServer(t), newFakeRPCServer(t)
+	a.handle("block", header("HASH7", 1_000))
+	b.handle("block", header("HASH7", 2_000))
+	c, err := NewViewClient(&ViewClientConfig{Net: util.Simnet, Endpoints: []string{a.srv.URL, b.srv.URL}}, testLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	hs, err := c.BlockByHashAll(ctx, "HASH7")
+	if err != nil || len(hs) != 2 || !hs[0].Timestamp.Equal(time.Unix(0, 1_000)) || !hs[1].Timestamp.Equal(time.Unix(0, 2_000)) {
+		t.Fatalf("BlockByHashAll = %+v, %v", hs, err)
+	}
+	if a.callCount("block") != 1 || b.callCount("block") != 1 {
+		t.Fatalf("not every endpoint asked")
+	}
+	if _, err := c.BlockByHashAll(ctx, ""); err == nil {
+		t.Fatalf("unnamed block accepted")
+	}
+	b.handle("block", header("HASH6", 2_000))
+	if _, err := c.BlockByHashAll(ctx, "HASH7"); err == nil {
+		t.Fatalf("other-block answer ignored")
+	}
+	b.setHTTPErr(true)
+	if _, err := c.BlockByHashAll(ctx, "HASH7"); err == nil {
+		t.Fatalf("unreachable endpoint ignored")
 	}
 }
