@@ -52,9 +52,9 @@ $(common_usage)
                      every one it has seen, so a rebuild of an uploaded
                      commit, or a build from a branch with fewer commits
                      than the last upload, needs this.
-  --check            check the options and the signing configuration, then
-                     stop without building (release.sh runs this before the
-                     desktop builds)
+  --check            check the options, the signing configuration and the XMR
+                     libraries, then stop without building (release.sh runs
+                     this before the desktop builds)
 USAGE
 }
 
@@ -236,14 +236,9 @@ stage_build() {
 
 	log "building the ${ANDROID_FLAVOR} release APK and bundle, versionCode ${BUILD_NUMBER}"
 	local task="${ANDROID_FLAVOR^}Release"
-	# Gradle runs the init scripts in its home and in the distribution the
-	# wrapper unpacked there, and reads gradle.properties from its home. Any
-	# of them can turn dependency verification off or change the build, and
-	# they outlive the run that wrote them. No other stage mounts this home,
-	# but npm and gomobile run before Gradle in this one. The command-line
-	# flag wins over any properties file that remains.
-	rm -rf "${GRADLE_USER_HOME}/init.d" "${GRADLE_USER_HOME}"/init.gradle* "${GRADLE_USER_HOME}/gradle.properties" \
-		"${GRADLE_USER_HOME}"/wrapper/dists/*/*/*/init.d
+	# npm and gomobile run before Gradle in this stage and can write to its
+	# home, where a gradle.properties could turn dependency verification off.
+	# The command-line flag wins over it.
 	(cd wallet/android && ./gradlew --no-daemon --console=plain --dependency-verification strict \
 		-Pcaribou.versionCode="$BUILD_NUMBER" -Pcaribou.versionName="$VERSION" \
 		":app:assemble${task}" ":app:bundle${task}")
@@ -321,7 +316,21 @@ host_main() {
 	[[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ && "$BUILD_NUMBER" -le "$ANDROID_MAX_VERSION_CODE" ]] ||
 		die "the build number must be an integer from 1 to ${ANDROID_MAX_VERSION_CODE}, got ${BUILD_NUMBER}"
 	if [[ "$check" == 1 ]]; then
-		log "Android options and signing configuration OK, build number ${BUILD_NUMBER}"
+		# The XMR libraries are checked against the SHA256SUMS the export will
+		# carry: the working tree's with --dirty, the ref's otherwise.
+		if [[ "$NO_XMR" != 1 ]]; then
+			local sums
+			sums="$(mktemp)"
+			if [[ "$DIRTY" == 1 ]]; then
+				cp "${REPO_ROOT}/wallet/asset/xmr/lib/SHA256SUMS" "$sums"
+			else
+				git -C "$REPO_ROOT" show "${COMMIT}:wallet/asset/xmr/lib/SHA256SUMS" >"$sums"
+			fi
+			check_xmr_lib "$ANDROID_XMR_PLATFORM" libmonero_wallet2_api_c.so "$sums"
+			check_xmr_lib "$ANDROID_XMR_PLATFORM" libc++_shared.so "$sums"
+			rm -f "$sums"
+		fi
+		log "Android configuration OK, build number ${BUILD_NUMBER}"
 		return 0
 	fi
 	log "build number ${BUILD_NUMBER}"
@@ -349,8 +358,14 @@ host_main() {
 	rm -rf "${OUT_DIR}/android" "${OUT_DIR}/android-staging" "${OUT_DIR}/android-unsigned"
 	stage_credentials none
 	stage_workspace src android-unsigned
-	# Gradle's home is kept apart from the shared caches, which every other
-	# stage can write to (see stage_build).
+	# Gradle's home starts empty on every run and no other stage mounts it.
+	# Code that runs in the build stage can write to it: the unpacked Gradle
+	# distribution, which the wrapper checks only when it downloads it, and
+	# the caches of compiled build scripts and transformed libraries, which
+	# dependency verification does not check again. Nothing written there
+	# reaches a later build. Starting empty also proves on every release
+	# build that the verification metadata covers a clean resolution.
+	rm -rf "${RELEASE_DIR}/out/.gradle"
 	stage_mount "${RELEASE_DIR}/out/.gradle" /gradle
 	run_stage build
 

@@ -15,7 +15,7 @@
 #   out/<version>/cli/        command-line archives (package-cli.sh)
 #   out/<version>/dist/       collected artifacts, SHA256SUMS (release.sh)
 #   out/.cache/               Go, npm, Electron and dotnet caches shared across runs
-#   out/.gradle/              Gradle's home, mounted by the Android build stage only
+#   out/.gradle/              Gradle's home for one Android build, emptied at its start
 #
 # Credentials are read from release/.env/env.sh (see env.example). A stage
 # sees only the ones its script names (run_stage), and the files among them
@@ -165,6 +165,28 @@ export_source() {
 	printf '%s\n' "$COMMIT" >"${OUT_DIR}/COMMIT"
 }
 
+# check_xmr_lib <platform> <file> <sums>: find the prebuilt monero_c library
+# <platform>/<file> and verify it against the SHA256SUMS file <sums>. Sets
+# XMR_LIB_SRC to the library's path.
+check_xmr_lib() {
+	local platform="$1" file="$2" sums="$3"
+	XMR_LIB_SRC="${XMR_LIBS:-${REPO_ROOT}/wallet/asset/xmr/lib}/${platform}/${file}"
+	[[ -f "$XMR_LIB_SRC" ]] || die "XMR library not found: $XMR_LIB_SRC
+Build or fetch it (wallet/asset/xmr/lib/README.md) or pass --xmr-libs <dir>."
+	local want got
+	want="$(awk -v p="${platform}/${file}" '$2 == p { print $1 }' "$sums")"
+	got="$(sha256sum "$XMR_LIB_SRC" | cut -d' ' -f1)"
+	if [[ -z "$want" ]]; then
+		warn "SHA256SUMS at ${REF} has no entry for ${platform}/${file}; using it unverified"
+	elif [[ "$want" != "$got" ]]; then
+		die "${platform}/${file} does not match SHA256SUMS at ${REF}
+  want ${want}
+  got  ${got}"
+	else
+		log "XMR library ${platform}/${file} verified"
+	fi
+}
+
 # stage_xmr_libs <platform> <file>: copy the prebuilt monero_c library into the
 # export, verifying it against the SHA256SUMS committed at the ref being built.
 # That file is the trust anchor for the libraries (see wallet/asset/xmr/lib/
@@ -175,23 +197,8 @@ stage_xmr_libs() {
 		warn "building without XMR (--no-xmr)"
 		return 0
 	fi
-	local src="${XMR_LIBS:-${REPO_ROOT}/wallet/asset/xmr/lib}/${platform}/${file}"
-	[[ -f "$src" ]] || die "XMR library not found: $src
-Build or fetch it (wallet/asset/xmr/lib/README.md) or pass --xmr-libs <dir>."
-	local sums="${SRC_DIR}/wallet/asset/xmr/lib/SHA256SUMS"
-	local want got
-	want="$(awk -v p="${platform}/${file}" '$2 == p { print $1 }' "$sums")"
-	got="$(sha256sum "$src" | cut -d' ' -f1)"
-	if [[ -z "$want" ]]; then
-		warn "SHA256SUMS at ${REF} has no entry for ${platform}/${file}; using it unverified"
-	elif [[ "$want" != "$got" ]]; then
-		die "${platform}/${file} does not match SHA256SUMS at ${REF}
-  want ${want}
-  got  ${got}"
-	else
-		log "XMR library ${platform}/${file} verified"
-	fi
-	install -Dm644 "$src" "${SRC_DIR}/wallet/asset/xmr/lib/${platform}/${file}"
+	check_xmr_lib "$platform" "$file" "${SRC_DIR}/wallet/asset/xmr/lib/SHA256SUMS"
+	install -Dm644 "$XMR_LIB_SRC" "${SRC_DIR}/wallet/asset/xmr/lib/${platform}/${file}"
 }
 
 load_env() {

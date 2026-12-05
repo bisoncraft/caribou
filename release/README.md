@@ -57,8 +57,8 @@ the signing steps then fail inside the container with the variables reported
 as not set.
 
 Toolchain caches (Go, npm, Electron, dotnet) persist in `release/out/.cache`
-across runs, and Gradle's in `release/out/.gradle`. `release/out` and
-`release/.env` are gitignored.
+across runs. Gradle's home, `release/out/.gradle`, starts empty on every
+Android build. `release/out` and `release/.env` are gitignored.
 
 ## The builder image
 
@@ -219,10 +219,11 @@ runs next to a signing key. The first builds: npm, gomobile, Gradle and
 everything they resolve run there, with no credential variable, with
 `release/.env` hidden, and with write access under `out/<version>` only to
 the exported source and to its own output directory. Gradle emits both
-artifacts unsigned. Its home, `release/out/.gradle`, is mounted by that
-container alone, and the init scripts and `gradle.properties` there, which
-could turn dependency verification off, are removed before every build;
-verification is also forced on from the command line. The second
+artifacts unsigned. Gradle's home, `release/out/.gradle`, is mounted by that
+container alone and starts empty on every run, so nothing written there,
+such as a changed Gradle distribution or cached build output, reaches a
+later build. Dependency verification is also forced on from the command
+line. The second
 signs and checks them. It receives the two keystores and their passwords and
 nothing else, has no network, no access to the shared caches and a home
 directory of its own, and runs only tools that are part of the builder
@@ -250,8 +251,9 @@ it and only when `SHA256SUMS` lists it and still matches.
 `release.sh --skip-android` leaves an APK from an earlier run out of
 `dist/`. Before building any platform, `release.sh` runs
 `package-android.sh --check`, which stops the release on a missing signing
-variable, a keystore path that names no file under `release/.env`, or a
-build number out of range.
+variable, a keystore path that names no file under `release/.env`, a build
+number out of range, or an Android XMR library that is missing or does not
+match `SHA256SUMS`.
 
 `versionName` is the tag's version. `versionCode` is the number of commits in
 the history of the commit being built, the build number `package-ios.sh` gives
