@@ -4,6 +4,7 @@
 package base
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/bisoncraft/caribou/util"
@@ -36,5 +37,15 @@ func TestTokensRegistryConsistency(t *testing.T) {
 				t.Errorf("%s/%s: zero token address", tok.Name, net)
 			}
 		}
+	}
+}
+
+// TestSimnetDataDir finds the Base harness data under the home directory
+// HOME names.
+func TestSimnetDataDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if dir, err := simnetDataDir(); err != nil || dir != filepath.Join(home, "dextest", "base") {
+		t.Fatalf("simnetDataDir under HOME %q = %q: %v", home, dir, err)
 	}
 }

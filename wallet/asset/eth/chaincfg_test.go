@@ -5,6 +5,7 @@ package eth
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -200,4 +201,25 @@ func TestChainConfig(t *testing.T) {
 			t.Error("expected error for unknown network")
 		}
 	})
+}
+
+// TestHarnessHomeDir finds the harness data under the home directory HOME
+// names, and under the account's home directory when HOME is unset.
+func TestHarnessHomeDir(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	if got, err := HarnessHomeDir(); err != nil || got != dir {
+		t.Fatalf("home %q: %v", got, err)
+	}
+	if got, err := simnetDataDir(); err != nil || got != filepath.Join(dir, "dextest", "eth") {
+		t.Fatalf("simnet data directory %q: %v", got, err)
+	}
+	os.Unsetenv("HOME")
+	u, err := user.Current()
+	if err != nil {
+		t.Skipf("no account: %v", err)
+	}
+	if got, err := HarnessHomeDir(); err != nil || got != u.HomeDir {
+		t.Fatalf("home without HOME %q, want %q: %v", got, u.HomeDir, err)
+	}
 }
