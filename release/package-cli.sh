@@ -128,6 +128,7 @@ host_main() {
 	[[ ${#EXTRA_ARGS[@]} -eq 0 ]] || die "unknown option: ${EXTRA_ARGS[0]}"
 	resolve_version
 	load_env
+	signing_credentials windows apple
 	export_source
 	local target
 	for target in $TARGETS; do

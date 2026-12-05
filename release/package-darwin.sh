@@ -133,6 +133,7 @@ host_main() {
 	done
 	resolve_version
 	load_env
+	signing_credentials apple
 	export_source
 	local arch
 	for arch in $ARCHS; do
