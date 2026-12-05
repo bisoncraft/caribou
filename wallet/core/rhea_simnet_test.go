@@ -1,3 +1,5 @@
+//go:build !harness && !botlive
+
 package core
 
 import (
