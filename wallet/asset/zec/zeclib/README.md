@@ -294,8 +294,11 @@ of the blocks the transaction can be mined in. The tip read at the start of a
 sync cycle can be out of date by the time the server answers, so after the
 answer the server is asked for its block at that height, which must exist
 and match the block the wallet scanned there. Otherwise the request stays
-open and is put off like a failed one. A transaction leaves the rebroadcast inventory once the greatest
-scanned height reaches its expiry and it is not recorded as mined, not on
+open and is put off like a failed one. None of this applies to a status
+request while the expiry is above the wallet's chain tip: a report recorded
+below the expiry leaves the request open, so it is taken from any server and
+nothing is put off. A transaction leaves the rebroadcast inventory once the
+greatest scanned height reaches its expiry and it is not recorded as mined, not on
 the tip alone. The greatest scanned height does not prove that every lower
 block was scanned, and while the scan lags the real chain a transaction
 already past its expiry stays listed and can be sent again, which nodes

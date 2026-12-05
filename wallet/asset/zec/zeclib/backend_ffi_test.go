@@ -1181,7 +1181,9 @@ func TestFFISend(t *testing.T) {
 // chain tip or the transaction's expiry height can close. A server behind
 // both, or one whose chain falls below the tip after the cycle read it,
 // leaves the request open, and sends stay refused. A server at the expiry,
-// below the wallet's tip, closes it, and the inputs are free again.
+// below the wallet's tip, closes it, and the inputs are free again. While
+// the expiry is above the wallet's tip, a report closes nothing and is taken
+// from a server behind the tip.
 func TestFFIStatusFromAServerBehindTheTip(t *testing.T) {
 	srv := newFakeLwd(t, 150)
 	be := openTestBackend(t, nil)
@@ -1213,6 +1215,48 @@ func TestFFIStatusFromAServerBehindTheTip(t *testing.T) {
 		t.Fatalf("transaction: %+v, %v", record, err)
 	}
 	expiry := *record.ExpiryHeight
+	statusOpen := func() bool {
+		requests, err := be.transactionDataRequests()
+		if err != nil {
+			t.Fatalf("transactionDataRequests: %v", err)
+		}
+		return slices.ContainsFunc(requests, func(r txRequest) bool {
+			return r.kind == txRequestStatus && bytes.Equal(r.txid, txid)
+		})
+	}
+	now := time.Unix(1_700_000_000, 0)
+	p := newTestProcessor(t, srv, be, &now)
+
+	// The transaction can still be mined: its expiry is above the wallet's
+	// tip. A report that it is not mined is recorded below the expiry, so a
+	// server behind the tip is believed without being asked for a block,
+	// nothing is put off, and the request stays open with the output spent.
+	if tip, ok, err := be.chainTip(); err != nil || !ok || tip >= expiry {
+		t.Fatalf("chainTip: %d %t, %v; want one below the expiry %d", tip, ok, err, expiry)
+	}
+	_, unexpiredErr := be.estimateSendMax(account.ID, testRecipient, nil, 0)
+	if unexpiredErr == nil || errors.Is(unexpiredErr, ErrNotSynced) {
+		t.Fatalf("an estimate while the send can be mined: %v", unexpiredErr)
+	}
+	blocksAsked, txAsked := srv.callCount("GetBlock"), srv.callCount("GetTransaction")
+	if err := p.enhance(context.Background(), 140); err != nil {
+		t.Fatalf("enhance: %v", err)
+	}
+	if n := srv.callCount("GetTransaction") - txAsked; n != 1 {
+		t.Fatalf("the transaction was asked for %d times", n)
+	}
+	if n := srv.callCount("GetBlock") - blocksAsked; n != 0 {
+		t.Errorf("%d block requests for a report below the expiry", n)
+	}
+	if len(p.deferred) != 0 {
+		t.Errorf("a report below the expiry was put off: %v", p.deferred)
+	}
+	if !statusOpen() {
+		t.Error("a report below the expiry closed the status request")
+	}
+	if _, err := be.estimateSendMax(account.ID, testRecipient, nil, 0); err == nil || err.Error() != unexpiredErr.Error() {
+		t.Errorf("an estimate after a report below the expiry: %v, want %v", err, unexpiredErr)
+	}
 
 	// The wallet scans past the expiry. The server never saw the
 	// transaction.
@@ -1231,15 +1275,6 @@ func TestFFIStatusFromAServerBehindTheTip(t *testing.T) {
 	if tip, ok, err := be.chainTip(); err != nil || !ok || tip != top {
 		t.Fatalf("chainTip: %d %t, %v; want %d", tip, ok, err, top)
 	}
-	statusOpen := func() bool {
-		requests, err := be.transactionDataRequests()
-		if err != nil {
-			t.Fatalf("transactionDataRequests: %v", err)
-		}
-		return slices.ContainsFunc(requests, func(r txRequest) bool {
-			return r.kind == txRequestStatus && bytes.Equal(r.txid, txid)
-		})
-	}
 	if !statusOpen() {
 		t.Fatal("the send has no status request")
 	}
@@ -1247,8 +1282,6 @@ func TestFFIStatusFromAServerBehindTheTip(t *testing.T) {
 		t.Fatalf("an estimate before the status is known: %v", err)
 	}
 
-	now := time.Unix(1_700_000_000, 0)
-	p := newTestProcessor(t, srv, be, &now)
 	branch, err := be.consensusBranchID(top)
 	if err != nil {
 		t.Fatalf("consensusBranchID: %v", err)

@@ -678,10 +678,14 @@ func TestNotFoundForAMinedTransaction(t *testing.T) {
 // the block the wallet scanned there: the tip passed to enhance is the one
 // read at the start of the cycle, and the server's chain can have changed
 // since. A report that fails leaves the request open and put off. The
-// wallet's stored tip is 250 here.
+// answer to a status request for a transaction that expires above the stored
+// tip is the exception: it leaves the request open, so it is recorded from
+// any server, with no block fetched and nothing put off. The wallet's stored
+// tip is 250 here.
 func TestUnminedReportFromAServerBehindTheTip(t *testing.T) {
 	const storedTip = 250
 	expiring, unexpired, never := uint32(190), uint32(300), uint32(0)
+	atTip, aboveTip := uint32(storedTip), uint32(storedTip+1)
 	mempool := &walletrpc.RawTransaction{Data: []byte{1}}
 	tests := []struct {
 		name   string
@@ -701,8 +705,8 @@ func TestUnminedReportFromAServerBehindTheTip(t *testing.T) {
 		{"not found, at the expiry", txRequestStatus, nil, &expiring, 190, 0, "", &txStatus{kind: txNotRecognized}},
 		{"not found, without an expiry", txRequestStatus, nil, &never, 249, 0, "", nil},
 		{"not found, without a record", txRequestStatus, nil, nil, 249, 0, "", nil},
-		{"not found, at the stored tip", txRequestStatus, nil, &unexpired, storedTip, 0, "", &txStatus{kind: txNotRecognized}},
-		{"in the mempool, at the stored tip", txRequestStatus, mempool, &unexpired, storedTip, 0, "", &txStatus{kind: txNotInMainChain}},
+		{"not found, at the stored tip", txRequestStatus, nil, &expiring, storedTip, 0, "", &txStatus{kind: txNotRecognized}},
+		{"in the mempool, at the stored tip", txRequestStatus, mempool, &expiring, storedTip, 0, "", &txStatus{kind: txNotInMainChain}},
 		{"mined, behind the expiry", txRequestStatus, &walletrpc.RawTransaction{Data: []byte{1}, Height: 180}, &expiring, 185, 0, "",
 			&txStatus{kind: txMined, height: 180}},
 		{"enhancement not found, behind the expiry", txRequestEnhancement, nil, &expiring, 185, 0, "", nil},
@@ -711,9 +715,40 @@ func TestUnminedReportFromAServerBehindTheTip(t *testing.T) {
 			&txStatus{kind: txNotRecognized}},
 		{"not found, another block at the stored tip", txRequestStatus, nil, &expiring, storedTip, 0, "other", nil},
 		{"not found, another block at the expiry", txRequestStatus, nil, &expiring, 200, 0, "other", nil},
-		{"not found, the chain fell below the stored tip", txRequestStatus, nil, &unexpired, storedTip, 244, "", nil},
+		{"not found, the chain fell below the stored tip", txRequestStatus, nil, &expiring, storedTip, 244, "", nil},
 		{"not found, the chain fell below the expiry", txRequestStatus, nil, &expiring, 200, 189, "", nil},
 		{"enhancement not found, the chain fell below the stored tip", txRequestEnhancement, nil, &expiring, storedTip, 244, "", nil},
+		// The answer to a status request for a transaction that expires
+		// above the stored tip is recorded below its expiry and leaves the
+		// request open, so it is taken from any server.
+		{"not found, unexpired, behind the stored tip", txRequestStatus, nil, &unexpired, 249, 0, "",
+			&txStatus{kind: txNotRecognized}},
+		{"in the mempool, unexpired, behind the stored tip", txRequestStatus, mempool, &unexpired, 249, 0, "",
+			&txStatus{kind: txNotInMainChain}},
+		{"not found, unexpired, far behind the stored tip", txRequestStatus, nil, &aboveTip, 100, 0, "",
+			&txStatus{kind: txNotRecognized}},
+		{"not found, unexpired, the chain fell below the stored tip", txRequestStatus, nil, &unexpired, storedTip, 244, "",
+			&txStatus{kind: txNotRecognized}},
+		{"not found, unexpired, another block at the stored tip", txRequestStatus, nil, &unexpired, storedTip, 0, "other",
+			&txStatus{kind: txNotRecognized}},
+		{"not found, unexpired, at the stored tip", txRequestStatus, nil, &unexpired, storedTip, 0, "",
+			&txStatus{kind: txNotRecognized}},
+		{"in the mempool, unexpired, at the stored tip", txRequestStatus, mempool, &unexpired, storedTip, 0, "",
+			&txStatus{kind: txNotInMainChain}},
+		// An enhancement request is closed by the report whatever the
+		// expiry, so the check applies to it.
+		{"enhancement not found, unexpired, behind the stored tip", txRequestEnhancement, nil, &unexpired, 249, 0, "", nil},
+		{"enhancement not found, unexpired, the chain fell below the stored tip", txRequestEnhancement, nil, &unexpired, storedTip, 244, "",
+			nil},
+		{"enhancement not found, unexpired, another block at the stored tip", txRequestEnhancement, nil, &unexpired, storedTip, 0, "other",
+			nil},
+		{"enhancement not found, unexpired, at the stored tip", txRequestEnhancement, nil, &unexpired, storedTip, 0, "",
+			&txStatus{kind: txNotRecognized}},
+		// The status request of a transaction that expires at the stored
+		// tip is closed by the report, so the check applies.
+		{"not found, expiring at the stored tip, behind it", txRequestStatus, nil, &atTip, 249, 0, "", nil},
+		{"not found, expiring at the stored tip, at it", txRequestStatus, nil, &atTip, storedTip, 0, "",
+			&txStatus{kind: txNotRecognized}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -767,6 +802,11 @@ func TestUnminedReportFromAServerBehindTheTip(t *testing.T) {
 			})
 			if _, deferred := p.deferred[req.key()]; deferred != (tt.want == nil) {
 				t.Errorf("deferred: %t", deferred)
+			}
+			if tt.kind == txRequestStatus && tt.expiry != nil && *tt.expiry > storedTip {
+				if n := srv.callCount("GetBlock"); n != 0 {
+					t.Errorf("%d block requests for a report that leaves the request open", n)
+				}
 			}
 		})
 	}

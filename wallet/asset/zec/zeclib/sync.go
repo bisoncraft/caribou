@@ -1590,7 +1590,7 @@ func (p *processor) answer(ctx context.Context, req *txRequest, tipHeight uint32
 			}
 		}
 		if status.kind != txMined {
-			if err := p.checkUnminedReport(ctx, req.txid, tipHeight); err != nil {
+			if err := p.checkUnminedReport(ctx, req.kind, req.txid, tipHeight); err != nil {
 				return err
 			}
 		}
@@ -1619,7 +1619,7 @@ func (p *processor) answer(ctx context.Context, req *txRequest, tipHeight uint32
 					"the server, at height %d, does not have the transaction the wallet holds as mined at height %d",
 					tipHeight, *mined)}
 			}
-			if err := p.checkUnminedReport(ctx, req.txid, tipHeight); err != nil {
+			if err := p.checkUnminedReport(ctx, req.kind, req.txid, tipHeight); err != nil {
 				return err
 			}
 			return p.be.setTransactionStatus(req.txid, txStatus{kind: txNotRecognized})
@@ -1743,7 +1743,18 @@ func (p *processor) answer(ctx context.Context, req *txRequest, tipHeight uint32
 // request open: it is put off like a failed one and made again, which can
 // reach another server or this one once it has caught up. A report of a
 // mined transaction needs no such check.
-func (p *processor) checkUnminedReport(ctx context.Context, txid []byte, tipHeight uint32) error {
+//
+// Neither does the answer to a status request for a transaction whose expiry
+// height is above the stored tip. It is recorded below the expiry, so it
+// leaves the status request open and releases no inputs, and the request is
+// made again at every cycle until the tip reaches the expiry. Putting such a
+// report off would protect nothing, and the delay of a request that is put
+// off doubles with each failure: a server a few blocks behind the stored tip
+// would be asked less and less often while the transaction can still be
+// mined, and the first answer after the expiry, the one that lets sends go
+// on, could wait out that delay. An enhancement request (kind) has no such
+// exception: the report closes it whatever the expiry.
+func (p *processor) checkUnminedReport(ctx context.Context, kind txRequestKind, txid []byte, tipHeight uint32) error {
 	stored, ok, err := p.be.chainTip()
 	if err != nil {
 		return err
@@ -1751,12 +1762,15 @@ func (p *processor) checkUnminedReport(ctx context.Context, txid []byte, tipHeig
 	if !ok {
 		return nil
 	}
+	expiry, err := p.knownExpiryHeight(txid)
+	if err != nil {
+		return err
+	}
+	if kind == txRequestStatus && expiry > stored {
+		return nil
+	}
 	covered := stored
 	if tipHeight < stored {
-		expiry, err := p.knownExpiryHeight(txid)
-		if err != nil {
-			return err
-		}
 		if expiry == 0 || tipHeight < expiry {
 			return &serverError{"GetTransaction", fmt.Errorf(
 				"the server, at height %d, is below the wallet's chain tip at %d and the transaction's expiry height, "+
