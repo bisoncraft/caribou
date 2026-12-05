@@ -94,6 +94,42 @@ UTXO assets:
   Never remove or move an entry: the first one is the launch anchor
   the electrum header store starts from, and `DefaultWalletBirthday`
   stays pinned just above it. Testnets keep their single anchor.
+- [ ] Zcash birthday anchors: `mainnetAnchors` and `testnetAnchors` in
+      `wallet/asset/zec/zeclib/birthday.go` cap the birthday a server can
+      report for a new wallet, and the cap's extra scan grows with the age
+      of the last anchor. Mainnet needs an anchor at the activation of
+      every network upgrade and one every 315,000 blocks after the latest
+      activation (`anchorInterval`, about three months at the 25-second
+      spacing; an upgrade that changes the spacing changes the interval in
+      blocks). An activation that falls on an interval is one entry, the
+      activation. Interval anchors are counted from NU7 (3,543,405); the
+      span between NU6.3 and NU7 has none on purpose, since one there would
+      only shorten the scan for birthdays in the days before NU7. The first
+      interval anchor is due at height 3,858,405, around 2027-02-05. Testnet needs the activations only. For each
+      anchor due:
+
+  1. Append an entry with the height, the spacing after it, the
+     upgrade's name for an activation, and a time of zero. For an
+     activation, take the spacing from `pow_target_spacing` in
+     `src/consensus.rs` of the `zcash_protocol` version pinned in
+     `wallet/asset/zec/zeclib/rust/Cargo.lock`: today
+     `POST_BLOSSOM_POW_TARGET_SPACING` (75 s) before NU7 and
+     `POST_NU7_POW_TARGET_SPACING` (25 s) from NU7. A spacing too small
+     raises the cap too fast, and no test checks it.
+  2. Run
+     `go test -tags live -count=1 -run TestBirthdayAnchorTimes -v ./wallet/asset/zec/zeclib/`.
+     The failure reports the block time each built-in server has for
+     the height. On mainnet, take it only when servers of two
+     independent operators agree (zec.rocks and stardust.rest today;
+     the five `zec.rocks` host names are one operator). Testnet lists
+     one server. Write the time into the entry.
+  3. Run the live test again, which must pass on every server, and
+     `go test -count=1 -run TestBirthdayAnchor ./wallet/asset/zec/zeclib/`
+     with and without `-tags zec`. It checks the entry against the
+     anchor before it, which catches gross errors only, and with
+     `-tags zec` the activation against librustzcash.
+
+  Never move or remove an entry.
 
 ### Documentation
 

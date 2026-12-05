@@ -27,6 +27,8 @@ mod address;
 mod blocks;
 mod error;
 mod network;
+mod params;
+mod recipient;
 mod types;
 mod wallet;
 

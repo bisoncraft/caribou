@@ -136,6 +136,11 @@ func (n Network) ironwoodActivation() uint32 {
 	}
 }
 
+// IronwoodActivation returns the activation height of NU6.3: no account of
+// the network begins below it, so it is a lower bound for the birthday of
+// any account.
+func (n Network) IronwoodActivation() uint32 { return n.ironwoodActivation() }
+
 // matchesChainName reports whether name is how a lightwalletd server on this
 // network identifies its chain.
 func (n Network) matchesChainName(name string) bool {
@@ -201,13 +206,26 @@ type PoolBalance struct {
 //
 // There are no Sapling or Orchard balances. An account's addresses have no
 // Sapling receiver, and from NU6.3 on a payment to the Orchard receiver of a
-// unified address lands in the Ironwood pool.
+// unified address lands in the Ironwood pool. The wallet hands out no Sapling
+// address, makes no Sapling change and spends no Sapling note. A Sapling note
+// paid to an address of the same seed made elsewhere is stored, counted only
+// in Total, and not spendable.
 type AccountBalance struct {
 	// AccountID is the ID of the account, as in Account.
-	AccountID   string
-	Ironwood    PoolBalance
+	AccountID string
+	Ironwood  PoolBalance
+	// Transparent holds the regular transparent outputs: every transparent
+	// output whose transaction is not known to be a coinbase transaction.
 	Transparent PoolBalance
-	// Total is the sum of the pool totals.
+	// Coinbase holds the transparent outputs of coinbase transactions. A
+	// payment never spends them.
+	Coinbase PoolBalance
+	// Total is everything the account holds, immature coinbase included:
+	// the totals of Ironwood, Transparent and Coinbase, and any Sapling note
+	// paid to an address of the same seed made elsewhere, which the
+	// account's viewing key finds through its Sapling key. No field lists
+	// such notes and they are not spendable, so Total can exceed the sum of
+	// the three pools.
 	Total uint64
 }
 

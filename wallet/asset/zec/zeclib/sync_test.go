@@ -6,6 +6,7 @@ package zeclib
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -33,7 +34,7 @@ func TestBackendErrorsAreRetried(t *testing.T) {
 	// account and one transparent output.
 	methods := []string{
 		"summary", "putSubtreeRoots", "maxScannedHeight", "updateChainTip", "accounts",
-		"transparentReceivers", "utxoQueryHeight", "putUTXO", "suggestScanRanges", "scanBlocks",
+		"transparentReceivers", "utxoQueryHeight", "missingTransactions", "putUTXO", "suggestScanRanges", "scanBlocks",
 		"transactionDataRequests",
 	}
 	for _, method := range methods {
@@ -41,11 +42,7 @@ func TestBackendErrorsAreRetried(t *testing.T) {
 			e, be := newFakeEnv(t, 150, nil)
 			account := e.createAccount(100)
 			address := fakeAddress(account.ID, false, 0)
-			e.srv.set(func(s *fakeLwd) {
-				s.utxos[address] = []*walletrpc.GetAddressUtxosReply{{
-					Address: address, Txid: make([]byte, 32), ValueZat: 5, Height: 110,
-				}}
-			})
+			plantFunded(t, e, fakeKind, address, 5, 110, 1)
 			boom := wrapf(ErrDatabase, "disk full")
 			be.set(func(b *fakeBackend) { b.fail[method] = boom })
 
@@ -260,12 +257,19 @@ func TestEnhancement(t *testing.T) {
 	raw := func(n byte, height uint64) *walletrpc.RawTransaction {
 		return &walletrpc.RawTransaction{Data: []byte{n}, Height: height}
 	}
+	// A full transaction is checked against the ID it was requested by,
+	// which the fake backend computes as the hash of its bytes.
+	fullID := func(n byte) []byte {
+		id := sha256.Sum256([]byte{n})
+		return id[:]
+	}
 	e.srv.set(func(s *fakeLwd) {
 		s.txs[string(txid(1))] = raw(1, 120)            // mined
 		s.txs[string(txid(2))] = raw(2, 0)              // in the mempool
 		s.txs[string(txid(3))] = raw(3, math.MaxUint64) // mined on a fork
-		s.txs[string(txid(5))] = raw(5, 130)
-		s.txs[string(txid(6))] = raw(6, 0)
+		s.txs[string(fullID(5))] = raw(5, 130)
+		s.txs[string(fullID(6))] = raw(6, 0)
+		s.txs[string(fullID(8))] = raw(9, 130) // another transaction
 		s.addrTxs["taddr-bounded"] = []*walletrpc.RawTransaction{raw(10, 105), raw(11, 125), raw(12, 149)}
 		s.addrTxs["taddr-open"] = []*walletrpc.RawTransaction{raw(20, 150)}
 	})
@@ -275,9 +279,10 @@ func TestEnhancement(t *testing.T) {
 			{kind: txRequestStatus, txid: txid(2)},
 			{kind: txRequestStatus, txid: txid(3)},
 			{kind: txRequestStatus, txid: txid(4)}, // unknown to the server
-			{kind: txRequestEnhancement, txid: txid(5)},
-			{kind: txRequestEnhancement, txid: txid(6)},
-			{kind: txRequestEnhancement, txid: txid(7)}, // unknown to the server
+			{kind: txRequestEnhancement, txid: fullID(5)},
+			{kind: txRequestEnhancement, txid: fullID(6)},
+			{kind: txRequestEnhancement, txid: fullID(8)}, // answered with another
+			{kind: txRequestEnhancement, txid: txid(7)},   // unknown to the server
 			{kind: txRequestAddress, address: "taddr-bounded", start: 110, end: 141, bounded: true},
 			{kind: txRequestAddress, address: "taddr-open", start: 100},
 			{kind: txRequestAddress, address: "taddr-later", start: 100, requestAt: now.Add(time.Hour)},
@@ -308,7 +313,8 @@ func TestEnhancement(t *testing.T) {
 		}
 
 		// Full transactions: the two enhancements, the two in the bounded
-		// range and the one of the open-ended address.
+		// range and the one of the open-ended address. The transaction
+		// given for another ID is not stored.
 		stored := make(map[byte]*uint32)
 		for _, tx := range b.stored {
 			stored[tx.data[0]] = tx.height
@@ -539,7 +545,7 @@ func TestFailingRequestsDoNotFailTheCycle(t *testing.T) {
 // newTestProcessor returns a processor over a fake backend and a connection
 // to a fake server, for tests that drive single steps of a sync cycle. Its
 // clock reads *now.
-func newTestProcessor(t *testing.T, srv *fakeLwd, be *fakeBackend, now *time.Time) *processor {
+func newTestProcessor(t *testing.T, srv *fakeLwd, be backend, now *time.Time) *processor {
 	t.Helper()
 	opts := syncOptionsFor(&Config{})
 	opts.minBackoff = time.Minute
@@ -619,6 +625,260 @@ func TestDeferredRequests(t *testing.T) {
 	step(0, 6, 1, time.Minute)
 	be.requests = []txRequest{healthy}
 	step(0, 6, 0, 0)
+}
+
+// A server that reports no record of a transaction the wallet holds as mined
+// leaves its enhancement request open, put off like a failed request,
+// whichever account holds it. Once no account holds it as mined, "not
+// found" closes the request.
+func TestNotFoundForAMinedTransaction(t *testing.T) {
+	srv := newFakeLwd(t, 150)
+	be := newFakeBackend()
+	testAccount(t, be, 1)
+	second := testAccount(t, be, 2)
+	now := time.Unix(1_700_000_000, 0)
+	p := newTestProcessor(t, srv, be, &now)
+	id := bytes.Repeat([]byte{9}, 32)
+	req := txRequest{kind: txRequestEnhancement, txid: id}
+	be.set(func(b *fakeBackend) {
+		b.requests = []txRequest{req}
+		// Only the second account holds it.
+		b.mined = map[string]map[string]uint32{second.ID: {string(id): 140}}
+	})
+
+	if err := p.enhance(context.Background(), 150); err != nil {
+		t.Fatalf("enhance: %v", err)
+	}
+	be.set(func(b *fakeBackend) {
+		if st, ok := b.statuses[string(id)]; ok {
+			t.Fatalf("the request was closed: %+v", st)
+		}
+	})
+	if d, ok := p.deferred[req.key()]; !ok || d.failures != 1 {
+		t.Fatalf("the request was not put off: %+v %t", d, ok)
+	}
+
+	be.set(func(b *fakeBackend) { b.mined = nil })
+	now = now.Add(time.Hour)
+	if err := p.enhance(context.Background(), 150); err != nil {
+		t.Fatalf("enhance: %v", err)
+	}
+	be.set(func(b *fakeBackend) {
+		if st, ok := b.statuses[string(id)]; !ok || st.kind != txNotRecognized {
+			t.Fatalf("an unmined transaction the server does not have: %+v %t", st, ok)
+		}
+	})
+}
+
+// A server's report that a transaction is not mined is recorded only from a
+// server that has the blocks the report covers: through the wallet's stored
+// chain tip, or through the transaction's expiry height. A server behind both
+// at the start of the cycle is not asked further. Otherwise the server's
+// block at that height is fetched after its answer, and must exist and match
+// the block the wallet scanned there: the tip passed to enhance is the one
+// read at the start of the cycle, and the server's chain can have changed
+// since. A report that fails leaves the request open and put off. The
+// answer to a status request for a transaction that expires above the stored
+// tip is the exception: it leaves the request open, so it is recorded from
+// any server, with no block fetched and nothing put off. The wallet's stored
+// tip is 250 here.
+func TestUnminedReportFromAServerBehindTheTip(t *testing.T) {
+	const storedTip = 250
+	expiring, unexpired, never := uint32(190), uint32(300), uint32(0)
+	atTip, aboveTip := uint32(storedTip), uint32(storedTip+1)
+	mempool := &walletrpc.RawTransaction{Data: []byte{1}}
+	tests := []struct {
+		name   string
+		kind   txRequestKind
+		server *walletrpc.RawTransaction // nil: not found
+		expiry *uint32                   // nil: the wallet holds no record
+		tip    uint32                    // the server's tip at the start of the cycle
+		// chain is the height of the server's chain when it answers, zero
+		// for tip. scanned is the wallet's block at the height the report
+		// covers: "" not scanned, "same" the server's, "other" another.
+		chain   uint32
+		scanned string
+		want    *txStatus // nil: nothing recorded
+	}{
+		{"not found, behind the expiry", txRequestStatus, nil, &expiring, 185, 0, "", nil},
+		{"in the mempool, behind the expiry", txRequestStatus, mempool, &expiring, 185, 0, "", nil},
+		{"not found, at the expiry", txRequestStatus, nil, &expiring, 190, 0, "", &txStatus{kind: txNotRecognized}},
+		{"not found, without an expiry", txRequestStatus, nil, &never, 249, 0, "", nil},
+		{"not found, without a record", txRequestStatus, nil, nil, 249, 0, "", nil},
+		{"not found, at the stored tip", txRequestStatus, nil, &expiring, storedTip, 0, "", &txStatus{kind: txNotRecognized}},
+		{"in the mempool, at the stored tip", txRequestStatus, mempool, &expiring, storedTip, 0, "", &txStatus{kind: txNotInMainChain}},
+		{"mined, behind the expiry", txRequestStatus, &walletrpc.RawTransaction{Data: []byte{1}, Height: 180}, &expiring, 185, 0, "",
+			&txStatus{kind: txMined, height: 180}},
+		{"enhancement not found, behind the expiry", txRequestEnhancement, nil, &expiring, 185, 0, "", nil},
+		{"enhancement not found, at the stored tip", txRequestEnhancement, nil, &expiring, storedTip, 0, "", &txStatus{kind: txNotRecognized}},
+		{"not found, the wallet's block at the stored tip", txRequestStatus, nil, &expiring, storedTip, 0, "same",
+			&txStatus{kind: txNotRecognized}},
+		{"not found, another block at the stored tip", txRequestStatus, nil, &expiring, storedTip, 0, "other", nil},
+		{"not found, another block at the expiry", txRequestStatus, nil, &expiring, 200, 0, "other", nil},
+		{"not found, the chain fell below the stored tip", txRequestStatus, nil, &expiring, storedTip, 244, "", nil},
+		{"not found, the chain fell below the expiry", txRequestStatus, nil, &expiring, 200, 189, "", nil},
+		{"enhancement not found, the chain fell below the stored tip", txRequestEnhancement, nil, &expiring, storedTip, 244, "", nil},
+		// The answer to a status request for a transaction that expires
+		// above the stored tip is recorded below its expiry and leaves the
+		// request open, so it is taken from any server.
+		{"not found, unexpired, behind the stored tip", txRequestStatus, nil, &unexpired, 249, 0, "",
+			&txStatus{kind: txNotRecognized}},
+		{"in the mempool, unexpired, behind the stored tip", txRequestStatus, mempool, &unexpired, 249, 0, "",
+			&txStatus{kind: txNotInMainChain}},
+		{"not found, unexpired, far behind the stored tip", txRequestStatus, nil, &aboveTip, 100, 0, "",
+			&txStatus{kind: txNotRecognized}},
+		{"not found, unexpired, the chain fell below the stored tip", txRequestStatus, nil, &unexpired, storedTip, 244, "",
+			&txStatus{kind: txNotRecognized}},
+		{"not found, unexpired, another block at the stored tip", txRequestStatus, nil, &unexpired, storedTip, 0, "other",
+			&txStatus{kind: txNotRecognized}},
+		{"not found, unexpired, at the stored tip", txRequestStatus, nil, &unexpired, storedTip, 0, "",
+			&txStatus{kind: txNotRecognized}},
+		{"in the mempool, unexpired, at the stored tip", txRequestStatus, mempool, &unexpired, storedTip, 0, "",
+			&txStatus{kind: txNotInMainChain}},
+		// An enhancement request is closed by the report whatever the
+		// expiry, so the check applies to it.
+		{"enhancement not found, unexpired, behind the stored tip", txRequestEnhancement, nil, &unexpired, 249, 0, "", nil},
+		{"enhancement not found, unexpired, the chain fell below the stored tip", txRequestEnhancement, nil, &unexpired, storedTip, 244, "",
+			nil},
+		{"enhancement not found, unexpired, another block at the stored tip", txRequestEnhancement, nil, &unexpired, storedTip, 0, "other",
+			nil},
+		{"enhancement not found, unexpired, at the stored tip", txRequestEnhancement, nil, &unexpired, storedTip, 0, "",
+			&txStatus{kind: txNotRecognized}},
+		// The status request of a transaction that expires at the stored
+		// tip is closed by the report, so the check applies.
+		{"not found, expiring at the stored tip, behind it", txRequestStatus, nil, &atTip, 249, 0, "", nil},
+		{"not found, expiring at the stored tip, at it", txRequestStatus, nil, &atTip, storedTip, 0, "",
+			&txStatus{kind: txNotRecognized}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newFakeLwd(t, tt.tip)
+			be := newFakeBackend()
+			account := testAccount(t, be, 1)
+			now := time.Unix(1_700_000_000, 0)
+			p := newTestProcessor(t, srv, be, &now)
+			id := bytes.Repeat([]byte{9}, 32)
+			req := txRequest{kind: tt.kind, txid: id}
+			covered := uint32(storedTip)
+			if tt.tip < storedTip && tt.expiry != nil {
+				covered = *tt.expiry
+			}
+			var hash []byte
+			srv.set(func(s *fakeLwd) {
+				if tt.server != nil {
+					s.txs[string(id)] = tt.server
+				}
+				if tt.chain != 0 {
+					s.blocks = s.blocks[:tt.chain+1]
+				}
+				if int(covered) < len(s.blocks) {
+					hash = s.blocks[covered].Hash
+				}
+			})
+			be.set(func(b *fakeBackend) {
+				b.requests = []txRequest{req}
+				b.tip, b.hasTip = storedTip, true
+				if tt.expiry != nil {
+					b.expiries = map[string]map[string]uint32{account.ID: {string(id): *tt.expiry}}
+				}
+				switch tt.scanned {
+				case "same":
+					b.scanned[covered] = hash
+				case "other":
+					b.scanned[covered] = bytes.Repeat([]byte{0xee}, 32)
+				}
+			})
+			if err := p.enhance(context.Background(), tt.tip); err != nil {
+				t.Fatalf("enhance: %v", err)
+			}
+			be.set(func(b *fakeBackend) {
+				st, ok := b.statuses[string(id)]
+				switch {
+				case tt.want == nil && ok:
+					t.Errorf("recorded %+v", st)
+				case tt.want != nil && (!ok || st != *tt.want):
+					t.Errorf("recorded %+v %t, want %+v", st, ok, *tt.want)
+				}
+			})
+			if _, deferred := p.deferred[req.key()]; deferred != (tt.want == nil) {
+				t.Errorf("deferred: %t", deferred)
+			}
+			if tt.kind == txRequestStatus && tt.expiry != nil && *tt.expiry > storedTip {
+				if n := srv.callCount("GetBlock"); n != 0 {
+					t.Errorf("%d block requests for a report that leaves the request open", n)
+				}
+			}
+		})
+	}
+}
+
+// A transaction of an address's history that the wallet cannot read does
+// not stop the others from being stored, but the range is not reported as
+// checked: the request fails on its own and is put off, and succeeds once
+// every transaction can be stored. Any other failure of the store ends the
+// request at once.
+func TestAddressRequestWithATransactionItCannotStore(t *testing.T) {
+	srv := newFakeLwd(t, 150)
+	be := newFakeBackend()
+	now := time.Unix(1_700_000_000, 0)
+	p := newTestProcessor(t, srv, be, &now)
+	req := txRequest{kind: txRequestAddress, address: "taddr", start: 100}
+	srv.set(func(s *fakeLwd) {
+		s.addrTxs["taddr"] = []*walletrpc.RawTransaction{{Data: []byte{7}, Height: 120}, {Data: []byte{2}, Height: 130}}
+	})
+	be.set(func(b *fakeBackend) {
+		b.requests = []txRequest{req}
+		b.failOnce["decryptAndStoreTransaction"] = wrapf(ErrInvalidArgument, "not a transaction")
+	})
+	ctx := context.Background()
+	if err := p.enhance(ctx, 150); err != nil {
+		t.Fatalf("enhance: %v", err)
+	}
+	be.set(func(b *fakeBackend) {
+		if len(b.stored) != 1 || !bytes.Equal(b.stored[0].data, []byte{2}) {
+			t.Errorf("stored: %+v", b.stored)
+		}
+		if len(b.notified) != 0 || len(b.scheduled) != 0 {
+			t.Errorf("the range was reported as checked: %+v, %v", b.notified, b.scheduled)
+		}
+	})
+	if d, ok := p.deferred[req.key()]; !ok || d.failures != 1 {
+		t.Fatalf("the request was not put off: %+v %t", d, ok)
+	}
+
+	// Once due, the request is made again; both transactions are stored and
+	// the range is checked.
+	now = now.Add(time.Hour)
+	if err := p.enhance(ctx, 150); err != nil {
+		t.Fatalf("enhance: %v", err)
+	}
+	be.set(func(b *fakeBackend) {
+		if len(b.stored) != 3 {
+			t.Errorf("%d transactions stored, want 3 over the two requests", len(b.stored))
+		}
+		if len(b.notified) != 1 || b.notified[0].req.address != "taddr" || b.notified[0].asOf != 150 {
+			t.Errorf("the range was not checked: %+v", b.notified)
+		}
+	})
+	if _, ok := p.deferred[req.key()]; ok {
+		t.Error("the request is still put off")
+	}
+
+	// Any other failure of the store ends the request without reading on.
+	for _, failure := range []error{wrapf(ErrInternal, "boom"), wrapf(ErrDatabase, "disk full")} {
+		be.set(func(b *fakeBackend) {
+			b.stored, b.notified = nil, nil
+			b.failOnce["decryptAndStoreTransaction"] = failure
+		})
+		if err := p.answer(ctx, &req, 150); !errors.Is(err, failure) {
+			t.Fatalf("%v: %v", failure, err)
+		}
+		be.set(func(b *fakeBackend) {
+			if len(b.stored) != 0 || len(b.notified) != 0 {
+				t.Errorf("%v: stored %d, notified %d", failure, len(b.stored), len(b.notified))
+			}
+		})
+	}
 }
 
 func TestAddressRequestIsDueAfterItsScheduledSecond(t *testing.T) {
@@ -955,5 +1215,108 @@ func TestSyncOptionsDefaults(t *testing.T) {
 	}
 	if opts := syncOptionsFor(&Config{PollInterval: -time.Second}); opts.pollInterval != defaultPollInterval {
 		t.Errorf("negative poll interval: %s", opts.pollInterval)
+	}
+}
+
+// The backoff of a funding transaction is kept while it waits, whatever the
+// other accounts' queries find.
+func TestFundingBackoffIsKeptAcrossAccounts(t *testing.T) {
+	srv := newFakeLwd(t, 150)
+	be := newFakeBackend()
+	a := testAccount(t, be, 1)
+	b := testAccount(t, be, 2)
+	now := time.Unix(1_700_000_000, 0)
+	p := newTestProcessor(t, srv, be, &now)
+	ctx := context.Background()
+	var ids [][]byte
+	for i, account := range []*Account{a, b} {
+		address := fakeAddress(account.ID, false, 0)
+		id := bytes.Repeat([]byte{byte(0xc0 + i)}, 32)
+		ids = append(ids, id)
+		srv.set(func(s *fakeLwd) {
+			s.utxos[address] = []*walletrpc.GetAddressUtxosReply{{
+				Address: address, Txid: id, Script: p2pkhScript(address), ValueZat: 1_000, Height: 120,
+			}}
+		})
+	}
+	fetches := func(id []byte) (n int) {
+		srv.set(func(s *fakeLwd) {
+			for _, q := range s.txQueries {
+				if bytes.Equal(q, id) {
+					n++
+				}
+			}
+		})
+		return n
+	}
+	// Neither transaction is served. Each is fetched once, and not again
+	// within its backoff, however often the queries run.
+	for range 3 {
+		if failed, err := p.refreshUTXOs(ctx, 150, srv.hashAt(150)); failed != nil || err != nil {
+			t.Fatalf("refreshUTXOs: %v, %v", failed, err)
+		}
+	}
+	for i, id := range ids {
+		if n := fetches(id); n != 1 {
+			t.Errorf("the funding transaction of account %d was fetched %d times within its backoff", i, n)
+		}
+	}
+	if len(p.fundDeferred) != 2 {
+		t.Errorf("deferred: %d, want 2", len(p.fundDeferred))
+	}
+	if err := p.unrecordedErr(); !errors.Is(err, ErrOutputUnrecorded) {
+		t.Errorf("unrecorded: %v", err)
+	}
+	// Once both outputs leave the listings, nothing waits.
+	srv.set(func(s *fakeLwd) { s.utxos = make(map[string][]*walletrpc.GetAddressUtxosReply) })
+	if failed, err := p.refreshUTXOs(ctx, 151, srv.hashAt(150)); failed != nil || err != nil {
+		t.Fatalf("refreshUTXOs: %v, %v", failed, err)
+	}
+	if len(p.fundDeferred) != 0 || p.unrecordedErr() != nil {
+		t.Errorf("after the outputs left: deferred %d, unrecorded %v", len(p.fundDeferred), p.unrecordedErr())
+	}
+}
+
+// A transaction listed at two heights is a stale listing, also when the
+// wallet holds it: none of its outputs is recorded, it is not fetched, and the
+// query is asked again.
+func TestAHeldTransactionListedAtTwoHeights(t *testing.T) {
+	srv := newFakeLwd(t, 150)
+	be := newFakeBackend()
+	account := testAccount(t, be, 1)
+	now := time.Unix(1_700_000_000, 0)
+	p := newTestProcessor(t, srv, be, &now)
+	ctx := context.Background()
+	address := fakeAddress(account.ID, false, 0)
+	raw := testTx(
+		[]testOutPoint{{txid: bytes.Repeat([]byte{0xb1}, 32)}},
+		[]testOutput{{script: p2pkhScript(address), value: 1_000}, {script: p2pkhScript(address), value: 2_000}},
+	)
+	id, err := be.decryptAndStoreTransaction(raw, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.set(func(s *fakeLwd) {
+		s.utxos[address] = []*walletrpc.GetAddressUtxosReply{
+			{Address: address, Txid: id, Index: 0, Script: p2pkhScript(address), ValueZat: 1_000, Height: 120},
+			{Address: address, Txid: id, Index: 1, Script: p2pkhScript(address), ValueZat: 2_000, Height: 121},
+		}
+	})
+	for round := 1; round <= 2; round++ {
+		if failed, err := p.refreshUTXOs(ctx, 150, srv.hashAt(150)); failed != nil || err != nil {
+			t.Fatalf("refreshUTXOs: %v, %v", failed, err)
+		}
+		if n := srv.callCount("GetAddressUtxosStream"); n != round {
+			t.Fatalf("round %d: %d queries", round, n)
+		}
+	}
+	if n := be.callCount("putUTXO"); n != 0 {
+		t.Errorf("%d outputs of a contradictory listing were recorded", n)
+	}
+	if n := srv.callCount("GetTransaction"); n != 0 {
+		t.Errorf("the held transaction was fetched %d times", n)
+	}
+	if err := p.unrecordedErr(); !errors.Is(err, ErrOutputUnrecorded) {
+		t.Errorf("unrecorded: %v", err)
 	}
 }

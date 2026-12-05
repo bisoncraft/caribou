@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -103,6 +104,12 @@ type TDB struct {
 	// argument. nil means the method was never called.
 	savedDisabledRateSources []string
 
+	// walletAddrs records the address of each SetWalletAddress call by
+	// asset, and setWalletAddrErr is what the calls return.
+	walletAddrMtx    sync.Mutex
+	walletAddrs      map[uint32][]string
+	setWalletAddrErr error
+
 	// intentsSwaps is a live in-memory implementation of the IntentsSwap
 	// methods, keyed by deposit address, so the swap engine's
 	// read-modify-write paths can run against the stub.
@@ -126,7 +133,21 @@ func (tdb *TDB) SetWalletPassword(assetID uint32, newPW []byte) error {
 }
 
 func (tdb *TDB) SetWalletAddress(assetID uint32, addr string) error {
-	return nil
+	tdb.walletAddrMtx.Lock()
+	defer tdb.walletAddrMtx.Unlock()
+	if tdb.walletAddrs == nil {
+		tdb.walletAddrs = make(map[uint32][]string)
+	}
+	tdb.walletAddrs[assetID] = append(tdb.walletAddrs[assetID], addr)
+	return tdb.setWalletAddrErr
+}
+
+// storedWalletAddrs returns the addresses SetWalletAddress was given for an
+// asset, in order.
+func (tdb *TDB) storedWalletAddrs(assetID uint32) []string {
+	tdb.walletAddrMtx.Lock()
+	defer tdb.walletAddrMtx.Unlock()
+	return slices.Clone(tdb.walletAddrs[assetID])
 }
 
 func (tdb *TDB) UpdateBalance(assetID uint32, balance *db.Balance) error {
@@ -330,6 +351,7 @@ type TXCWallet struct {
 	trustlineCalls int
 	trustlineState *asset.TrustlineState
 	minDeposit     uint64
+	balanceWarning *asset.BalanceWarning
 
 	// connectHook, when non-nil, is called at the top of Connect. It lets a
 	// test park a connection mid-flight. Set it before the Connect it should
@@ -356,6 +378,7 @@ var _ asset.Accelerator = (*TXCWallet)(nil)
 var _ asset.Withdrawer = (*TXCWallet)(nil)
 var _ asset.TrustlineEstablisher = (*TXCWallet)(nil)
 var _ asset.MinimumDepositer = (*TXCWallet)(nil)
+var _ asset.BalanceWarner = (*TXCWallet)(nil)
 
 func (w *TXCWallet) TrustlineStatus() *asset.TrustlineState {
 	if w.trustlineState == nil {
@@ -371,6 +394,10 @@ func (w *TXCWallet) EstablishTrustline() (string, error) {
 
 func (w *TXCWallet) MinimumDeposit() uint64 {
 	return w.minDeposit
+}
+
+func (w *TXCWallet) BalanceWarning() *asset.BalanceWarning {
+	return w.balanceWarning
 }
 
 func newTWallet(assetID uint32) (*xcWallet, *TXCWallet) {
@@ -1861,6 +1888,73 @@ func TestValidateAddress(t *testing.T) {
 	}
 }
 
+// tReceiverListerWallet wraps TXCWallet to also implement
+// asset.ReceiverLister.
+type tReceiverListerWallet struct {
+	*TXCWallet
+	receivers *asset.AddressReceivers
+	asked     string
+}
+
+func (w *tReceiverListerWallet) AddressReceivers(address string) (*asset.AddressReceivers, error) {
+	w.asked = address
+	if address == "" {
+		return nil, errors.New("not an address")
+	}
+	return w.receivers, nil
+}
+
+func TestAddressReceivers(t *testing.T) {
+	rig := newTestRig()
+	defer rig.shutdown()
+	tCore := rig.core
+
+	xcw, tw := newTWallet(tUTXOAssetA.ID)
+	lister := &tReceiverListerWallet{TXCWallet: tw, receivers: &asset.AddressReceivers{
+		Receivers: []*asset.AddressReceiver{
+			{Kind: asset.ReceiverShielded, Pool: "Shielded", Address: "shielded-only", Preferred: true},
+			{Kind: asset.ReceiverTransparent, Pool: "Transparent", Address: "transparent-only"},
+		},
+	}}
+	xcw.Wallet = lister
+	tCore.wallets[tUTXOAssetA.ID] = xcw
+	if !asset.DetermineWalletTraits(lister).IsReceiverLister() {
+		t.Fatal("a ReceiverLister does not get the trait")
+	}
+	if asset.DetermineWalletTraits(tw).IsReceiverLister() {
+		t.Fatal("a wallet that is not a ReceiverLister gets the trait")
+	}
+
+	got, err := tCore.AddressReceivers(tUTXOAssetA.ID, "unified")
+	if err != nil || got != lister.receivers || lister.asked != "unified" {
+		t.Fatalf("AddressReceivers: %+v, %v (asked %q)", got, err, lister.asked)
+	}
+	if _, err := tCore.AddressReceivers(tUTXOAssetA.ID, ""); err == nil {
+		t.Error("the wallet's error was not returned")
+	}
+
+	// A disabled wallet, which is not connected, still answers.
+	xcw.mtx.Lock()
+	xcw.disabled = true
+	xcw.hookedUp = false
+	xcw.mtx.Unlock()
+	if got, err := tCore.AddressReceivers(tUTXOAssetA.ID, "unified"); err != nil || got != lister.receivers {
+		t.Errorf("a disabled wallet: %+v, %v", got, err)
+	}
+
+	// A wallet that is not a ReceiverLister.
+	plain, _ := newTWallet(tUTXOAssetB.ID)
+	tCore.wallets[tUTXOAssetB.ID] = plain
+	if _, err := tCore.AddressReceivers(tUTXOAssetB.ID, "unified"); err == nil {
+		t.Error("a wallet that is not a ReceiverLister answered")
+	}
+
+	// No wallet: the wallet failed to load, or was never created.
+	if _, err := tCore.AddressReceivers(tACCTAsset.ID, "unified"); !errorHasCode(err, missingWalletErr) {
+		t.Errorf("a missing wallet: %v", err)
+	}
+}
+
 func TestEstimateSendTxFee(t *testing.T) {
 	rig := newTestRig()
 	defer rig.shutdown()
@@ -3134,7 +3228,7 @@ func (d *tSeededDriver) Exists(_, dataDir string, _ map[string]string, _ util.Ne
 	return err == nil, err
 }
 
-func (d *tSeededDriver) Create(params *asset.CreateWalletParams) error {
+func (d *tSeededDriver) Create(_ context.Context, params *asset.CreateWalletParams) error {
 	d.creates++
 	if d.createHook != nil {
 		d.createHook()

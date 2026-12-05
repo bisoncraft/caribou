@@ -87,6 +87,12 @@ export const traitDestinationTagger = 1 << 22
 // asset.WalletTrait bit in Go.
 export const traitMasternodeOwner = 1 << 23
 
+// traitReceiverLister marks wallets that list the receivers of an address
+// (/api/addressreceivers), such as a Zcash unified address's shielded and
+// transparent receivers. Mirrors the asset.WalletTrait bit in Go; test against
+// WalletState.traits.
+export const traitReceiverLister = 1 << 24
+
 export interface WalletState {
   symbol: string
   assetID: number

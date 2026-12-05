@@ -76,6 +76,48 @@ func TestPublicServers(t *testing.T) {
 	}
 }
 
+// TestBirthdayAnchorTimes checks the block time of every compiled birthday
+// anchor against each public server of its network, after checking that the
+// server follows the network's chain, as the wallet does:
+//
+//	go test -tags live -count=1 -run TestBirthdayAnchorTimes -v ./wallet/asset/zec/zeclib/
+//
+// An entry being added can be written with a time of zero: the failure
+// reports the time each server has for its height.
+func TestBirthdayAnchorTimes(t *testing.T) {
+	for _, tt := range []struct {
+		network Network
+		servers []string
+	}{
+		{Mainnet, publicMainnetServers},
+		{Testnet, publicTestnetServers},
+	} {
+		for _, server := range tt.servers {
+			t.Run(tt.network.String()+"/"+server, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				c, err := dialEndpoint(&Config{Network: tt.network}, endpoint{address: server})
+				if err != nil {
+					t.Fatalf("dial: %v", err)
+				}
+				defer c.close()
+				if _, err := checkServerChain(ctx, c, tt.network); err != nil {
+					t.Fatalf("GetLightdInfo: %v", err)
+				}
+				for _, a := range tt.network.birthdayAnchors() {
+					got, err := blockTime(ctx, c, a.height)
+					if err != nil {
+						t.Errorf("GetBlock(%d): %v", a.height, err)
+					} else if got != a.time {
+						t.Errorf("block %d has the time %d (%s), the anchor %d",
+							a.height, got, time.Unix(got, 0).UTC().Format(time.RFC3339), a.time)
+					}
+				}
+			})
+		}
+	}
+}
+
 // checkPublicServer makes the wallet's calls against one server and returns
 // the height of its chain tip and the consensus branch it reports.
 func checkPublicServer(t *testing.T, network Network, server, address string) (uint32, string) {

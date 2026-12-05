@@ -1081,12 +1081,89 @@ func fromIntentsAmountRound(amount string, unitInfo *util.UnitInfo, decimals int
 	return v.Uint64(), nil
 }
 
-// intentsWalletAddress returns the wallet's own deposit address.
-func intentsWalletAddress(w *xcWallet) (string, error) {
-	if addr := w.currentDepositAddress(); addr != "" {
+// intentsWalletAddress returns the address of the wallet that a swap names:
+// the refund address of the origin wallet, the recipient of the destination
+// wallet. It is the wallet's own deposit address, reduced to its transparent
+// receiver when the wallet's addresses hold several receivers
+// (asset.ReceiverLister).
+//
+// The service is handed one address string and decides how to pay it. For
+// Zcash it documents transparent addresses as the only supported kind, so a
+// unified address would leave the choice of receiver, and whether the payment
+// can be made at all, to behavior the service does not specify. The
+// transparent receiver is an address the service is documented to pay and
+// the wallet watches. An address with no transparent receiver is an error
+// rather than a fallback to the full address.
+//
+// Both addresses are disclosed to the service, and one that is paid is public
+// on its chain. For a wallet whose addresses hold several receivers, a swap
+// (rotate set) asks the wallet for a new deposit address, so that
+// consecutive swaps are not linked by one transparent address. A preview
+// (rotate clear) names the held address instead, requesting one only when
+// none is held: previews are requested every few seconds while a swap form is
+// open, the request can read the wallet's whole history, and a new address
+// stored for a quote that is never taken would only move the rotation on. The
+// rotation is best effort: the
+// Zcash wallet gives the held address again until it has seen it used, so
+// asking costs no addresses, and its view of use is the history it has
+// scanned. A payment that is not yet mined, or that a restore has not yet
+// reached, is not seen, and at the transparent gap limit the wallet gives
+// the used address again. Swaps whose addresses are not paid in between (an
+// unused refund address, a swap started before an earlier payout arrives)
+// name the same one as well. When the wallet cannot give an address (it is
+// not connected, or the request fails), the swap names the address core
+// holds, and only with no address held does it fail. Other wallets name the
+// held address, requesting one only when none is held, for a swap and a
+// preview alike.
+func intentsWalletAddress(w *xcWallet, rotate bool) (string, error) {
+	lister, is := w.Wallet.(asset.ReceiverLister)
+	addr := w.currentDepositAddress()
+	if (is && rotate) || addr == "" {
+		fresh, err := w.refreshDepositAddress()
+		switch {
+		case err == nil:
+			addr = fresh
+		case addr == "":
+			return "", err
+		default:
+			w.log.Warnf("A swap names the held %s deposit address, since a new one could not be had: %v",
+				unbip(w.AssetID), err)
+		}
+	}
+	if !is {
 		return addr, nil
 	}
-	return w.refreshDepositAddress()
+	receivers, err := lister.AddressReceivers(addr)
+	if err != nil {
+		return "", fmt.Errorf("error listing the receivers of the %s address: %w", unbip(w.AssetID), err)
+	}
+	for _, r := range receivers.Receivers {
+		if r.Kind == asset.ReceiverTransparent {
+			return r.Address, nil
+		}
+	}
+	return "", fmt.Errorf("the %s address has no transparent receiver for a swap to pay", unbip(w.AssetID))
+}
+
+// intentsSwapAddress is intentsWalletAddress for a wallet of core. A deposit
+// address that the call changed is stored and announced in a wallet state
+// note, as NewDepositAddress does. Without that the database and the
+// receive views keep the address the wallet has moved on from, and after a
+// restart core returns to it, possibly to an address a swap has already
+// been paid at. The address is stored whether or not the call then fails,
+// since the wallet holds the new one either way. A failure to store it is
+// logged and does not fail the quote: the address the swap names is the
+// wallet's own in any case.
+func (c *Core) intentsSwapAddress(w *xcWallet, rotate bool) (string, error) {
+	held := w.currentDepositAddress()
+	addr, err := intentsWalletAddress(w, rotate)
+	if current := w.currentDepositAddress(); current != held {
+		if dbErr := c.storeDepositAddress(w.AssetID, current); dbErr != nil {
+			c.log.Errorf("Error storing the new %s deposit address: %v", unbip(w.AssetID), dbErr)
+		}
+		c.notify(newWalletStateNote(w.state()))
+	}
+	return addr, err
 }
 
 // intentsPair resolves both legs of a swap pair against the catalog and
@@ -1117,9 +1194,12 @@ func (c *Core) intentsPair(ctx context.Context, eng *intentsEngine, originAssetI
 
 // intentsQuoteRequest assembles a quote request for a pair. The refund and
 // recipient addresses are always the wallets' own (seed-derived), so every
-// value path terminates at recoverable addresses. atoms is denominated in
-// the origin wallet's atomic unit for an EXACT_INPUT quote and the
-// destination wallet's for EXACT_OUTPUT, matching the service's amount
+// value path terminates at recoverable addresses. For a wallet that already
+// holds an address, only a quote for a swap (dry clear) asks for a new one; a
+// preview asks only when none is held (see intentsWalletAddress). An address
+// that changes is stored and announced (see intentsSwapAddress). atoms is
+// denominated in the origin wallet's atomic unit for an EXACT_INPUT quote and
+// the destination wallet's for EXACT_OUTPUT, matching the service's amount
 // semantics for each swap type.
 func (c *Core) intentsQuoteRequest(dry, exactOutput bool, origin, dest *intents.Token, originWallet, destWallet *xcWallet, atoms uint64, slippageBps int) (*intents.QuoteRequest, error) {
 	swapType := intents.SwapTypeExactInput
@@ -1132,11 +1212,11 @@ func (c *Core) intentsQuoteRequest(dry, exactOutput bool, origin, dest *intents.
 	if err != nil {
 		return nil, err
 	}
-	refundTo, err := intentsWalletAddress(originWallet)
+	refundTo, err := c.intentsSwapAddress(originWallet, !dry)
 	if err != nil {
 		return nil, fmt.Errorf("error getting refund address: %w", err)
 	}
-	recipient, err := intentsWalletAddress(destWallet)
+	recipient, err := c.intentsSwapAddress(destWallet, !dry)
 	if err != nil {
 		return nil, fmt.Errorf("error getting recipient address: %w", err)
 	}

@@ -61,13 +61,24 @@ impl From<&data_api::Balance> for PoolBalance {
 ///
 /// There are no Sapling or Orchard balances. An account's addresses have no
 /// Sapling receiver, its birthday is at or after NU6.3, and from NU6.3 on a
-/// payment to an Orchard receiver lands in the Ironwood pool.
+/// payment to an Orchard receiver lands in the Ironwood pool. The wallet
+/// hands out no Sapling address, makes no Sapling change and spends no
+/// Sapling note. A Sapling note paid to an address of the same seed made
+/// elsewhere is stored, counted only in `total`, and not spendable.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct AccountBalance {
     pub account_uuid: String,
     pub ironwood: PoolBalance,
+    /// The regular transparent outputs: every transparent output whose
+    /// transaction is not known to be a coinbase transaction.
     pub transparent: PoolBalance,
-    /// The sum of the pool totals.
+    /// The transparent outputs of coinbase transactions. A payment never
+    /// spends them.
+    pub coinbase: PoolBalance,
+    /// Everything the account holds, immature coinbase included: the totals
+    /// of the Ironwood pool, the regular transparent outputs and the coinbase
+    /// outputs, and any Sapling notes (see above), which can make it exceed
+    /// the sum of the three.
     pub total: u64,
 }
 

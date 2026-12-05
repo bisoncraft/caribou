@@ -81,13 +81,19 @@ type SyncStatus struct {
 	// Err is the error that ended the last sync attempt. It is nil after
 	// an attempt that succeeded. The wallet retries on its own whatever the
 	// error is. ErrWrongNetwork, ErrReorgTooDeep and an ErrConsensusBranch
-	// that every server gives do not go away without intervention.
+	// that every server gives do not go away without intervention. Err does
+	// not say by itself that the server is lost: State does.
 	Err error
-	// TransparentErr is the error of the last failed attempt to update the
-	// wallet's transparent addresses: to fetch their history and their
-	// unspent outputs. It is nil once an attempt has succeeded. While it is
-	// set, the transparent balance and the addresses the wallet watches can
-	// be out of date. It does not end a sync attempt or change State: a
+	// TransparentErr says why the wallet's transparent funds can be out of
+	// date. It is set by the last update of the wallet's transparent
+	// addresses, which fetches their history and their unspent outputs:
+	// the error of an update that failed, an ErrOutputUnrecorded when the
+	// server lists unspent outputs that the wallet could not record, or
+	// both in one error that errors.Is and errors.As match each of. It is
+	// nil once an update has succeeded and recorded every output. While it
+	// is set, the transparent balance and the addresses the wallet watches
+	// can be out of date, and with ErrOutputUnrecorded the balance is
+	// missing outputs. It does not end a sync attempt or change State: a
 	// wallet whose server fails these requests keeps scanning blocks and
 	// can be SyncSynced.
 	TransparentErr error
@@ -128,10 +134,14 @@ const (
 	defaultAddressCheckInterval = 10 * time.Minute
 	// defaultStaleLag is the number of blocks by which the node of a server
 	// can estimate the chain to be ahead of its own tip before the server
-	// counts as behind. A node estimates from the time since its tip block,
-	// at one block in 75 seconds, so 24 blocks are half an hour without a
-	// new one. If blocks arrive as a Poisson process, a gap of that length
-	// has a probability of about 4e-11.
+	// counts as behind. A node estimates from the time since its tip block
+	// at the target spacing, so the lag is a time without a new block
+	// counted in spacings: 24 blocks are 10 minutes at the 25 seconds of
+	// NU7, and were half an hour at 75. If blocks arrive as a Poisson
+	// process, a gap of 24 mean spacings has a probability of e^-24, about
+	// 4e-11, whatever the spacing, so the constant is a number of blocks
+	// and does not follow the spacing. A node that still estimated at 75
+	// seconds would count a server behind only after half an hour.
 	defaultStaleLag = 24
 	// defaultServerCheckInterval is the time between two checks of the
 	// server that a wallet is connected to.
@@ -161,7 +171,14 @@ type syncOptions struct {
 	// stale. Zero turns the check off.
 	staleLag            uint64
 	serverCheckInterval time.Duration
-	now                 func() time.Time
+	// rebroadcastMinDelay and rebroadcastMaxDelay bound the delay between
+	// two checks of a transaction the wallet created (see rebroadcast).
+	rebroadcastMinDelay time.Duration
+	rebroadcastMaxDelay time.Duration
+	// onChange is Config.OnChange, and onRewind Config.OnRewind.
+	onChange func()
+	onRewind func(height uint32)
+	now      func() time.Time
 }
 
 func syncOptionsFor(cfg *Config) syncOptions {
@@ -174,6 +191,10 @@ func syncOptionsFor(cfg *Config) syncOptions {
 		minConfirmations:     cfg.MinConfirmations,
 		addressCheckInterval: defaultAddressCheckInterval,
 		serverCheckInterval:  defaultServerCheckInterval,
+		rebroadcastMinDelay:  defaultRebroadcastMinDelay,
+		rebroadcastMaxDelay:  defaultRebroadcastMaxDelay,
+		onChange:             cfg.OnChange,
+		onRewind:             cfg.OnRewind,
 		now:                  time.Now,
 	}
 	// A regtest chain grows when someone mines, and its tip can be of any
@@ -215,6 +236,10 @@ type processor struct {
 	// start height and the addresses. The server is asked again only when
 	// one of them has changed.
 	utxoQueries map[string]string
+	// utxoWaits holds, by account ID, the funding transactions that the
+	// outputs of an account's kept query wait for, and when the first of
+	// them is due for another fetch. The query is asked again from then.
+	utxoWaits map[string]utxoWait
 	// deferred holds the transaction data requests that failed for a
 	// reason of their own, by request key.
 	deferred map[string]deferredRequest
@@ -262,6 +287,36 @@ type processor struct {
 	// transparentRetryAt.
 	transparentFailures int
 	transparentRetryAt  time.Time
+
+	// fundDeferred holds the funding transactions of unspent outputs that
+	// could not be stored, by transaction ID, for the accounts of every
+	// account's query.
+	fundDeferred map[string]deferredRequest
+	// recordedUTXOs holds the unspent outputs this processor has recorded,
+	// by transaction ID, index and height, so that recording one again
+	// reports no change. A rewind clears it.
+	recordedUTXOs map[string]struct{}
+	// unrecorded holds, by account ID, why some of the account's unspent
+	// outputs could not be recorded in its last query. It is reported in
+	// SyncStatus.TransparentErr.
+	unrecorded map[string]error
+
+	// rebroadcasts holds the rebroadcast state of the transactions in the
+	// wallet's rebroadcast inventory, by transaction ID, and rebroadcastAt
+	// the earliest time one of them is due for a check, zero if none is.
+	rebroadcasts  map[string]*rebroadcastState
+	rebroadcastAt time.Time
+	// inventoryReadAt is when the rebroadcast inventory was last read, and
+	// checksHeldUntil the time before which no transaction is checked,
+	// after a check found the server unreachable.
+	inventoryReadAt time.Time
+	checksHeldUntil time.Time
+
+	// changePending is set while a write to the wallet database waits to be
+	// reported through Config.OnChange, and lastChange is when it was last
+	// called.
+	changePending bool
+	lastChange    time.Time
 }
 
 // deferredRequest is a transaction data request that is not tried again
@@ -269,6 +324,8 @@ type processor struct {
 type deferredRequest struct {
 	failures int
 	retryAt  time.Time
+	// err is the failure that deferred it.
+	err error
 }
 
 func newProcessor(log util.Logger, network Network, be backend, src chainSource, opts syncOptions, update func(func(*SyncStatus))) *processor {
@@ -294,6 +351,7 @@ func (p *processor) run(ctx context.Context) {
 	for {
 		p.progressed = false
 		again, err := p.cycle(ctx)
+		p.flushChange()
 		if ctx.Err() != nil {
 			return
 		}
@@ -318,7 +376,7 @@ func (p *processor) run(ctx context.Context) {
 			// requests had put them off: the next attempt can be with
 			// another server.
 			p.walked = nil
-			p.utxoQueries = nil
+			p.utxoQueries, p.utxoWaits = nil, nil
 			p.transparentFailures, p.transparentRetryAt = 0, time.Time{}
 			wait = backoff(failures, p.opts.minBackoff, p.opts.maxBackoff)
 			if failed := p.server; p.rotateAfter(err) {
@@ -454,15 +512,20 @@ func (p *processor) rotateAfter(err error) bool {
 // cycle brings the wallet up to the server's chain tip once. It returns
 // true if it rewound the wallet and has to be run again at once.
 //
-// An attempt has three steps: the chain tip, the transparent addresses, and
-// the blocks. The second is before the third so that a restore, which can
-// scan for hours in one attempt, learns of transparent funds first. A failure
-// of the server to answer for the transparent addresses does not end the
-// attempt: syncAddresses reports it on its own.
+// An attempt has four steps: the chain tip, the transactions the wallet
+// created that are not mined, the transparent addresses, and the blocks. The
+// second is after the first so that a transaction a rewind of the first has
+// unmined is in the inventory again. The third is before the fourth so that a restore,
+// which can scan for hours in one attempt, learns of transparent funds first.
+// A failure of the server to answer for the transparent addresses does not
+// end the attempt: syncAddresses reports it on its own.
 func (p *processor) cycle(ctx context.Context) (again bool, err error) {
 	tip, again, err := p.syncTip(ctx)
 	if err != nil || again {
 		return again, err
+	}
+	if err := p.rebroadcast(ctx); err != nil {
+		return false, err
 	}
 	if err := p.syncAddresses(ctx, tip); err != nil {
 		return false, err
@@ -529,9 +592,11 @@ func (p *processor) syncTip(ctx context.Context) (tip *walletrpc.BlockID, rewoun
 // SyncStatus.TransparentErr, and the requests are made again after a delay
 // that grows with each consecutive failure. Without the delay a server that
 // keeps failing them would be sent every address of the wallet at every
-// poll. The error that syncAddresses returns is one that ends the attempt: a
-// failed check of the server, an error of the wallet database, or a
-// cancelled context.
+// poll. Unspent outputs that could not be recorded are reported there too,
+// with or without a failure. The error that syncAddresses returns is one
+// that ends the attempt: a failed check of the server, an error of the
+// wallet database, or a cancelled context. The status then keeps the
+// TransparentErr of the update before.
 func (p *processor) syncAddresses(ctx context.Context, tip *walletrpc.BlockID) error {
 	if p.opts.now().Before(p.transparentRetryAt) {
 		return nil
@@ -545,8 +610,10 @@ func (p *processor) syncAddresses(ctx context.Context, tip *walletrpc.BlockID) e
 		if err != nil {
 			return err
 		}
+		// The walk fails only when the connection does, and the query for
+		// unspent outputs would go to the same server.
 		failed = walkFailed
-		if walked == 0 && round > 0 {
+		if failed != nil || (walked == 0 && round > 0) {
 			break
 		}
 		utxoFailed, err := p.refreshUTXOs(ctx, tipHeight, tip.Hash)
@@ -570,8 +637,26 @@ func (p *processor) syncAddresses(ctx context.Context, tip *walletrpc.BlockID) e
 		p.log.Warnf("The requests for the transparent addresses failed and are put off for %s: %v",
 			wait.Round(time.Millisecond), failed)
 	}
-	p.update(func(s *SyncStatus) { s.TransparentErr = failed })
+	reported := p.transparentErr(failed)
+	p.update(func(s *SyncStatus) { s.TransparentErr = reported })
 	return nil
+}
+
+// transparentErr returns the error that SyncStatus.TransparentErr reports
+// after an update of the transparent addresses: failed, the failure of the
+// update if there was one, the outputs that could not be recorded, or both
+// in one error. The failure comes first, so the text and the gRPC status of
+// the combined error are those of the failure.
+func (p *processor) transparentErr(failed error) error {
+	unrecorded := p.unrecordedErr()
+	switch {
+	case failed == nil:
+		return unrecorded
+	case unrecorded == nil:
+		return failed
+	default:
+		return fmt.Errorf("%w; %w", failed, unrecorded)
+	}
 }
 
 // syncBlocks scans the blocks the wallet wants scanned up to the server's
@@ -629,9 +714,17 @@ func (p *processor) syncBlocks(ctx context.Context, tipHeight uint32) (rewound b
 		}
 		p.serverWorked()
 		p.progressed = true
+		p.noteChange()
 		p.log.Debugf("Scanned blocks %d to %d of range %s", summary.start, summary.end-1, next)
 		if err := p.refreshSummary(); err != nil {
 			return false, err
+		}
+		// A long scan, such as a catch-up after the wallet slept, could
+		// outlast the expiry of a transaction waiting to be broadcast.
+		if p.rebroadcastDue() {
+			if err := p.rebroadcast(ctx); err != nil {
+				return false, err
+			}
 		}
 	}
 
@@ -862,11 +955,16 @@ func (p *processor) rewind(staleHeight, tipHeight uint32) error {
 	if err != nil {
 		return err
 	}
+	p.noteChange()
+	if p.opts.onRewind != nil {
+		p.opts.onRewind(height)
+	}
 	p.log.Infof("Rewound the wallet to height %d", height)
 	// Rewinding also forgets where the transparent outputs above the rewind
 	// height were mined, so they are fetched again even at an unchanged
 	// tip.
-	p.utxoQueries = nil
+	p.utxoQueries, p.utxoWaits = nil, nil
+	p.recordedUTXOs = nil
 
 	// Rewinding shortens the wallet's scan queue to the rewind height.
 	// Without telling it the tip again it would consider itself synced
@@ -947,6 +1045,9 @@ func (p *processor) walkAddresses(ctx context.Context, tipHeight uint32) (walked
 			}
 			err := p.src.addressTransactions(ctx, address, start, tipHeight, func(tx *walletrpc.RawTransaction) error {
 				_, err := p.be.decryptAndStoreTransaction(tx.Data, nil, minedHeight(tx))
+				if err == nil {
+					p.noteChange()
+				}
 				if err != nil && !errors.Is(err, ErrDatabase) && !errors.Is(err, ErrClosed) {
 					// One transaction the wallet cannot read must not
 					// hold up the rest of the walk.
@@ -998,9 +1099,17 @@ func (p *processor) walkAddresses(ctx context.Context, tipHeight uint32) (walked
 // addresses and start height changes only with the chain tip. An account is
 // asked about again when one of the three has changed, and not on every
 // poll: each query shows the server all of the account's addresses together.
+// An account whose outputs wait for funding transactions that are put off is
+// asked about again when the first of those is due for another fetch, since
+// the outputs cannot be recorded before. An account with an output that
+// could not be recorded for another reason (a stale listing of a transaction
+// the wallet holds, an output its transaction does not have) is asked about
+// again at every refresh until it is. syncAddresses makes no refresh while
+// the requests for the transparent addresses are put off after a failure.
 //
 // A query that the server fails, or answers with a malformed output, ends
-// the refresh, and its error is returned as failed. A server can lack the
+// the refresh, and its error is returned as failed. So does a connection
+// that fails while a funding transaction is fetched. A server can lack the
 // call, or have a node that cannot answer it, and still serve blocks. err is
 // an error that ends the sync attempt: a failed check of the server, an
 // error of the wallet database, or a cancelled context.
@@ -1009,6 +1118,9 @@ func (p *processor) refreshUTXOs(ctx context.Context, tipHeight uint32, tipHash 
 	if err != nil {
 		return nil, err
 	}
+	// waiting collects the funding transactions that wait for a retry,
+	// over every account queried.
+	waiting := make(map[string]struct{})
 	for i := range accounts {
 		id := accounts[i].ID
 		watched, err := p.be.transparentReceivers(id)
@@ -1028,22 +1140,25 @@ func (p *processor) refreshUTXOs(ctx context.Context, tipHeight uint32, tipHash 
 		}
 		query := fmt.Sprintf("%d %x %d %s", tipHeight, tipHash, start, strings.Join(addresses, " "))
 		if p.utxoQueries[id] == query {
-			continue
+			w, waits := p.utxoWaits[id]
+			if !waits || p.opts.now().Before(w.retryAt) {
+				// The transactions the kept query waits for still wait.
+				for _, key := range w.txs {
+					waiting[key] = struct{}{}
+				}
+				continue
+			}
 		}
 		if err := p.checkServerWhenDue(ctx); err != nil {
 			return nil, err
 		}
+		var replies []*walletrpc.GetAddressUtxosReply
 		err = p.src.addressUTXOs(ctx, addresses, start, func(u *walletrpc.GetAddressUtxosReply) error {
-			if u.ValueZat < 0 || u.Index < 0 || u.Height > math.MaxUint32 {
+			if u.ValueZat < 0 || u.Index < 0 || u.Height > math.MaxUint32 || len(u.Txid) != 32 {
 				return &serverError{"GetAddressUtxosStream", errors.New("malformed output")}
 			}
-			return p.be.putUTXO(&utxo{
-				txid:   u.Txid,
-				index:  uint32(u.Index),
-				script: u.Script,
-				value:  uint64(u.ValueZat),
-				height: uint32(u.Height),
-			})
+			replies = append(replies, u)
+			return nil
 		})
 		switch {
 		case err == nil:
@@ -1052,12 +1167,259 @@ func (p *processor) refreshUTXOs(ctx context.Context, tipHeight uint32, tipHash 
 		default:
 			return err, nil
 		}
+		// An output is recorded only once its funding transaction is
+		// stored, so that the wallet knows whether it is a coinbase output.
+		unstored, failed, err := p.storeFundingTransactions(ctx, replies)
+		if err != nil || failed != nil {
+			return failed, err
+		}
+		var notRecorded int
+		var lastErr error
+		// wait is what the outputs wait for, if every one that is not
+		// recorded waits for a funding transaction that is put off.
+		var wait utxoWait
+		onlyFunding := true
+		for key, err := range unstored {
+			waiting[key] = struct{}{}
+			lastErr = err
+			d, ok := p.fundDeferred[key]
+			if !ok {
+				onlyFunding = false
+				continue
+			}
+			wait.txs = append(wait.txs, key)
+			if wait.retryAt.IsZero() || d.retryAt.Before(wait.retryAt) {
+				wait.retryAt = d.retryAt
+			}
+		}
+		for _, u := range replies {
+			if _, skip := unstored[string(u.Txid)]; skip {
+				notRecorded++
+				continue
+			}
+			err := p.be.putUTXO(&utxo{
+				txid:   u.Txid,
+				index:  uint32(u.Index),
+				script: u.Script,
+				value:  uint64(u.ValueZat),
+				height: uint32(u.Height),
+			})
+			if errors.Is(err, ErrInvalidArgument) {
+				// The server's output is not one its transaction has.
+				notRecorded++
+				lastErr = err
+				onlyFunding = false
+				p.log.Warnf("An unspent output %s:%d reported by the server is not recorded: %v",
+					displayTxID(u.Txid), u.Index, err)
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			key := fmt.Sprintf("%x:%d:%d", u.Txid, u.Index, u.Height)
+			if _, ok := p.recordedUTXOs[key]; !ok {
+				if p.recordedUTXOs == nil {
+					p.recordedUTXOs = make(map[string]struct{})
+				}
+				p.recordedUTXOs[key] = struct{}{}
+				p.noteChange()
+			}
+		}
+		// Until every output is recorded, the query is kept only while
+		// its outputs wait for funding transactions that are put off, and
+		// asked again once the first is due; otherwise it is asked again at
+		// the next refresh.
+		delete(p.utxoWaits, id)
+		if notRecorded > 0 {
+			if p.unrecorded == nil {
+				p.unrecorded = make(map[string]error)
+			}
+			p.unrecorded[id] = wrapf(ErrOutputUnrecorded, "%d of the %d unspent outputs of account %s: %v",
+				notRecorded, len(replies), id, lastErr)
+			if !onlyFunding {
+				delete(p.utxoQueries, id)
+				continue
+			}
+			if p.utxoWaits == nil {
+				p.utxoWaits = make(map[string]utxoWait)
+			}
+			p.utxoWaits[id] = wait
+		} else {
+			delete(p.unrecorded, id)
+		}
 		if p.utxoQueries == nil {
 			p.utxoQueries = make(map[string]string)
 		}
 		p.utxoQueries[id] = query
 	}
+	// A transaction that no query waits for any more needs no retry. The
+	// transactions of a kept query that was not asked are among those
+	// waited for.
+	for key := range p.fundDeferred {
+		if _, ok := waiting[key]; !ok {
+			delete(p.fundDeferred, key)
+		}
+	}
 	return nil, nil
+}
+
+// utxoWait is what the outputs of a kept query for unspent outputs wait for:
+// the funding transactions, by transaction ID, and the time the first of them
+// is due for another fetch.
+type utxoWait struct {
+	txs     []string
+	retryAt time.Time
+}
+
+// unrecordedErr returns an error for the unspent outputs that could not be
+// recorded, nil if every output was.
+func (p *processor) unrecordedErr() error {
+	ids := make([]string, 0, len(p.unrecorded))
+	for id := range p.unrecorded {
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	slices.Sort(ids)
+	return p.unrecorded[ids[0]]
+}
+
+// storeFundingTransactions fetches and stores the funding transactions of
+// unspent outputs that the wallet does not hold yet, and returns those it
+// could not store, by transaction ID, with the reason. A transaction the
+// wallet stores from its full data is classified: a coinbase transaction is
+// marked as one, and its outputs are never selected by a payment. An output
+// recorded without its transaction would be taken for a regular one.
+//
+// A transaction that cannot be fetched or stored is tried again after a
+// delay that doubles with each failure, and its outputs wait: one the server
+// does not know or refuses, one the server reports other than mined at the
+// height it listed the outputs at, one that is not the transaction asked for,
+// and one the wallet does not keep because it does not involve the wallet. A
+// transaction whose outputs are listed at two heights waits too, held or
+// not, and a held one is not fetched.
+//
+// A failure of the connection ends the fetches and is returned as failed.
+// err is an error that ends the sync attempt: a failed check of the server,
+// an error of the wallet database, or a cancelled context.
+func (p *processor) storeFundingTransactions(ctx context.Context, replies []*walletrpc.GetAddressUtxosReply) (unstored map[string]error, failed, err error) {
+	var txids [][]byte
+	// listedAt is the height the outputs of each transaction were listed
+	// at, and inconsistent holds the transactions listed at two heights.
+	listedAt := make(map[string]uint32)
+	inconsistent := make(map[string]struct{})
+	for _, u := range replies {
+		key := string(u.Txid)
+		h, ok := listedAt[key]
+		if !ok {
+			listedAt[key] = uint32(u.Height)
+			txids = append(txids, u.Txid)
+		} else if h != uint32(u.Height) {
+			inconsistent[key] = struct{}{}
+		}
+	}
+	if len(txids) == 0 {
+		return nil, nil, nil
+	}
+	missing, err := p.be.missingTransactions(txids)
+	if err != nil {
+		return nil, nil, err
+	}
+	unstored = make(map[string]error)
+	// A listing that puts outputs of one transaction at two heights is
+	// stale, whether or not the wallet holds the transaction: none of its
+	// outputs is recorded, and the query is asked again. A held transaction
+	// needs no fetch, so it waits without a backoff.
+	for key := range inconsistent {
+		unstored[key] = errFundingInconsistent
+	}
+	for _, txid := range missing {
+		key := string(txid)
+		if d, ok := p.fundDeferred[key]; ok && p.opts.now().Before(d.retryAt) {
+			unstored[key] = d.err
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		err := errFundingInconsistent
+		if _, bad := inconsistent[key]; !bad {
+			if err = p.checkServerWhenDue(ctx); err != nil {
+				return nil, nil, err
+			}
+			err = p.storeFundingTransaction(ctx, txid, listedAt[key])
+		}
+		switch {
+		case err == nil:
+			delete(p.fundDeferred, key)
+		case ctx.Err() != nil || errors.Is(err, ErrDatabase) || errors.Is(err, ErrClosed):
+			return nil, nil, err
+		case isConnectionError(err):
+			return nil, err, nil
+		default:
+			unstored[key] = err
+			d := p.fundDeferred[key]
+			d.failures++
+			d.err = err
+			wait := backoff(d.failures, p.opts.minBackoff, p.opts.maxBackoff)
+			d.retryAt = p.opts.now().Add(wait)
+			if p.fundDeferred == nil {
+				p.fundDeferred = make(map[string]deferredRequest)
+			}
+			p.fundDeferred[key] = d
+			p.log.Warnf("The funding transaction %s of an unspent output could not be stored and is tried again in %s; the output waits: %v",
+				displayTxID(txid), wait.Round(time.Millisecond), err)
+		}
+	}
+	return unstored, nil, nil
+}
+
+var (
+	// errFundingUnknown is the failure of a funding transaction the server
+	// does not know.
+	errFundingUnknown = errors.New("the server does not know the transaction")
+	// errFundingInconsistent is the failure of a funding transaction whose
+	// outputs the server listed at two heights.
+	errFundingInconsistent = errors.New("the server listed the outputs of the transaction at different heights")
+	// errFundingNotKept is the failure of a funding transaction the wallet
+	// did not keep, as one that does not involve it.
+	errFundingNotKept = errors.New("the transaction does not pay the wallet")
+)
+
+// storeFundingTransaction fetches one funding transaction, whose outputs the
+// server listed at listedAt, and stores it.
+//
+// The fetch has to agree with the listing. A transaction the server reports
+// in its mempool, on a fork, or mined at another height has been moved by a
+// reorganization since the listing, and is not stored with a height the
+// listing no longer supports: the listing is stale, and the outputs wait
+// for the next query. The transaction stored is checked to be the one asked
+// for, and to be held afterwards.
+func (p *processor) storeFundingTransaction(ctx context.Context, txid []byte, listedAt uint32) error {
+	tx, err := p.src.transaction(ctx, txid)
+	if err != nil {
+		return err
+	}
+	if tx == nil {
+		return errFundingUnknown
+	}
+	if h := minedHeight(tx); h == nil || *h != listedAt {
+		return fmt.Errorf("the outputs were listed at height %d and the server reports the transaction at height %d",
+			listedAt, tx.Height)
+	}
+	if _, err := p.be.decryptAndStoreTransaction(tx.Data, txid, minedHeight(tx)); err != nil {
+		return err
+	}
+	p.noteChange()
+	missing, err := p.be.missingTransactions([][]byte{txid})
+	if err != nil {
+		return err
+	}
+	if len(missing) > 0 {
+		return errFundingNotKept
+	}
+	return nil
 }
 
 // batchEnd returns the last height of the batch that starts a scan of r.
@@ -1177,6 +1539,7 @@ func (p *processor) enhance(ctx context.Context, tipHeight uint32) error {
 			case err == nil:
 				delete(p.deferred, key)
 				fresh = true
+				p.noteChange()
 			case ctx.Err() != nil || errors.Is(err, ErrDatabase) || isConnectionError(err):
 				return err
 			default:
@@ -1226,6 +1589,11 @@ func (p *processor) answer(ctx context.Context, req *txRequest, tipHeight uint32
 				status = txStatus{kind: txMined, height: *h}
 			}
 		}
+		if status.kind != txMined {
+			if err := p.checkUnminedReport(ctx, req.kind, req.txid, tipHeight); err != nil {
+				return err
+			}
+		}
 		return p.be.setTransactionStatus(req.txid, status)
 
 	case txRequestEnhancement:
@@ -1234,6 +1602,26 @@ func (p *processor) answer(ctx context.Context, req *txRequest, tipHeight uint32
 			return err
 		}
 		if tx == nil {
+			// The wallet closes an enhancement request for good once told
+			// that the server cannot provide the transaction. A server
+			// without a transaction the wallet holds as mined is behind its
+			// block (a server can be used up to staleLag blocks behind), on
+			// another chain, or missing data. The request then stays open
+			// for a later attempt, which can reach another server. Once a
+			// rewind has unmined the transaction, "not found" closes it,
+			// under the same condition as the answer to a status request.
+			mined, err := p.knownMinedHeight(req.txid)
+			if err != nil {
+				return err
+			}
+			if mined != nil {
+				return &serverError{"GetTransaction", fmt.Errorf(
+					"the server, at height %d, does not have the transaction the wallet holds as mined at height %d",
+					tipHeight, *mined)}
+			}
+			if err := p.checkUnminedReport(ctx, req.kind, req.txid, tipHeight); err != nil {
+				return err
+			}
 			return p.be.setTransactionStatus(req.txid, txStatus{kind: txNotRecognized})
 		}
 		// The backend stores nothing unless the transaction is the one
@@ -1276,12 +1664,41 @@ func (p *processor) answer(ctx context.Context, req *txRequest, tipHeight uint32
 		// in its checks of ephemeral addresses, which hold funds only
 		// while a payment to a TEX address (ZIP 320) is under way. Sending
 		// such payments needs the mempool part answered as well.
+		// Each stored transaction is reported as a change at once: a later
+		// failure of the stream or of closing the request does not undo it.
+		//
+		// A transaction the wallet cannot read (ErrInvalidArgument) is
+		// logged, and the rest of the stream is still stored rather than
+		// the request ending at it, so that a spend among the later
+		// transactions is seen. The range is then
+		// not reported as checked: the wallet takes a checked range as a
+		// statement that every output of the address without a recorded
+		// spend was unspent through it, and searches for spends only above
+		// it, so the spend in a skipped transaction would never be found.
+		// The request fails on its own instead, and is put off and made
+		// again. Any other error of the store ends the request at once.
+		var skipped int
+		var skipErr error
 		err := p.src.addressTransactions(ctx, req.address, req.start, last, func(tx *walletrpc.RawTransaction) error {
 			_, err := p.be.decryptAndStoreTransaction(tx.Data, nil, minedHeight(tx))
-			return err
+			switch {
+			case err == nil:
+				p.noteChange()
+			case errors.Is(err, ErrInvalidArgument):
+				p.log.Warnf("Storing a transaction of transparent address %s: %v", req.address, err)
+				skipped++
+				skipErr = err
+			default:
+				return err
+			}
+			return nil
 		})
 		if err != nil {
 			return err
+		}
+		if skipped > 0 {
+			return fmt.Errorf("%d transactions in the history of the address could not be stored, and the range stays open: %w",
+				skipped, skipErr)
 		}
 		if err := p.be.notifyAddressChecked(req, last); err != nil {
 			return err
@@ -1298,6 +1715,125 @@ func (p *processor) answer(ctx context.Context, req *txRequest, tipHeight uint32
 	default:
 		return wrapf(ErrInternal, "unknown transaction data request kind %d", req.kind)
 	}
+}
+
+// checkUnminedReport returns a server failure when a server's report that a
+// transaction is not in its main chain, because it has no record of it or
+// holds it in its mempool, cannot be recorded. The wallet records such a
+// report as the transaction being unmined at the wallet's stored chain tip,
+// not the server's, whichever request it answers. Once that height is at or
+// above the transaction's expiry height the status request is closed, the
+// inputs of a transaction the wallet created are released, and a send can
+// select them again. The stored tip can be that of an earlier server, and a
+// server can be used while it is up to staleLag blocks behind it. Such a
+// server has no record of a transaction mined above its own tip.
+//
+// The report is therefore recorded only from a server that has the blocks it
+// covers: those through the stored tip, or through the transaction's expiry
+// height, above which the transaction cannot be mined. tipHeight is the
+// server's tip at the start of the cycle, and a server already below both
+// heights then is not asked further. The tip can have changed by the time
+// the server answers: the connection can be re-established to another node
+// behind the same address, and a node can roll back or resync. After the
+// answer, the server is therefore asked for its block at the height the
+// report has to cover. The block must exist and, where the wallet has
+// scanned that height, be the wallet's block. The two calls are not one
+// view of the server's chain, but the check follows the answer rather than
+// a tip read a cycle earlier. A report that fails the check leaves the
+// request open: it is put off like a failed one and made again, which can
+// reach another server or this one once it has caught up. A report of a
+// mined transaction needs no such check.
+//
+// Neither does the answer to a status request for a transaction whose expiry
+// height is above the stored tip. It is recorded below the expiry, so it
+// leaves the status request open and releases no inputs, and the request is
+// made again at every cycle until the tip reaches the expiry. Putting such a
+// report off would protect nothing, and the delay of a request that is put
+// off doubles with each failure: a server a few blocks behind the stored tip
+// would be asked less and less often while the transaction can still be
+// mined, and the first answer after the expiry, the one that lets sends go
+// on, could wait out that delay. An enhancement request (kind) has no such
+// exception: the report closes it whatever the expiry.
+func (p *processor) checkUnminedReport(ctx context.Context, kind txRequestKind, txid []byte, tipHeight uint32) error {
+	stored, ok, err := p.be.chainTip()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	expiry, err := p.knownExpiryHeight(txid)
+	if err != nil {
+		return err
+	}
+	if kind == txRequestStatus && expiry > stored {
+		return nil
+	}
+	covered := stored
+	if tipHeight < stored {
+		if expiry == 0 || tipHeight < expiry {
+			return &serverError{"GetTransaction", fmt.Errorf(
+				"the server, at height %d, is below the wallet's chain tip at %d and the transaction's expiry height, "+
+					"so its report that the transaction is not mined is not recorded", tipHeight, stored)}
+		}
+		covered = expiry
+	}
+	op := fmt.Sprintf("GetBlock(%d)", covered)
+	b, err := p.src.block(ctx, covered)
+	if err != nil {
+		return err
+	}
+	if b.Height != uint64(covered) {
+		return &serverError{op, fmt.Errorf("the reply is block %d", b.Height)}
+	}
+	want, err := p.be.blockHash(covered)
+	if err != nil {
+		return err
+	}
+	if want != nil && !bytes.Equal(b.Hash, want) {
+		return &serverError{op, fmt.Errorf(
+			"the server's block at height %d is not the wallet's, so its report that the transaction is not mined is not recorded",
+			covered)}
+	}
+	return nil
+}
+
+// knownExpiryHeight returns the expiry height of a transaction the wallet
+// holds, or zero if no account holds it or it has none.
+func (p *processor) knownExpiryHeight(txid []byte) (uint32, error) {
+	accounts, err := p.be.accounts()
+	if err != nil {
+		return 0, err
+	}
+	for i := range accounts {
+		record, _, err := p.be.transaction(accounts[i].ID, txid)
+		if err != nil {
+			return 0, err
+		}
+		if record != nil && record.ExpiryHeight != nil {
+			return *record.ExpiryHeight, nil
+		}
+	}
+	return 0, nil
+}
+
+// knownMinedHeight returns the height at which an account of the wallet
+// holds the transaction as mined, or nil if none does.
+func (p *processor) knownMinedHeight(txid []byte) (*uint32, error) {
+	accounts, err := p.be.accounts()
+	if err != nil {
+		return nil, err
+	}
+	for i := range accounts {
+		record, _, err := p.be.transaction(accounts[i].ID, txid)
+		if err != nil {
+			return nil, err
+		}
+		if record != nil && record.MinedHeight != nil {
+			return record.MinedHeight, nil
+		}
+	}
+	return nil, nil
 }
 
 // refreshSummary copies the wallet's scan state into the sync status.

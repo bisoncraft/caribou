@@ -151,7 +151,7 @@ func transparentBalance(t *testing.T, e *env) uint64 {
 		t.Fatalf("Summary: %+v, %v", summary, err)
 	}
 	balance, _ := summary.Balance(e.account.ID)
-	return balance.Transparent.Total
+	return balance.Transparent.Total + balance.Coinbase.Total
 }
 
 // TestWalkFindsFundsBehindSpentAddresses restores a seed whose first 29
@@ -427,6 +427,15 @@ func TestWalkAsksAboutAnAddressThatIsNoLongerUnused(t *testing.T) {
 			s.addrTxs[address] = history
 			s.utxos[address] = unspent
 			s.fail["GetTaddressTxids"] = status.Error(codes.InvalidArgument, "not today")
+			// The funding transaction of the unspent output is served on
+			// its own.
+			for _, u := range unspent {
+				for _, tx := range history {
+					if tx.Height == u.Height {
+						s.txs[string(u.Txid)] = tx
+					}
+				}
+			}
 		})
 
 		e.connect()
@@ -543,5 +552,32 @@ func TestWalkSkipsATransactionItCannotStore(t *testing.T) {
 	// the unreadable transaction included.
 	if asked := historyQueries(t, e); len(asked) != 15 || !slices.Contains(asked, address) {
 		t.Errorf("history requests: %v", asked)
+	}
+}
+
+// TestFailedWalkSendsNoUTXOQuery checks that a walk that lost the connection
+// is not followed by a query for the unspent outputs, which would go to the
+// same server, and that the requests are put off.
+func TestFailedWalkSendsNoUTXOQuery(t *testing.T) {
+	e, _ := newFakeEnv(t, 150, nil)
+	e.createAccount(100)
+	srv := newFakeLwd(t, 150)
+	now := time.Unix(1_700_000_000, 0)
+	p := newTestProcessor(t, srv, e.be.(*fakeBackend), &now)
+	srv.set(func(s *fakeLwd) {
+		s.fail["GetTaddressTxids"] = status.Error(codes.Unavailable, "the connection was lost")
+	})
+	tip := &walletrpc.BlockID{Height: 150, Hash: srv.blocks[150].Hash}
+	if err := p.syncAddresses(context.Background(), tip); err != nil {
+		t.Fatalf("syncAddresses: %v", err)
+	}
+	if n := srv.callCount("GetTaddressTxids"); n != 1 {
+		t.Errorf("%d history requests, want the one that failed", n)
+	}
+	if n := srv.callCount("GetAddressUtxosStream"); n != 0 {
+		t.Errorf("%d queries for unspent outputs after the walk failed", n)
+	}
+	if !p.transparentRetryAt.After(now) {
+		t.Error("the transparent requests were not put off")
 	}
 }

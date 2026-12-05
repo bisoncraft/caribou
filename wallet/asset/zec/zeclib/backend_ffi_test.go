@@ -9,7 +9,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -166,6 +169,40 @@ func TestOpenNetworks(t *testing.T) {
 	}
 }
 
+// Every birthday anchor named as an activation is where the library's
+// consensus branch changes, and no upgrade activates between two anchors.
+// Branch IDs do not recur, so a branch that is the same at both ends of a
+// range is the same throughout it. An upgrade the library schedules above
+// the last anchor has no block time yet and is not checked.
+func TestBirthdayAnchorActivations(t *testing.T) {
+	for _, network := range []Network{Mainnet, Testnet} {
+		be, err := openBackend(filepath.Join(t.TempDir(), "wallet.sqlite"), network, nil)
+		if err != nil {
+			t.Fatalf("openBackend on %s: %v", network, err)
+		}
+		branch := func(height uint32) uint32 {
+			id, err := be.consensusBranchID(height)
+			if err != nil {
+				t.Fatalf("consensusBranchID(%d) on %s: %v", height, network, err)
+			}
+			return id
+		}
+		anchors := network.birthdayAnchors()
+		for i, a := range anchors {
+			if a.upgrade != "" && branch(a.height-1) == branch(a.height) {
+				t.Errorf("%s: anchor %d names %s, which does not activate at %d", network, i, a.upgrade, a.height)
+			}
+			if i > 0 && branch(anchors[i-1].height) != branch(a.height-1) {
+				t.Errorf("%s: an upgrade activates between anchors %d and %d, at %d and %d",
+					network, i-1, i, anchors[i-1].height, a.height)
+			}
+		}
+		if err := be.close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+	}
+}
+
 func TestFFIAccountsAndAddresses(t *testing.T) {
 	srv := newFakeLwd(t, 150)
 	be := openTestBackend(t, nil)
@@ -175,6 +212,9 @@ func TestFFIAccountsAndAddresses(t *testing.T) {
 	}
 	if _, ok, err := be.maxScannedHeight(); err != nil || ok {
 		t.Errorf("maxScannedHeight of an empty wallet: %t, %v", ok, err)
+	}
+	if _, ok, err := be.chainTip(); err != nil || ok {
+		t.Errorf("chainTip of an empty wallet: %t, %v", ok, err)
 	}
 	if hash, err := be.blockHash(100); err != nil || hash != nil {
 		t.Errorf("blockHash of an unscanned block: %x, %v", hash, err)
@@ -690,6 +730,7 @@ func TestFFIClosed(t *testing.T) {
 		"summary":                 func() error { _, err := be.summary(0); return err },
 		"birthday":                func() error { _, _, err := be.birthday(); return err },
 		"maxScannedHeight":        func() error { _, _, err := be.maxScannedHeight(); return err },
+		"chainTip":                func() error { _, _, err := be.chainTip(); return err },
 		"blockHash":               func() error { _, err := be.blockHash(1); return err },
 		"putSubtreeRoots":         func() error { return be.putSubtreeRoots(&subtreeRoots{}) },
 		"updateChainTip":          func() error { return be.updateChainTip(1) },
@@ -713,6 +754,29 @@ func TestFFIClosed(t *testing.T) {
 			_, _, err := be.scheduleNextCheck("x", time.Second)
 			return err
 		},
+		"estimateTransfer": func() error {
+			_, err := be.estimateTransfer(id, testRecipient, 1, nil, 0)
+			return err
+		},
+		"send": func() error {
+			_, err := be.send(id, testSeed, testRecipient, 1, nil, 1, 0)
+			return err
+		},
+		"estimateSendMax": func() error {
+			_, err := be.estimateSendMax(id, testRecipient, nil, 0)
+			return err
+		},
+		"sendMax": func() error {
+			_, err := be.sendMax(id, testSeed, testRecipient, nil, 1, 0, 0)
+			return err
+		},
+		"spendable":            func() error { _, err := be.spendable(id, 0); return err },
+		"rebroadcastInventory": func() error { _, err := be.rebroadcastInventory(); return err },
+		"missingTransactions":  func() error { _, err := be.missingTransactions([][]byte{make([]byte, 32)}); return err },
+		"transactions":         func() error { _, err := be.transactions(id, 0, 1); return err },
+		"transaction":          func() error { _, _, err := be.transaction(id, make([]byte, 32)); return err },
+		"openTransactions":     func() error { _, err := be.openTransactions(id, 1); return err },
+		"ownsAddress":          func() error { _, _, err := be.ownsAddress(testRecipient); return err },
 	}
 	for name, call := range calls {
 		if err := call(); !errors.Is(err, ErrClosed) {
@@ -747,6 +811,13 @@ func TestConvertError(t *testing.T) {
 		{ffi.NewWalletErrorAccountNotFound(), ErrAccountNotFound, ""},
 		{ffi.NewWalletErrorAddressGapLimit("index 10"), ErrAddressGapLimit, "index 10"},
 		{ffi.NewWalletErrorInternal("panic: oops"), ErrInternal, "panic: oops"},
+		{ffi.NewWalletErrorNotSynced("no anchor"), ErrNotSynced, "no anchor"},
+		{ffi.NewWalletErrorTooLarge("3000000 bytes"), ErrTooLarge, "3000000 bytes"},
+		{ffi.NewWalletErrorUnsupportedRecipient("a TEX address"), ErrUnsupportedRecipient, "a TEX address"},
+		{ffi.NewWalletErrorMemoNotAllowed(), ErrMemoNotAllowed, ""},
+		{ffi.NewWalletErrorSeedMismatch(), ErrSeedMismatch, ""},
+		{ffi.NewWalletErrorSend("multi-step"), ErrSend, "multi-step"},
+		{ffi.NewWalletErrorAddressExpired("at height 9"), ErrAddressExpired, "at height 9"},
 	}
 	for _, tt := range sentinels {
 		err := convertError(tt.in)
@@ -756,6 +827,41 @@ func TestConvertError(t *testing.T) {
 		if strings.Contains(err.Error(), "WalletError") {
 			t.Errorf("the generated error text leaks: %v", err)
 		}
+	}
+
+	var funds *InsufficientFundsError
+	if err := convertError(ffi.NewWalletErrorInsufficientFunds(5, 10_005)); !errors.As(err, &funds) ||
+		funds.Available != 5 || funds.Required != 10_005 || !errors.Is(err, ErrInsufficientFunds) {
+		t.Errorf("insufficient funds: %v", err)
+	}
+	var dust *DustChangeError
+	if err := convertError(ffi.NewWalletErrorDustChange(1_200, 5_000)); !errors.As(err, &dust) ||
+		dust.Change != 1_200 || dust.Threshold != 5_000 || !errors.Is(err, ErrDustChange) {
+		t.Errorf("dust change: %v", err)
+	}
+	var fee *FeeTooHighError
+	if err := convertError(ffi.NewWalletErrorFeeTooHigh(15_000, 10_000)); !errors.As(err, &fee) ||
+		fee.Fee != 15_000 || fee.MaxFee != 10_000 || !errors.Is(err, ErrFeeTooHigh) {
+		t.Errorf("fee too high: %v", err)
+	}
+	var below *AmountBelowMinimumError
+	if err := convertError(ffi.NewWalletErrorAmountBelowMinimum(54)); !errors.As(err, &below) ||
+		below.Minimum != 54 || !errors.Is(err, ErrAmountBelowMinimum) {
+		t.Errorf("amount below the minimum: %v", err)
+	}
+	if p, err := fromFFIPaidPool(ffi.PaidPoolIronwood); err != nil || p != PaidIronwood {
+		t.Errorf("Ironwood: %v %v", p, err)
+	}
+	if p, err := fromFFIPaidPool(ffi.PaidPoolTransparent); err != nil || p != PaidTransparent {
+		t.Errorf("transparent: %v %v", p, err)
+	}
+	if _, err := fromFFIPaidPool(ffi.PaidPool(99)); !errors.Is(err, ErrInternal) {
+		t.Errorf("an unknown pool: %v", err)
+	}
+	var changed *AmountChangedError
+	if err := convertError(ffi.NewWalletErrorAmountChanged(5, 6)); !errors.As(err, &changed) ||
+		changed.Expected != 5 || changed.Actual != 6 || !errors.Is(err, ErrAmountChanged) {
+		t.Errorf("amount changed: %v", err)
 	}
 
 	var continuity *chainContinuityError
@@ -1006,4 +1112,407 @@ func TestWalkCoversUnusedAddressesBeyondTheGap(t *testing.T) {
 	eventually(t, "the output at the first address", func() bool {
 		return transparentBalance(t, e) == value
 	})
+}
+
+// TestFFISend runs the send calls of the Rust backend against the fake
+// chain, whose blocks hold nothing: every payment fails on funds, after the
+// checks that come first.
+func TestFFISend(t *testing.T) {
+	kind := backendKinds[len(backendKinds)-1]
+	e := newEnv(t, kind, 150, nil)
+	account := e.createAccount(100)
+	e.connect()
+	e.waitSynced(150)
+	address, err := e.w.Address(account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.w.EstimateTransfer(account.ID, address, 100_000, nil); !errors.Is(err, ErrInsufficientFunds) {
+		t.Errorf("estimate: %v", err)
+	}
+	if _, err := e.w.EstimateTransfer(account.ID, testRecipient, 100_000, []byte{}); !errors.Is(err, ErrMemoNotAllowed) {
+		t.Errorf("an empty memo to a transparent address: %v", err)
+	}
+	var funds *InsufficientFundsError
+	res, err := e.w.Send(context.Background(), account.ID, testSeed, address, 100_000, nil, 20_000)
+	if !errors.As(err, &funds) || funds.Available != 0 || res != nil {
+		t.Errorf("send: %+v, %v", res, err)
+	}
+	other := bytes.Repeat([]byte{9}, 32)
+	if _, err := e.w.Send(context.Background(), account.ID, other, address, 100_000, nil, 20_000); !errors.Is(err, ErrSeedMismatch) {
+		t.Errorf("send with another seed: %v", err)
+	}
+	// A Sapling address is paid, and an empty wallet cannot.
+	if _, err := e.w.Send(context.Background(), account.ID, testSeed, alphaSaplingAddress, 1, nil, 20_000); !errors.Is(err, ErrInsufficientFunds) {
+		t.Errorf("send to a Sapling address: %v", err)
+	}
+	if est, err := e.w.EstimateTransfer(account.ID, alphaSaplingAddress, 1, []byte("memo")); !errors.Is(err, ErrInsufficientFunds) {
+		t.Errorf("estimate of a payment with a memo to a Sapling address: %+v, %v", est, err)
+	}
+	if v, err := e.w.Spendable(account.ID); err != nil || v != (SpendableValue{}) {
+		t.Errorf("spendable: %+v, %v", v, err)
+	}
+	if inv, err := e.be.rebroadcastInventory(); err != nil || len(inv) != 0 {
+		t.Errorf("inventory: %d, %v", len(inv), err)
+	}
+	if _, err := e.w.EstimateSendMax(account.ID, address, nil); !errors.As(err, &funds) || funds.Available != 0 {
+		t.Errorf("estimate send max: %v", err)
+	}
+	if res, err := e.w.SendMax(context.Background(), account.ID, testSeed, address, nil, 20_000, 0); !errors.Is(err, ErrInsufficientFunds) || res != nil {
+		t.Errorf("send max: %+v, %v", res, err)
+	}
+	if _, err := e.w.SendMax(context.Background(), account.ID, other, address, nil, 20_000, 0); !errors.Is(err, ErrSeedMismatch) {
+		t.Errorf("send max with another seed: %v", err)
+	}
+	if _, err := e.w.EstimateTransfer(account.ID, testRecipient, 53, nil); !errors.Is(err, ErrAmountBelowMinimum) {
+		t.Errorf("53 zatoshis to a transparent address: %v", err)
+	}
+	if id, ok, err := e.w.OwnsAddress(address); err != nil || !ok || id != account.ID {
+		t.Errorf("own address: %q %v %v", id, ok, err)
+	}
+	if _, ok, err := e.w.OwnsAddress(testRecipient); err != nil || ok {
+		t.Errorf("foreign address: %v %v", ok, err)
+	}
+}
+
+// With the wallet database: a send that only transparent outputs fund has a
+// status request, which only a server with the blocks through the wallet's
+// chain tip or the transaction's expiry height can close. A server behind
+// both, or one whose chain falls below the tip after the cycle read it,
+// leaves the request open, and sends stay refused. A server at the expiry,
+// below the wallet's tip, closes it, and the inputs are free again. While
+// the expiry is above the wallet's tip, a report closes nothing and is taken
+// from a server behind the tip.
+func TestFFIStatusFromAServerBehindTheTip(t *testing.T) {
+	srv := newFakeLwd(t, 150)
+	be := openTestBackend(t, nil)
+	account, err := be.createAccount("main", testSeed, testTreeState(t, srv, 99), nil, "")
+	if err != nil {
+		t.Fatalf("createAccount: %v", err)
+	}
+	if err := be.updateChainTip(150); err != nil {
+		t.Fatalf("updateChainTip: %v", err)
+	}
+	if _, err := be.scanBlocks(testTreeState(t, srv, 99), testBlocks(t, srv, 100, 150)); err != nil {
+		t.Fatalf("scanBlocks: %v", err)
+	}
+	receivers, err := be.transparentReceivers(account.ID)
+	if err != nil || len(receivers) == 0 {
+		t.Fatalf("transparentReceivers: %v, %v", receivers, err)
+	}
+	funding := &utxo{txid: bytes.Repeat([]byte{3}, 32), index: 0, script: p2pkhScript(receivers[0].address), value: 1_000_000, height: 120}
+	if err := be.putUTXO(funding); err != nil {
+		t.Fatalf("putUTXO: %v", err)
+	}
+	res, err := be.sendMax(account.ID, testSeed, testRecipient, nil, 20_000, 0, 0)
+	if err != nil || len(res.transactions) != 1 {
+		t.Fatalf("sendMax: %+v, %v", res, err)
+	}
+	txid := res.transactions[0].txid
+	record, _, err := be.transaction(account.ID, txid)
+	if err != nil || record == nil || record.ExpiryHeight == nil {
+		t.Fatalf("transaction: %+v, %v", record, err)
+	}
+	expiry := *record.ExpiryHeight
+	statusOpen := func() bool {
+		requests, err := be.transactionDataRequests()
+		if err != nil {
+			t.Fatalf("transactionDataRequests: %v", err)
+		}
+		return slices.ContainsFunc(requests, func(r txRequest) bool {
+			return r.kind == txRequestStatus && bytes.Equal(r.txid, txid)
+		})
+	}
+	now := time.Unix(1_700_000_000, 0)
+	p := newTestProcessor(t, srv, be, &now)
+
+	// The transaction can still be mined: its expiry is above the wallet's
+	// tip. A report that it is not mined is recorded below the expiry, so a
+	// server behind the tip is believed without being asked for a block,
+	// nothing is put off, and the request stays open with the output spent.
+	if tip, ok, err := be.chainTip(); err != nil || !ok || tip >= expiry {
+		t.Fatalf("chainTip: %d %t, %v; want one below the expiry %d", tip, ok, err, expiry)
+	}
+	_, unexpiredErr := be.estimateSendMax(account.ID, testRecipient, nil, 0)
+	if unexpiredErr == nil || errors.Is(unexpiredErr, ErrNotSynced) {
+		t.Fatalf("an estimate while the send can be mined: %v", unexpiredErr)
+	}
+	blocksAsked, txAsked := srv.callCount("GetBlock"), srv.callCount("GetTransaction")
+	if err := p.enhance(context.Background(), 140); err != nil {
+		t.Fatalf("enhance: %v", err)
+	}
+	if n := srv.callCount("GetTransaction") - txAsked; n != 1 {
+		t.Fatalf("the transaction was asked for %d times", n)
+	}
+	if n := srv.callCount("GetBlock") - blocksAsked; n != 0 {
+		t.Errorf("%d block requests for a report below the expiry", n)
+	}
+	if len(p.deferred) != 0 {
+		t.Errorf("a report below the expiry was put off: %v", p.deferred)
+	}
+	if !statusOpen() {
+		t.Error("a report below the expiry closed the status request")
+	}
+	if _, err := be.estimateSendMax(account.ID, testRecipient, nil, 0); err == nil || err.Error() != unexpiredErr.Error() {
+		t.Errorf("an estimate after a report below the expiry: %v, want %v", err, unexpiredErr)
+	}
+
+	// The wallet scans past the expiry. The server never saw the
+	// transaction.
+	top := expiry + 20
+	srv.mine(top - 150)
+	if err := be.updateChainTip(top); err != nil {
+		t.Fatalf("updateChainTip: %v", err)
+	}
+	if _, err := be.scanBlocks(testTreeState(t, srv, 150), testBlocks(t, srv, 151, top)); err != nil {
+		t.Fatalf("scanBlocks: %v", err)
+	}
+	// A lower tip leaves the stored one as it is.
+	if err := be.updateChainTip(expiry - 1); err != nil {
+		t.Fatalf("updateChainTip: %v", err)
+	}
+	if tip, ok, err := be.chainTip(); err != nil || !ok || tip != top {
+		t.Fatalf("chainTip: %d %t, %v; want %d", tip, ok, err, top)
+	}
+	if !statusOpen() {
+		t.Fatal("the send has no status request")
+	}
+	if _, err := be.estimateSendMax(account.ID, testRecipient, nil, 0); !errors.Is(err, ErrNotSynced) {
+		t.Fatalf("an estimate before the status is known: %v", err)
+	}
+
+	branch, err := be.consensusBranchID(top)
+	if err != nil {
+		t.Fatalf("consensusBranchID: %v", err)
+	}
+	srv.set(func(s *fakeLwd) { s.branch = fmt.Sprintf("%08x", branch) })
+	stillRefused := func(what string) {
+		t.Helper()
+		if !statusOpen() {
+			t.Errorf("%s closed the status request", what)
+		}
+		if _, err := be.estimateSendMax(account.ID, testRecipient, nil, 0); !errors.Is(err, ErrNotSynced) {
+			t.Errorf("an estimate after %s answered: %v", what, err)
+		}
+	}
+	// cycle runs a sync cycle once the put-off request is due again, and
+	// reports how many times the transaction was asked for.
+	cycle := func() int {
+		t.Helper()
+		now = now.Add(time.Hour)
+		before := srv.callCount("GetTransaction")
+		if _, err := p.cycle(context.Background()); err != nil {
+			t.Fatalf("cycle: %v", err)
+		}
+		return srv.callCount("GetTransaction") - before
+	}
+
+	// A server at a height below the expiry lacks some of the blocks the
+	// transaction can be mined in, and its "not found" is not recorded.
+	if err := p.enhance(context.Background(), expiry-1); err != nil {
+		t.Fatalf("enhance: %v", err)
+	}
+	stillRefused("a server behind the expiry")
+
+	// The server's chain falls below the expiry after the cycle read its
+	// tip at the wallet's: it answers from a chain without those blocks.
+	var full []*walletrpc.CompactBlock
+	gate := make(chan struct{})
+	entered := make(chan string, 64)
+	srv.set(func(s *fakeLwd) {
+		full = s.blocks
+		s.gate["GetTransaction"] = gate
+		s.entered = entered
+	})
+	go func() {
+		for method := range entered {
+			if method == "GetTransaction" {
+				srv.set(func(s *fakeLwd) { s.blocks = s.blocks[:expiry] })
+				close(gate)
+				return
+			}
+		}
+	}()
+	if n := cycle(); n != 1 {
+		t.Fatalf("the transaction was asked for %d times", n)
+	}
+	stillRefused("a server whose chain fell below the expiry")
+
+	// A server at the expiry, below the wallet's tip, has every block the
+	// transaction can be mined in, and closes the request.
+	srv.set(func(s *fakeLwd) {
+		s.blocks = full[:expiry+1]
+		delete(s.gate, "GetTransaction")
+		s.entered = nil
+	})
+	if n := cycle(); n != 1 {
+		t.Fatalf("the transaction was asked for %d times", n)
+	}
+	if tip, _, err := be.chainTip(); err != nil || tip != top {
+		t.Fatalf("chainTip: %d, %v; want %d", tip, err, top)
+	}
+	if statusOpen() {
+		t.Error("a server at the expiry left the status request open")
+	}
+	est, err := be.estimateSendMax(account.ID, testRecipient, nil, 0)
+	if err != nil || est.Amount+est.Fee != funding.value {
+		t.Errorf("an estimate once the transaction is known unmined: %+v, %v", est, err)
+	}
+}
+
+// TestEveryErrorIsMapped makes sure that every variant of the Rust error type
+// has its own Go error. The variants are read from the constructors in the
+// generated bindings, so a variant added to the Rust crate fails this test
+// until it is mapped here and in convertError.
+func TestEveryErrorIsMapped(t *testing.T) {
+	src, err := os.ReadFile("internal/ffi/ffi.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	variants := regexp.MustCompile(`(?m)^func NewWalletError(\w+)\(`).FindAllStringSubmatch(string(src), -1)
+	safe := uint32(1)
+	mapped := map[string]struct {
+		in   *ffi.WalletError
+		want func(error) bool
+	}{
+		"InvalidArgument":      {ffi.NewWalletErrorInvalidArgument("x"), is(ErrInvalidArgument)},
+		"Database":             {ffi.NewWalletErrorDatabase("x"), is(ErrDatabase)},
+		"SeedRequired":         {ffi.NewWalletErrorSeedRequired(), is(ErrSeedRequired)},
+		"SeedNotRelevant":      {ffi.NewWalletErrorSeedNotRelevant(), is(ErrSeedNotRelevant)},
+		"AccountNotFound":      {ffi.NewWalletErrorAccountNotFound(), is(ErrAccountNotFound)},
+		"AddressGapLimit":      {ffi.NewWalletErrorAddressGapLimit("x"), is(ErrAddressGapLimit)},
+		"ChainContinuity":      {ffi.NewWalletErrorChainContinuity(1, "x"), as[*chainContinuityError]},
+		"RewindInvalid":        {ffi.NewWalletErrorRewindInvalid(1, &safe), as[*rewindError]},
+		"Scan":                 {ffi.NewWalletErrorScan(1, "x"), as[*scanError]},
+		"InsufficientFunds":    {ffi.NewWalletErrorInsufficientFunds(1, 2), is(ErrInsufficientFunds)},
+		"DustChange":           {ffi.NewWalletErrorDustChange(1, 2), is(ErrDustChange)},
+		"NotSynced":            {ffi.NewWalletErrorNotSynced("x"), is(ErrNotSynced)},
+		"FeeTooHigh":           {ffi.NewWalletErrorFeeTooHigh(2, 1), is(ErrFeeTooHigh)},
+		"UnsupportedRecipient": {ffi.NewWalletErrorUnsupportedRecipient("x"), is(ErrUnsupportedRecipient)},
+		"TooLarge":             {ffi.NewWalletErrorTooLarge("x"), is(ErrTooLarge)},
+		"AmountChanged":        {ffi.NewWalletErrorAmountChanged(1, 2), is(ErrAmountChanged)},
+		"AddressExpired":       {ffi.NewWalletErrorAddressExpired("x"), is(ErrAddressExpired)},
+		"AmountBelowMinimum":   {ffi.NewWalletErrorAmountBelowMinimum(54), is(ErrAmountBelowMinimum)},
+		"MemoNotAllowed":       {ffi.NewWalletErrorMemoNotAllowed(), is(ErrMemoNotAllowed)},
+		"SeedMismatch":         {ffi.NewWalletErrorSeedMismatch(), is(ErrSeedMismatch)},
+		"Send":                 {ffi.NewWalletErrorSend("x"), is(ErrSend)},
+		"Internal":             {ffi.NewWalletErrorInternal("x"), is(ErrInternal)},
+	}
+	if len(variants) == 0 {
+		t.Fatal("no error constructors found in the bindings")
+	}
+	for _, v := range variants {
+		name := v[1]
+		m, ok := mapped[name]
+		if !ok {
+			t.Errorf("WalletError variant %s has no case in this test", name)
+			continue
+		}
+		err := convertError(m.in)
+		if !m.want(err) {
+			t.Errorf("WalletError variant %s converts to %v", name, err)
+		}
+		if name != "Internal" && errors.Is(err, ErrInternal) {
+			t.Errorf("WalletError variant %s is not mapped: %v", name, err)
+		}
+	}
+}
+
+func is(target error) func(error) bool {
+	return func(err error) bool { return errors.Is(err, target) }
+}
+
+func as[T error](err error) bool {
+	var target T
+	return errors.As(err, &target)
+}
+
+// A coinbase output paid to a wallet address is recorded through the funding
+// fetch and is never selectable by a payment, while a regular output beside
+// it is.
+func TestFFICoinbaseOutputIsNotSpendable(t *testing.T) {
+	kind := backendKinds[len(backendKinds)-1]
+	e, address := fundEnv(t, kind)
+	plantCoinbase(t, e, kind, address, 50_000, 120)
+	plantFunded(t, e, kind, address, 30_000, 121, 9)
+	e.connect()
+	e.waitSynced(150)
+	eventually(t, "both outputs recorded", func() bool { return transparentBalance(t, e) == 80_000 })
+	v, err := e.w.Spendable(e.account.ID)
+	if err != nil || v.Transparent != 30_000 {
+		t.Fatalf("spendable: %+v, %v", v, err)
+	}
+	summary, err := e.w.Summary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := summary.Balance(e.account.ID)
+	if b.Transparent.Total != 30_000 || b.Coinbase.Total != 50_000 || b.Total != 80_000 {
+		t.Errorf("the summary does not keep coinbase apart: %+v", b)
+	}
+}
+
+func TestFFIHistoryAndParse(t *testing.T) {
+	kind := backendKinds[len(backendKinds)-1]
+	e, address := fundEnv(t, kind)
+	txid := plantFunded(t, e, kind, address, 70_000, 120, 4)
+	e.connect()
+	e.waitSynced(150)
+	eventually(t, "the output recorded", func() bool { return transparentBalance(t, e) == 70_000 })
+
+	listing, err := e.w.Transactions(e.account.ID, 0, 10)
+	if err != nil || listing.ChainTip != 150 || len(listing.Records) != 1 {
+		t.Fatalf("Transactions: %+v, %v", listing, err)
+	}
+	r := listing.Records[0]
+	if r.TxID != displayTxID(txid) || r.MinedHeight == nil || *r.MinedHeight != 120 || r.BlockTime == nil ||
+		!r.RawPresent || r.CreatedByWallet || r.Fee != nil || r.TotalReceived != 70_000 {
+		t.Errorf("record: %+v", r)
+	}
+	if len(r.Outputs) != 1 || r.Outputs[0].Pool != OutputTransparent || r.Outputs[0].Address != address || !r.Outputs[0].ToWallet {
+		t.Errorf("outputs: %+v", r.Outputs)
+	}
+	got, tip, err := e.w.Transaction(e.account.ID, r.TxID)
+	if err != nil || got == nil || got.Seq != r.Seq || tip != 150 {
+		t.Errorf("Transaction: %+v %d %v", got, tip, err)
+	}
+	if got, _, err := e.w.Transaction(e.account.ID, strings.Repeat("00", 32)); err != nil || got != nil {
+		t.Errorf("an unknown transaction: %+v %v", got, err)
+	}
+	if _, _, err := e.w.Transaction(e.account.ID, "zz"); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("a malformed ID: %v", err)
+	}
+	open, err := e.w.OpenTransactions(e.account.ID, 31)
+	if err != nil || len(open.Records) != 1 {
+		t.Errorf("open at 31 confirmations: %+v, %v", open, err)
+	}
+	if open, err := e.w.OpenTransactions(e.account.ID, 30); err != nil || len(open.Records) != 0 {
+		t.Errorf("open at 30: %+v, %v", open, err)
+	}
+
+	unified, err := e.w.Address(e.account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := ParseAddress(testNetwork, unified)
+	if err != nil || p.Kind != AddressUnified || !p.Payable || p.PaidPool != PaidIronwood || len(p.Receivers) != 2 {
+		t.Fatalf("ParseAddress: %+v, %v", p, err)
+	}
+	if p.Receivers[0].Kind != ReceiverOrchard || p.Receivers[1].Kind != ReceiverTransparent || p.Receivers[1].Address != address {
+		t.Errorf("receivers: %+v", p.Receivers)
+	}
+	if p.ExpiryHeight != nil || p.ExpiryTime != nil {
+		t.Errorf("an address without an expiry has one: %v %v", p.ExpiryHeight, p.ExpiryTime)
+	}
+	if id, ok, err := e.w.OwnsAddress(p.Receivers[0].Address); err != nil || !ok || id != e.account.ID {
+		t.Errorf("the Orchard receiver is not the wallet's: %q %v %v", id, ok, err)
+	}
+	p, err = ParseAddress(testNetwork, address)
+	if err != nil || p.Kind != AddressTransparent || p.PaidPool != PaidTransparent || p.PaidAddress != address {
+		t.Errorf("a transparent address: %+v, %v", p, err)
+	}
+	if _, err := ParseAddress(testNetwork, "nonsense"); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("junk: %v", err)
+	}
 }

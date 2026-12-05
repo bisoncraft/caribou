@@ -55,6 +55,29 @@ type Config struct {
 	// for that goroutine. Cancelling the context of Connect and reading
 	// from the wallet are safe.
 	OnSyncStatus func(SyncStatus)
+	// OnChange, if set, is called after the sync loop wrote to the wallet
+	// database in a way that can change balances or the history: a scanned
+	// batch of blocks, a rewind, stored transaction data (from the
+	// enhancement of transactions, the funding transactions of unspent
+	// outputs and the history of addresses) and recorded unspent outputs.
+	// Calls are at least a second apart while a cycle runs, and a change
+	// still waiting at the end of a cycle is reported then. A consumer reads
+	// what it needs and compares it with what it holds; the call says only
+	// that something may have changed. It follows the rules of
+	// OnSyncStatus: it is called from the goroutine that syncs the wallet
+	// and must not block. A consumer hands the work to a goroutine of its
+	// own, for example by a non-blocking send on a channel with a buffer
+	// of one. Reading or writing in the callback stalls the sync; taking a
+	// lock that is held across Close deadlocks it.
+	OnChange func()
+	// OnRewind, if set, is called after the sync loop rewound the wallet
+	// to height, once per rewind, before the blocks above it are scanned
+	// again. A transaction above the height can be rescanned at another
+	// height without ever looking unmined to a consumer that reads only on
+	// OnChange, so a consumer that keeps a copy of the history uses this to
+	// read it again in full. It follows the rules of OnChange, and is not
+	// coalesced with it.
+	OnRewind func(height uint32)
 
 	// PollInterval is how often a synced wallet asks the server for new
 	// blocks. Each wait is randomized by a quarter either way, so that the
@@ -82,9 +105,8 @@ type AccountParams struct {
 	// the seed. Only viewing keys are stored: the wallet keeps neither the
 	// seed nor a spending key.
 	//
-	// The seed is copied into the Rust backend, which erases its copy after
-	// use. The copy made in transit by the bindings is freed without being
-	// erased.
+	// The Rust backend erases the copy it works with. The copies made on
+	// the way are not erased (see Seeds in the package documentation).
 	Seed []byte
 	// Birthday is the height of the first block that can hold funds of the
 	// account. The wallet does not look at earlier blocks. Zero selects a
@@ -111,9 +133,13 @@ const newAccountDepth = 100
 // the chain through a lightwalletd server, and reports their addresses and
 // balances.
 //
-// Ironwood is the only shielded pool a Wallet supports. Its accounts hold
-// funds in the Ironwood pool and in transparent outputs, begin at or after
-// the activation of NU6.3, and have no address with a Sapling receiver.
+// Ironwood is the only shielded pool a Wallet spends from. Its accounts
+// spend funds in the Ironwood pool and in transparent outputs, begin at or
+// after the activation of NU6.3, and have no address with a Sapling
+// receiver. The wallet hands out no Sapling address, makes no Sapling change
+// and spends no Sapling note. A Sapling note paid to an address of the same
+// seed made elsewhere is stored, counted only in AccountBalance.Total, and
+// not spendable.
 //
 // A Wallet is safe for concurrent use.
 type Wallet struct {
@@ -129,6 +155,8 @@ type Wallet struct {
 	// tune, if set, adjusts the sync options. Tests use it to shorten the
 	// delays.
 	tune func(*syncOptions)
+	// anchors are the network's birthday anchors, which cap HeightForTime.
+	anchors []birthdayAnchor
 
 	// mtx guards the lifecycle fields below.
 	mtx    sync.Mutex
@@ -154,7 +182,8 @@ type Wallet struct {
 // exist, and brings it up to date with the current schema.
 //
 // seed is normally nil. It is needed only when a schema migration requires
-// it, in which case Open without it returns ErrSeedRequired.
+// it, in which case Open without it returns ErrSeedRequired. Copies of it
+// remain in memory as described under Seeds in the package documentation.
 //
 // Open does not contact the server. Close releases the database.
 func Open(cfg *Config, seed []byte) (*Wallet, error) {
@@ -172,10 +201,11 @@ func Open(cfg *Config, seed []byte) (*Wallet, error) {
 // gRPC connection to a server.
 func newWallet(cfg *Config, be backend, dial func(endpoint) (chainSource, error)) *Wallet {
 	w := &Wallet{
-		cfg:  *cfg,
-		log:  cfg.Logger,
-		be:   be,
-		dial: dial,
+		cfg:     *cfg,
+		log:     cfg.Logger,
+		be:      be,
+		dial:    dial,
+		anchors: cfg.Network.birthdayAnchors(),
 	}
 	if w.log == nil {
 		w.log = util.Disabled
@@ -474,7 +504,8 @@ func (w *Wallet) CreateAccountWithTreeState(p *AccountParams, treeState *walletr
 }
 
 // IsSeedRelevant reports whether seed is the seed of at least one account
-// that was derived in this wallet.
+// that was derived in this wallet. Copies of seed remain in memory as
+// described under Seeds in the package documentation.
 func (w *Wallet) IsSeedRelevant(seed []byte) (bool, error) {
 	return w.be.isSeedRelevant(seed)
 }
