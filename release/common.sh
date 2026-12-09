@@ -14,7 +14,7 @@
 #   out/<version>/<os>/       per-platform outputs and staging
 #   out/<version>/cli/        command-line archives (package-cli.sh)
 #   out/<version>/dist/       collected artifacts, SHA256SUMS (release.sh)
-#   out/.cache/               Go, npm, Electron and dotnet caches shared across runs
+#   out/.cache/               Go, npm and Electron caches shared across runs
 #   out/.gradle/              Gradle's home for one Android build, emptied at its start
 #
 # Credentials are read from release/.env/env.sh (see env.example). A stage
@@ -303,9 +303,7 @@ CONTAINER_VARS=(VERSION VERSION_NUM VERSION_DEB PRERELEASE TAG REF COMMIT NO_SIG
 #       stage_credentials only, with what the named signing sets need (see
 #       below).
 #   stage_private
-#       none of the shared caches and a home directory of its own. Earlier
-#       stages can write to the shared ones, and tools read configuration
-#       from the home directory (curl its .curlrc, jq its .jq).
+#       none of the shared caches, which earlier stages can write to.
 #   stage_offline
 #       no network.
 #   stage_workspace [<dir>[:ro]...]
@@ -377,7 +375,7 @@ signing_credentials() {
 run_stage() {
 	local stage="$1"; shift
 	local cache="${RELEASE_DIR}/out/.cache"
-	mkdir -p "$cache"/{gomod,gocache,npm,electron,home} "$OUT_DIR"
+	mkdir -p "$cache"/{gomod,gocache,npm,electron} "$OUT_DIR"
 	local args=(run --rm --init
 		--user "$(id -u):$(id -g)"
 		-e CARIBOU_IN_CONTAINER=1
@@ -402,14 +400,17 @@ run_stage() {
 		args+=(-v "${STAGE_MOUNT[0]}:${STAGE_MOUNT[1]}")
 	fi
 	[[ "$STAGE_OFFLINE" == 1 ]] && args+=(--network none)
-	if [[ "$STAGE_PRIVATE" == 1 ]]; then
-		args+=(--tmpfs /home/stage:mode=1777 -e HOME=/home/stage -e XDG_CACHE_HOME=/home/stage/.cache
-			-e XDG_CONFIG_HOME=/home/stage/.config)
-	else
-		args+=(-e HOME=/cache/home -e XDG_CACHE_HOME=/cache/home -e DOTNET_CLI_HOME=/cache/home
-			-e GOMODCACHE=/cache/gomod -e GOCACHE=/cache/gocache
-			-e npm_config_cache=/cache/npm -e ELECTRON_CACHE=/cache/electron
-			-v "${cache}:/cache")
+	# Every stage gets a home directory of its own, gone when the stage ends.
+	# Tools read configuration from there (Go its go/env, npm its .npmrc, curl
+	# its .curlrc), and a home kept across runs would carry what one stage
+	# wrote there into every later stage. Only the toolchain caches persist,
+	# each mounted by itself.
+	args+=(--tmpfs /home/stage:mode=1777 -e HOME=/home/stage -e XDG_CACHE_HOME=/home/stage/.cache
+		-e XDG_CONFIG_HOME=/home/stage/.config)
+	if [[ "$STAGE_PRIVATE" != 1 ]]; then
+		for dir in gomod gocache npm electron; do args+=(-v "${cache}/${dir}:/cache/${dir}"); done
+		args+=(-e GOMODCACHE=/cache/gomod -e GOCACHE=/cache/gocache
+			-e npm_config_cache=/cache/npm -e ELECTRON_CACHE=/cache/electron)
 	fi
 	# release/.env sits inside the directory mounted at /release, so it is
 	# covered with an empty filesystem there.

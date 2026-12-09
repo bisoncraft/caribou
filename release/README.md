@@ -56,9 +56,12 @@ environment. A `docker` that is a wrapper around `sudo docker` drops it, and
 the signing steps then fail inside the container with the variables reported
 as not set.
 
-Toolchain caches (Go, npm, Electron, dotnet) persist in `release/out/.cache`
-across runs. Gradle's home, `release/out/.gradle`, starts empty on every
-Android build. `release/out` and `release/.env` are gitignored.
+Toolchain caches (Go modules and build cache, npm, Electron) persist in
+`release/out/.cache` across runs. Every container gets a home directory of
+its own that ends with it, so a configuration file a tool writes there, such
+as Go's `go/env` or npm's `.npmrc`, cannot reach a later build. Gradle's
+home, `release/out/.gradle`, starts empty on every Android build.
+`release/out` and `release/.env` are gitignored.
 
 ## The builder image
 
@@ -294,7 +297,9 @@ certificate of the expected team, that the provisioning profile is an App
 Store profile for the bundle ID, that `get-task-allow` is off, and the
 identifier, version and build number in the bundle. `--upload` then
 validates and uploads the build; it resolves the upload credentials before
-the export, so missing ones stop the run before anything is built.
+the export, so missing ones stop the run before anything is built. A build
+without `Monero.framework`, which is what `--no-xmr` makes, is never
+uploaded.
 `--upload-only` uploads the build an earlier run made and checked, without
 building again. A few minutes after an upload the build appears in
 TestFlight, or fails processing, which `xcrun altool --build-status` reports

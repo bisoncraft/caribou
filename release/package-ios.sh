@@ -53,7 +53,8 @@
 #                      only above the last one it has seen for that version.
 #   --xmr-libs <dir>   take the XMR libraries from <dir>/ios-arm64{,-simulator}/
 #                      instead of wallet/asset/xmr/lib/
-#   --no-xmr           build without Monero support. Pipeline testing only.
+#   --no-xmr           build without Monero support. Pipeline testing only:
+#                      such a build is never uploaded.
 #   --upload           validate and upload the .ipa after the checks pass
 #   --upload-only      validate and upload the .ipa an earlier run of this
 #                      script built and checked for the same version and
@@ -98,6 +99,7 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 [[ -n "$TAG" || -n "$REF" ]] || die "a release tag (vX.Y.Z) or --ref <commit> is required"
+[[ "$NO_XMR" == 1 && "$UPLOAD" == 1 ]] && die "a --no-xmr build is for pipeline testing and is never uploaded"
 [[ "$(uname)" == "Darwin" ]] || die "this script runs on macOS only; the iOS toolchain is part of Xcode"
 
 # ---------------------------------------------------------------------------
@@ -143,10 +145,14 @@ fi
 # ---------------------------------------------------------------------------
 # upload: validate and upload the .ipa in ${OUT}, through wallet/ios/release.sh
 # in the export it was built from, and only if the export still holds the
-# same .ipa.
+# same .ipa and it embeds Monero.framework. A --no-xmr build has the same
+# file name and commit, and an upload of it would use up the build number.
 upload() {
-	local ipa="${OUT}/${APP_NAME}-${VERSION}-${BUILD}.ipa" exported
+	local ipa="${OUT}/${APP_NAME}-${VERSION}-${BUILD}.ipa" exported listing
 	[[ -f "$ipa" ]] || die "no ${APP_NAME}-${VERSION}-${BUILD}.ipa in ${OUT}; build it first"
+	listing="$(unzip -Z1 "$ipa")" || die "cannot read ${ipa}"
+	grep -q '^Payload/[^/]*\.app/Frameworks/Monero\.framework/' <<<"$listing" ||
+		die "$(basename "$ipa") does not embed Monero.framework (a --no-xmr build?); it is not uploaded"
 	[[ "$(cat "${OUT}/COMMIT" 2>/dev/null)" == "$COMMIT" ]] || die "${OUT} holds a build of another commit"
 	exported="$(find "${SRC}/wallet/ios/build/export" -maxdepth 1 -name '*.ipa' -print -quit 2>/dev/null || true)"
 	if [[ -z "$exported" ]] || ! cmp -s "$exported" "$ipa"; then

@@ -21,9 +21,8 @@
 #
 # Authentication is the service account key named by PLAY_SERVICE_ACCOUNT_JSON
 # in release/.env/env.sh (see env.example). The container this runs in gets
-# that key and no other credential, and a home directory of its own: the one
-# the builds share is writable by them, and curl would read a .curlrc from it.
-# Every curl call also starts with -q, which turns that file off.
+# that key and no other credential, and none of the caches the builds share.
+# Every curl call also starts with -q, which turns a .curlrc off.
 
 source "$(dirname "$0")/common.sh"
 
@@ -116,6 +115,12 @@ stage_publish() {
 	awk -v n="$name" '$2 == n { found = 1 } END { exit !found }' "$sums" || die "SHA256SUMS in out/${VERSION}/android does not list ${name}"
 	(cd /work/android && sha256sum --check --strict --quiet SHA256SUMS) ||
 		die "out/${VERSION}/android is not as package-android.sh left it; run it again"
+	# A --no-xmr build has the same name, and an upload of it would use up
+	# its versionCode.
+	local listing
+	listing="$(unzip -Z1 "$aab")" || die "cannot read ${name}"
+	grep -qx 'base/lib/arm64-v8a/libmonero_wallet2_api_c.so' <<<"$listing" ||
+		die "${name} does not carry the XMR library (a --no-xmr build?); it is not uploaded"
 	local sa="/secrets/${PLAY_SERVICE_ACCOUNT_JSON:-}"
 	[[ -n "${PLAY_SERVICE_ACCOUNT_JSON:-}" && -f "$sa" ]] ||
 		die "PLAY_SERVICE_ACCOUNT_JSON is not set or not found under release/.env (see env.example)"

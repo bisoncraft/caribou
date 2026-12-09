@@ -60,6 +60,7 @@ while [[ $# -gt 0 ]]; do
 	esac
 	shift
 done
+[[ "$publish" == 1 && "$NO_XMR" == 1 ]] && die "a --no-xmr build is for pipeline testing and never goes on a GitHub release"
 resolve_version
 load_env
 
