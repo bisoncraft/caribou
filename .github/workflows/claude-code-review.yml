@@ -397,7 +397,7 @@ jobs:
         # to review (rebase/force-push with marker advanced, or
         # HEAD identical to the last reviewed SHA).
         if: steps.range.outputs.skip != 'true'
-        uses: anthropics/claude-code-action@99ca333651aa9a8becc279065fad21c4ef1c4494 #v1
+        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f #v1.0.296
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           # Pass the workflow's own GITHUB_TOKEN so the action skips its
