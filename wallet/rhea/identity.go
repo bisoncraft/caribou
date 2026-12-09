@@ -94,6 +94,19 @@ func (w *Wallet) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// Same reports whether two wallet entries name the same wallet: the same
+// kind and ID, with EVM IDs compared without regard to hex case. A relayer
+// or contract may re-emit an entry in another case than the one signed.
+func (w Wallet) Same(o Wallet) bool {
+	if w.Kind != o.Kind {
+		return false
+	}
+	if w.Kind == WalletKindEVM {
+		return strings.EqualFold(w.ID, o.ID)
+	}
+	return w.ID == o.ID
+}
+
 // String returns the wallet's JSON encoding.
 func (w Wallet) String() string {
 	b, _ := w.MarshalJSON()

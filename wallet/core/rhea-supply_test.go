@@ -1241,12 +1241,23 @@ func TestRheaSupplyUnresolvedReconciles(t *testing.T) {
 		t.Fatalf("corrected hash list: %+v (%s)", got, got.Notes)
 	}
 
-	// The backoff doubles and is capped.
-	for range 10 {
-		r.eng.deferAttribution("x", "test")
+	// The backoff doubles and is capped. It schedules nothing for an
+	// operation that is not stored or no longer active.
+	stored := state(r)
+	stored.State, stored.Leg.Received = db.RheaStateDeliveryUnresolved, false
+	if err := r.rig.db.StoreRheaOp(stored); err != nil {
+		t.Fatal(err)
 	}
-	if d := r.eng.attrDelay["x"]; d != rheaAttrMaxDelay {
+	r.eng.clearAttributionBackoff(stored.ID)
+	for range 10 {
+		r.eng.deferAttribution(stored.ID, "test")
+	}
+	if d := r.eng.attrDelay[stored.ID]; d != rheaAttrMaxDelay {
 		t.Fatalf("backoff %s", d)
+	}
+	r.eng.deferAttribution("x", "test")
+	if _, ok := r.eng.attrDelay["x"]; ok {
+		t.Fatal("backoff scheduled for an operation that is not stored")
 	}
 }
 

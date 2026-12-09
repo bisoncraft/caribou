@@ -50,6 +50,9 @@ func NewViewClient(cfg *ViewClientConfig, log util.Logger) (*ViewClient, error) 
 	if err != nil {
 		return nil, err
 	}
+	// The simnet harness runs one node, which is its own quorum. Every
+	// other network needs two answering endpoints for a corroboration.
+	rpc.singleQuorum = cfg.Net == util.Simnet
 	c := &ViewClient{rpc: rpc}
 	archEps := cfg.ArchivalEndpoints
 	if len(archEps) == 0 {
@@ -84,6 +87,8 @@ type CallResult struct {
 	Logs        []string
 	BlockHeight uint64
 	BlockHash   string
+	// Endpoint is the answering endpoint, set on quorum reads only.
+	Endpoint string
 }
 
 // CallFunction runs a view method with JSON-encoded args at the block
@@ -136,19 +141,21 @@ func (c *ViewClient) CallFunction(ctx context.Context, contractID, method string
 	}, nil
 }
 
-// CallFunctionAll runs a view call on every configured regular endpoint at
-// the block named by blockHash and returns each endpoint's result. It is
-// for corroborating a negative before acting on it irreversibly: any
-// endpoint that fails to answer, answers with an error, or answers for
-// another block fails the call.
-func (c *ViewClient) CallFunctionAll(ctx context.Context, contractID, method string, args []byte, blockHash string) ([]*CallResult, error) {
+// CallFunctionQuorum runs a view call at the block named by blockHash on
+// every configured regular endpoint (see Client.CallQuorum) and returns
+// the answering endpoints' results. It is for corroborating a chain fact
+// before acting on it irreversibly; the caller requires every result to
+// agree. An endpoint that does not know the block abstains. An answer that
+// cannot be decoded, reports a contract error, or is for another block
+// fails the call.
+func (c *ViewClient) CallFunctionQuorum(ctx context.Context, contractID, method string, args []byte, blockHash string) ([]*CallResult, error) {
 	if blockHash == "" {
-		return nil, fmt.Errorf("CallFunctionAll needs a named block")
+		return nil, fmt.Errorf("CallFunctionQuorum needs a named block")
 	}
 	if len(args) == 0 {
 		args = []byte("{}")
 	}
-	raws, err := c.rpc.CallEach(ctx, "query", map[string]any{
+	answers, err := c.rpc.CallQuorum(ctx, "query", map[string]any{
 		"request_type": "call_function",
 		"account_id":   contractID,
 		"method_name":  method,
@@ -158,8 +165,8 @@ func (c *ViewClient) CallFunctionAll(ctx context.Context, contractID, method str
 	if err != nil {
 		return nil, err
 	}
-	results := make([]*CallResult, 0, len(raws))
-	for _, raw := range raws {
+	results := make([]*CallResult, 0, len(answers))
+	for _, a := range answers {
 		var resp struct {
 			Result      []byte   `json:"result"`
 			Logs        []string `json:"logs"`
@@ -167,19 +174,24 @@ func (c *ViewClient) CallFunctionAll(ctx context.Context, contractID, method str
 			BlockHash   string   `json:"block_hash"`
 			Error       string   `json:"error"`
 		}
-		if err := json.Unmarshal(raw, &resp); err != nil {
-			return nil, fmt.Errorf("error decoding call_function result: %w", err)
+		if err := json.Unmarshal(a.Result, &resp); err != nil {
+			return nil, fmt.Errorf("%s: error decoding call_function result: %w", a.Endpoint, err)
 		}
 		if resp.Error != "" {
-			return nil, fmt.Errorf("%s.%s failed: %s", contractID, method, resp.Error)
+			return nil, fmt.Errorf("%s: %s.%s failed: %s", a.Endpoint, contractID, method, resp.Error)
 		}
 		if resp.BlockHash != blockHash {
-			return nil, fmt.Errorf("%s.%s read at block %q, requested %s", contractID, method, resp.BlockHash, blockHash)
+			return nil, fmt.Errorf("%s: %s.%s read at block %q, requested %s", a.Endpoint, contractID, method, resp.BlockHash, blockHash)
+		}
+		if len(results) > 0 && resp.BlockHeight != results[0].BlockHeight {
+			return nil, fmt.Errorf("%s: %s.%s read block %s at height %d, %s at height %d", a.Endpoint, contractID, method,
+				blockHash, resp.BlockHeight, results[0].Endpoint, results[0].BlockHeight)
 		}
 		if resp.Result == nil {
 			resp.Result = []byte{}
 		}
-		results = append(results, &CallResult{Result: resp.Result, Logs: resp.Logs, BlockHeight: resp.BlockHeight, BlockHash: resp.BlockHash})
+		results = append(results, &CallResult{Result: resp.Result, Logs: resp.Logs, BlockHeight: resp.BlockHeight,
+			BlockHash: resp.BlockHash, Endpoint: a.Endpoint})
 	}
 	return results, nil
 }
@@ -231,6 +243,8 @@ type BlockHeader struct {
 	// Timestamp is the header's timestamp. Block timestamps are produced by
 	// validators and increase monotonically along the chain.
 	Timestamp time.Time
+	// Endpoint is the answering endpoint, set on quorum reads only.
+	Endpoint string
 }
 
 type rpcBlockHeader struct {
@@ -274,9 +288,20 @@ func (c *ViewClient) FinalBlock(ctx context.Context) (*BlockHeader, error) {
 }
 
 // BlockByHash returns the header of the block with the given hash. The
-// returned hash is checked against the requested one.
+// returned hash is checked against the requested one. A block the regular
+// endpoints report as unknown or garbage-collected is looked up on the
+// archival endpoints, as TxStatus looks up old transactions, so a block
+// named by a tree read from the archival endpoints can be resolved too.
 func (c *ViewClient) BlockByHash(ctx context.Context, blockHash string) (*BlockHeader, error) {
-	h, err := c.block(ctx, map[string]any{"block_id": blockHash})
+	params := map[string]any{"block_id": blockHash}
+	raw, err := c.rpc.Call(ctx, "block", params)
+	if err != nil && c.archival != nil && (IsCause(err, "UNKNOWN_BLOCK") || IsGarbageCollectedBlock(err)) {
+		raw, err = c.archival.Call(ctx, "block", params)
+	}
+	if err != nil {
+		return nil, err
+	}
+	h, err := decodeBlock(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -286,28 +311,30 @@ func (c *ViewClient) BlockByHash(ctx context.Context, blockHash string) (*BlockH
 	return h, nil
 }
 
-// BlockByHashAll returns the header of the block with the given hash as
-// every configured endpoint reports it, in configuration order. It is for
-// corroborating a block's height and time before acting on them
-// irreversibly: any endpoint that fails to answer, answers with an error,
-// or answers for another block fails the call.
-func (c *ViewClient) BlockByHashAll(ctx context.Context, blockHash string) ([]*BlockHeader, error) {
+// BlockByHashQuorum returns the header of the block with the given hash as
+// each answering endpoint reports it (see Client.CallQuorum), in
+// configuration order. It is for corroborating a block's height and time
+// before acting on them irreversibly; the caller requires every header to
+// agree. An endpoint that does not know the block abstains. An answer that
+// cannot be decoded or is for another block fails the call.
+func (c *ViewClient) BlockByHashQuorum(ctx context.Context, blockHash string) ([]*BlockHeader, error) {
 	if blockHash == "" {
-		return nil, fmt.Errorf("BlockByHashAll needs a named block")
+		return nil, fmt.Errorf("BlockByHashQuorum needs a named block")
 	}
-	raws, err := c.rpc.CallEach(ctx, "block", map[string]any{"block_id": blockHash})
+	answers, err := c.rpc.CallQuorum(ctx, "block", map[string]any{"block_id": blockHash})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]*BlockHeader, 0, len(raws))
-	for _, raw := range raws {
-		h, err := decodeBlock(raw)
+	out := make([]*BlockHeader, 0, len(answers))
+	for _, a := range answers {
+		h, err := decodeBlock(a.Result)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: %w", a.Endpoint, err)
 		}
 		if h.Hash != blockHash {
-			return nil, fmt.Errorf("requested block %s, an endpoint returned %s", blockHash, h.Hash)
+			return nil, fmt.Errorf("requested block %s, %s returned %s", blockHash, a.Endpoint, h.Hash)
 		}
+		h.Endpoint = a.Endpoint
 		out = append(out, h)
 	}
 	return out, nil

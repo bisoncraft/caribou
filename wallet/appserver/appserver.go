@@ -159,7 +159,7 @@ type clientCore interface {
 	RheaMarkets(ctx context.Context) (*core.RheaMarketsView, error)
 	RheaAccount(ctx context.Context) (*core.RheaAccountView, error)
 	RheaOps() ([]*core.RheaOp, error)
-	RheaDismissOp(id string) (*core.RheaOp, error)
+	RheaDismissOp(ctx context.Context, id string) (*core.RheaOp, error)
 	RheaSupplyPreview(ctx context.Context, sourceAssetID uint32, tokenID string, atoms uint64) (*core.RheaSupplyPreview, error)
 	RheaSupplyExecute(pw []byte, sourceAssetID uint32, tokenID string, atoms uint64, minDelivered string, creating bool, maxCreationFee string) (*core.RheaOp, error)
 	RheaWithdrawPreview(ctx context.Context, tokenID string, destAssetID uint32, amount string) (*core.RheaWithdrawPreview, error)

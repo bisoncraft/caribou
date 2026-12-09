@@ -410,8 +410,12 @@ func TestRheaSimnetFaults(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RheaSweepExecute: %v", err)
 		}
-		if sop = r.await(t, sop.ID, db.RheaStateSupplied); len(sop.Covers) != 1 || sop.Covers[0] != op.ID {
-			t.Fatalf("sweep covers %v", sop.Covers)
+		// The sweep's transfer out, at its own block, takes the refund's
+		// record.
+		sop = r.await(t, sop.ID, db.RheaStateSupplied)
+		ops, _ := r.rig.db.RheaOps()
+		if a, ids := attributedStranded(ops, mca, simUSDC, nil); a.Sign() != 0 || len(sop.Ledger) == 0 {
+			t.Fatalf("after the sweep %s %v attributed; sweep ledger %+v", a, ids, sop.Ledger)
 		}
 	})
 
@@ -479,6 +483,20 @@ func TestRheaSimnetFaults(t *testing.T) {
 		op := r.supplyCreating(t, db.RheaStateStranded)
 		if op.Stranded == "" || r.world.Balance(simUSDC, op.MCA).String() != op.Stranded {
 			t.Fatalf("stranded %s, MCA holds %s (%s)", op.Stranded, r.world.Balance(simUSDC, op.MCA), op.Notes)
+		}
+		// The ledger holds the delivery into the new account, the supply
+		// transfer out and Burrow's return, each at its receipt's block:
+		// the return is above the transfer out.
+		if len(op.Ledger) != 3 || !op.Ledger[0].Credit || op.Ledger[1].Credit || !op.Ledger[2].Credit ||
+			op.Ledger[2].Height <= op.Ledger[1].Height {
+			t.Fatalf("supply ledger %+v", op.Ledger)
+		}
+		ops, _ := r.rig.db.RheaOps()
+		if a, _ := attributedStranded(ops, op.MCA, simUSDC, nil); a.String() != op.Stranded {
+			t.Fatalf("attributed %s, stranded %s", a, op.Stranded)
+		}
+		if a, _ := attributedStranded(ops, op.MCA, simUSDC, &op.Ledger[1].Height); a.Sign() != 0 {
+			t.Fatalf("stranded before Burrow's return: %s", a)
 		}
 	})
 
@@ -618,10 +636,11 @@ func TestRheaSimnetRestore(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RheaSweepExecute: %v", err)
 		}
-		if sop = r.await(t, sop.ID, db.RheaStateSupplied); len(sop.Covers) != 0 {
-			t.Fatalf("restored sweep covers %v", sop.Covers)
-		}
+		sop = r.await(t, sop.ID, db.RheaStateSupplied)
 		ops, _ := r.rig.db.RheaOps()
+		if a, _ := attributedStranded(ops, mca, simUSDC, nil); a.Sign() != 0 {
+			t.Fatalf("restored sweep left %s attributed", a)
+		}
 		if len(ops) != 1 || ops[0].ID != sop.ID {
 			t.Fatalf("%d operations after the restore", len(ops))
 		}

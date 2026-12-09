@@ -219,6 +219,11 @@ func TestErrorText(t *testing.T) {
 	if got := ErrorText("bad\r\nnonce\x00 \xff!"); got != "bad  nonce  �!" {
 		t.Fatalf("sanitized %q", got)
 	}
+	// Line and paragraph separators become spaces; format characters (a
+	// right-to-left override, a pop, a zero-width space, a BOM) are removed.
+	if got := ErrorText("a\u2028b\u2029c \u202Eevil\u202C\u200Bx\uFEFF\u2066y\u2069"); got != "a b c evilxy" {
+		t.Fatalf("separators and format characters: %q", got)
+	}
 	long := strings.Repeat("é", ErrorTextLimit) // two bytes each
 	got := ErrorText(long)
 	if len(got) > ErrorTextLimit || !utf8.ValidString(got) || !strings.HasSuffix(got, "…") {

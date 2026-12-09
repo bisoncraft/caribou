@@ -18,7 +18,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"sort"
 	"strings"
 	"time"
 
@@ -123,7 +122,6 @@ type rheaSweepPlan struct {
 	decimals     uint8
 	balance      *big.Int
 	attributed   *big.Int
-	covers       []string
 	amount       *big.Int
 	fee          *big.Int
 	feeCap       *big.Int
@@ -142,110 +140,6 @@ type rheaSweepPlan struct {
 	minAtomsOut  uint64
 	params       *rhea.SweepParams
 	business     *rhea.Business
-}
-
-// sweepMoved reports whether a sweep's exec moved its tokens out of the
-// MCA's plain balance: supplied, or sent to its 1Click deposit address.
-func sweepMoved(op *RheaOp) bool {
-	return op.Kind == db.RheaOpSweep && (op.Supplied != "" || (op.Leg != nil && op.Leg.DepositTxID != ""))
-}
-
-// strandedRecord is an operation's STRANDED record with the part of it no
-// sweep or withdrawal has used up.
-type strandedRecord struct {
-	op        *RheaOp
-	remaining *big.Int
-}
-
-// strandedRemaining lists the operations whose STRANDED records in the MCA's
-// plain balance of a token still count as funds there, in the order of ops,
-// each with the amount remaining. A sweep that moved its tokens settles
-// every record it covers in full. A withdrawal that drew on the plain
-// balance settles the amounts its Draws name, record by record, so
-// repeated partial draws reduce a record exactly. Whatever a sweep itself
-// left in the account (a partial supply, a refunded leg) is its own
-// STRANDED record.
-func strandedRemaining(ops []*RheaOp, mca, tokenID string) []*strandedRecord {
-	swept := make(map[string]bool)
-	drawn := make(map[string]*big.Int)
-	for _, op := range ops {
-		if sweepMoved(op) {
-			for _, id := range op.Covers {
-				swept[id] = true
-			}
-		}
-		if op.Kind == db.RheaOpWithdraw && op.DrawnFromAccount != "" {
-			for _, d := range op.Draws {
-				a, err := parseTokenAmount(d.Amount)
-				if err != nil {
-					continue
-				}
-				if drawn[d.OpID] == nil {
-					drawn[d.OpID] = new(big.Int)
-				}
-				drawn[d.OpID].Add(drawn[d.OpID], a)
-			}
-		}
-	}
-	var out []*strandedRecord
-	for _, op := range ops {
-		if op.MCA != mca || op.TokenID != tokenID || op.Stranded == "" || swept[op.ID] {
-			continue
-		}
-		a, err := parseTokenAmount(op.Stranded)
-		if err != nil {
-			continue
-		}
-		if d := drawn[op.ID]; d != nil {
-			a.Sub(a, d)
-		}
-		if a.Sign() > 0 {
-			out = append(out, &strandedRecord{op: op, remaining: a})
-		}
-	}
-	return out
-}
-
-// attributedStranded totals what operations recorded as left in the MCA's
-// plain balance of a token and no sweep or withdrawal has since used up,
-// with the IDs of those operations, in the order of ops (see
-// strandedRemaining).
-func attributedStranded(ops []*RheaOp, mca, tokenID string) (*big.Int, []string) {
-	v := new(big.Int)
-	var ids []string
-	for _, r := range strandedRemaining(ops, mca, tokenID) {
-		v.Add(v, r.remaining)
-		ids = append(ids, r.op.ID)
-	}
-	return v, ids
-}
-
-// strandedDraws allocates a withdrawal's draw on the MCA's plain balance to
-// the STRANDED records of the same MCA and token, oldest first, taking what
-// remains of each until the draw is used up. Whatever exceeds the
-// attributed records was recovered balance, which no record names.
-func strandedDraws(all []*RheaOp, w *RheaOp, drawn *big.Int) []db.RheaDraw {
-	var recs []*strandedRecord
-	for _, r := range strandedRemaining(all, w.MCA, w.TokenID) {
-		if r.op.ID != w.ID {
-			recs = append(recs, r)
-		}
-	}
-	sort.SliceStable(recs, func(i, j int) bool { return recs[i].op.CreatedAt.Before(recs[j].op.CreatedAt) })
-	var draws []db.RheaDraw
-	left := new(big.Int).Set(drawn)
-	for _, r := range recs {
-		if left.Sign() == 0 {
-			break
-		}
-		take := r.remaining
-		if take.Cmp(left) > 0 {
-			take = left
-		}
-		draws = append(draws, db.RheaDraw{OpID: r.op.ID, Amount: take.String()})
-		left = new(big.Int).Sub(left, take)
-	}
-	return draws
 }
 
 // supplyDelivering refuses a sweep of a token while a supply of it to the
@@ -330,14 +224,21 @@ func (c *Core) planSweep(ctx context.Context, tokenID string, dest *uint32, amou
 		return nil, err
 	}
 	p.decimals = md.Decimals
-	if p.balance, _, err = eng.reader.FTBalance(ctx, tokenID, p.mca, B); err != nil {
+	var balAt rhea.At
+	if p.balance, balAt, err = eng.reader.FTBalance(ctx, tokenID, p.mca, B); err != nil {
 		return nil, err
 	}
 	all, err := eng.db.RheaOps()
 	if err != nil {
 		return nil, fmt.Errorf("error loading lending operations: %w", err)
 	}
-	p.attributed, p.covers = attributedStranded(all, p.mca, tokenID)
+	// The ledger is replayed through the block the balance was read at,
+	// inclusive, so a movement after it never counts against it.
+	p.attributed, _ = attributedStranded(all, p.mca, tokenID, &balAt.Height)
+	// A debit outside the wallet's view (a transfer from the MCA no
+	// attributed operation reports) is not in the ledger, so the replayed
+	// figure can exceed what the account holds; it never counts as more
+	// than the balance read.
 	if p.attributed.Cmp(p.balance) > 0 {
 		p.attributed = new(big.Int).Set(p.balance)
 	}
@@ -351,11 +252,6 @@ func (c *Core) planSweep(ctx context.Context, tokenID string, dest *uint32, amou
 	}
 	if p.amount.Cmp(p.balance) > 0 {
 		return nil, fmt.Errorf("the account holds only %s", p.balance)
-	}
-	// A sweep settles the attributed records only when it moves all of
-	// them.
-	if p.amount.Cmp(p.attributed) < 0 {
-		p.covers = nil
 	}
 	if p.toSupply {
 		asset, _, err := eng.reader.Asset(ctx, tokenID, B)
@@ -632,7 +528,6 @@ func (c *Core) RheaSweepExecute(pw []byte, tokenID string, destAssetID *uint32, 
 		Amount:            p.amount.String(),
 		Fee:               p.fee.String(),
 		GasToken:          rhea.GasTokenNEAR,
-		Covers:            p.covers,
 		Relayer: &db.RheaRelayerLeg{
 			SignedRequest: reqJSON,
 			Nonce:         p.nonce,
@@ -790,13 +685,21 @@ func (e *rheaEngine) attributeSweepExec(ctx context.Context, op *RheaOp, x *rhea
 	if err != nil {
 		return err
 	}
-	// left is everything of the token leaving the MCA in the subtree.
-	left := new(big.Int)
+	// left is everything of the token leaving the MCA in the subtree, and
+	// back everything of it paid into the MCA there (refunds).
+	left, back := new(big.Int), new(big.Int)
 	for _, t := range xfers {
-		if sub[t.ReceiptID] && t.Token == op.TokenID && t.From == op.MCA {
+		if !sub[t.ReceiptID] || t.Token != op.TokenID {
+			continue
+		}
+		if t.From == op.MCA {
 			left.Add(left, t.Amount)
 		}
+		if t.To == op.MCA {
+			back.Add(back, t.Amount)
+		}
 	}
+	movement := &db.RheaExecMovement{Out: left.String(), Returned: back.String()}
 	nothingMoved := failedStep && left.Sign() == 0
 	notes := []string{fmt.Sprintf("gas paid %t", gasPaid)}
 	state := db.RheaStateExecuted
@@ -819,7 +722,7 @@ func (e *rheaEngine) attributeSweepExec(ctx context.Context, op *RheaOp, x *rhea
 			notes = append(notes, "a step failed and nothing left the account")
 			state = db.RheaStateExecFailed
 		default:
-			notes = append(notes, fmt.Sprintf("nothing reached the deposit address, %s left the account, failed step %t; unresolved", left, failedStep))
+			notes = append(notes, fmt.Sprintf("nothing reached the deposit address, %s left the account and %s came back, failed step %t; unresolved", left, back, failedStep))
 		}
 	} else {
 		res, err := x.tree.ResolvedTransfers()
@@ -851,7 +754,7 @@ func (e *rheaEngine) attributeSweepExec(ctx context.Context, op *RheaOp, x *rhea
 			notes = append(notes, "the supply transfer failed and nothing left the account")
 			state = db.RheaStateExecFailed
 		case len(hops) == 0:
-			notes = append(notes, fmt.Sprintf("no supply transfer resolution in the exec, %s left the account, failed step %t; unresolved", left, failedStep))
+			notes = append(notes, fmt.Sprintf("no supply transfer resolution in the exec, %s left the account and %s came back, failed step %t; unresolved", left, back, failedStep))
 		case len(hops) > 1:
 			notes = append(notes, fmt.Sprintf("%d supply transfer resolutions; unresolved", len(hops)))
 		case hops[0].Amount.Cmp(amount) != 0:
@@ -874,13 +777,28 @@ func (e *rheaEngine) attributeSweepExec(ctx context.Context, op *RheaOp, x *rhea
 		}
 	}
 	noteText := strings.Join(notes, "; ")
+	// The exec's transfers through the MCA are ledger events, whatever
+	// the outcome, since they come from final receipts: the transfer out,
+	// and any return into the MCA at its own block. Their heights are read
+	// before opMtx; nothing is stored until every one resolves.
+	ledger, err := e.ledgerEvents(ctx, x.tree, sub, op.TokenID, op.MCA)
+	if err != nil {
+		return fmt.Errorf("sweep %s exec %s: %w", op.ID, x.txHash, err)
+	}
+	var ledgerErr error
 	updated, err := e.updateOp(op.ID, func(o *RheaOp) bool {
 		if !sweepResolving(o) {
 			return false
 		}
-		if state == db.RheaStateExecuted && o.State == state && o.Relayer.TxHash == x.txHash && o.Notes == noteText && o.EvidenceFinal {
+		if state == db.RheaStateExecuted && o.State == state && o.Relayer.TxHash == x.txHash && o.Notes == noteText && o.EvidenceFinal &&
+			o.ExecMovement != nil && *o.ExecMovement == *movement && ledgerHas(o, ledger) {
 			return false
 		}
+		if _, err := e.storeLedger(o, ledger); err != nil {
+			ledgerErr = err
+			return false
+		}
+		o.ExecMovement = movement
 		// The exec's tree is final and fully reported (attributeExec checks),
 		// so an EXECUTED outcome rests on final evidence.
 		o.EvidenceFinal = state == db.RheaStateExecuted
@@ -905,6 +823,9 @@ func (e *rheaEngine) attributeSweepExec(ctx context.Context, op *RheaOp, x *rhea
 	})
 	if err != nil {
 		return err
+	}
+	if ledgerErr != nil {
+		return fmt.Errorf("sweep %s exec %s: %w", op.ID, x.txHash, ledgerErr)
 	}
 	if state == db.RheaStateExecuted {
 		e.deferAttribution(op.ID, noteText)

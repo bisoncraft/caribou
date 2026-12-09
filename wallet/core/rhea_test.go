@@ -59,18 +59,25 @@ type fakeRheaChain struct {
 	txs      map[string][]byte
 	txErr    map[string]error
 	txCalls  int
-	// allErr fails CallFunctionAll; allAnswers are extra endpoints'
-	// answers it reports beside the captured one.
+	// allErr fails the quorum reads; allAnswers are extra endpoints'
+	// answers CallFunctionQuorum reports beside the captured one.
 	allErr     error
 	allAnswers []string
+	// allAnswerBlock, when set, is the block hash the extra answers report.
+	allAnswerBlock string
 	// allBlockTimes are extra endpoints' timestamps for the current block
-	// in BlockByHashAll.
+	// in BlockByHashQuorum.
 	allBlockTimes []time.Time
 	// finalErr fails FinalBlock.
 	finalErr error
+	// quorumGate, when set, runs at the start of every CallFunctionQuorum,
+	// outside the lock.
+	quorumGate func()
 	// blockHeights sets BlockByHash heights; any other hash reports a block
 	// ten below the final block.
 	blockHeights map[string]uint64
+	// blockErr fails BlockByHash for a hash.
+	blockErr map[string]error
 }
 
 func newFakeRheaChain(t *testing.T) *fakeRheaChain {
@@ -137,10 +144,16 @@ func (f *fakeRheaChain) CallFunction(_ context.Context, contract, method string,
 	return &rhea.ViewResult{Result: res, BlockHeight: f.block.Height, BlockHash: f.block.Hash}, nil
 }
 
-func (f *fakeRheaChain) CallFunctionAll(ctx context.Context, contract, method string, args []byte, blockHash string) ([]*rhea.ViewResult, error) {
+func (f *fakeRheaChain) CallFunctionQuorum(ctx context.Context, contract, method string, args []byte, blockHash string) ([]*rhea.ViewResult, error) {
+	f.mtx.Lock()
+	gate := f.quorumGate
+	f.mtx.Unlock()
+	if gate != nil {
+		gate()
+	}
 	f.mtx.Lock()
 	errAll := f.allErr
-	answers := f.allAnswers
+	answers, answerBlock := f.allAnswers, f.allAnswerBlock
 	f.mtx.Unlock()
 	if errAll != nil {
 		return nil, errAll
@@ -149,9 +162,14 @@ func (f *fakeRheaChain) CallFunctionAll(ctx context.Context, contract, method st
 	if err != nil {
 		return nil, err
 	}
+	res.Endpoint = "endpoint0"
 	out := []*rhea.ViewResult{res}
-	for _, a := range answers {
-		out = append(out, &rhea.ViewResult{Result: []byte(a), BlockHeight: res.BlockHeight, BlockHash: res.BlockHash})
+	if answerBlock == "" {
+		answerBlock = res.BlockHash
+	}
+	for i, a := range answers {
+		out = append(out, &rhea.ViewResult{Result: []byte(a), BlockHeight: res.BlockHeight, BlockHash: answerBlock,
+			Endpoint: fmt.Sprintf("endpoint%d", i+1)})
 	}
 	return out, nil
 }
@@ -169,6 +187,9 @@ func (f *fakeRheaChain) FinalBlock(context.Context) (*nearrpc.BlockHeader, error
 func (f *fakeRheaChain) BlockByHash(_ context.Context, hash string) (*nearrpc.BlockHeader, error) {
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
+	if err := f.blockErr[hash]; err != nil {
+		return nil, err
+	}
 	h, ok := f.blockHeights[hash]
 	if !ok {
 		h = f.block.Height - 10
@@ -176,7 +197,7 @@ func (f *fakeRheaChain) BlockByHash(_ context.Context, hash string) (*nearrpc.Bl
 	return &nearrpc.BlockHeader{Height: h, Hash: hash, Timestamp: f.block.Timestamp}, nil
 }
 
-func (f *fakeRheaChain) BlockByHashAll(_ context.Context, hash string) ([]*nearrpc.BlockHeader, error) {
+func (f *fakeRheaChain) BlockByHashQuorum(_ context.Context, hash string) ([]*nearrpc.BlockHeader, error) {
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
 	if f.allErr != nil {

@@ -433,6 +433,8 @@ func (t *TxTree) Subtree(root string) map[string]bool {
 // Event is a NEP-297 event logged by a successful receipt.
 type Event struct {
 	ReceiptID string
+	// LogIndex is the event's position among its receipt's logs.
+	LogIndex int
 	// Contract is the account that logged the event.
 	Contract string
 	Standard string
@@ -454,7 +456,7 @@ func (t *TxTree) Events() []*Event {
 		if !r.Outcome.Status.OK() {
 			continue
 		}
-		for _, l := range r.Outcome.Logs {
+		for li, l := range r.Outcome.Logs {
 			s, ok := strings.CutPrefix(l, eventPrefix)
 			if !ok {
 				continue
@@ -470,6 +472,7 @@ func (t *TxTree) Events() []*Event {
 			}
 			evs = append(evs, &Event{
 				ReceiptID: r.ID,
+				LogIndex:  li,
 				Contract:  r.Outcome.ExecutorID,
 				Standard:  e.Standard,
 				Version:   e.Version,
@@ -482,8 +485,8 @@ func (t *TxTree) Events() []*Event {
 }
 
 // eventItems decodes each data item of matching events into a new T,
-// passing it to f.
-func eventItems[T any](t *TxTree, contract, standard, event string, f func(*Event, *T) error) error {
+// passing it to f with its index among the event's data items.
+func eventItems[T any](t *TxTree, contract, standard, event string, f func(*Event, int, *T) error) error {
 	for _, e := range t.Events() {
 		if e.Standard != standard || (event != "" && e.Event != event) || (contract != "" && e.Contract != contract) {
 			continue
@@ -495,7 +498,7 @@ func eventItems[T any](t *TxTree, contract, standard, event string, f func(*Even
 		if items == nil {
 			return fmt.Errorf("%s %s event in receipt %s has no data", standard, e.Event, e.ReceiptID)
 		}
-		for _, it := range items {
+		for i, it := range items {
 			if bytes.Equal(bytes.TrimSpace(it), []byte("null")) {
 				return fmt.Errorf("%s %s event in receipt %s has a null item", standard, e.Event, e.ReceiptID)
 			}
@@ -503,7 +506,7 @@ func eventItems[T any](t *TxTree, contract, standard, event string, f func(*Even
 			if err := json.Unmarshal(it, v); err != nil {
 				return fmt.Errorf("%s %s event in receipt %s: %w", standard, e.Event, e.ReceiptID, err)
 			}
-			if err := f(e, v); err != nil {
+			if err := f(e, i, v); err != nil {
 				return err
 			}
 		}
@@ -512,9 +515,13 @@ func eventItems[T any](t *TxTree, contract, standard, event string, f func(*Even
 }
 
 // FTTransfer is a NEP-141 ft_transfer event: Amount of Token moved From →
-// To.
+// To. ReceiptID, LogIndex and ItemIndex identify the movement: the receipt
+// that logged it, the log's position in that receipt, and the item's
+// position in the event's data.
 type FTTransfer struct {
 	ReceiptID string
+	LogIndex  int
+	ItemIndex int
 	Token     string
 	From      string
 	To        string
@@ -531,13 +538,14 @@ func (t *TxTree) FTTransfers() ([]*FTTransfer, error) {
 		Memo       string `json:"memo"`
 	}
 	var out []*FTTransfer
-	err := eventItems(t, "", "nep141", "ft_transfer", func(e *Event, it *item) error {
+	err := eventItems(t, "", "nep141", "ft_transfer", func(e *Event, idx int, it *item) error {
 		amt, err := parseAmount(it.Amount)
 		if err != nil {
 			return err
 		}
 		out = append(out, &FTTransfer{
-			ReceiptID: e.ReceiptID, Token: e.Contract, From: it.OldOwnerID, To: it.NewOwnerID, Amount: amt, Memo: it.Memo,
+			ReceiptID: e.ReceiptID, LogIndex: e.LogIndex, ItemIndex: idx, Token: e.Contract, From: it.OldOwnerID, To: it.NewOwnerID,
+			Amount: amt, Memo: it.Memo,
 		})
 		return nil
 	})
@@ -573,7 +581,7 @@ func (t *TxTree) BurrowEvents(burrow string) ([]*BurrowEvent, error) {
 		Amount    string `json:"amount"`
 	}
 	var out []*BurrowEvent
-	err := eventItems(t, burrow, "burrow", "", func(e *Event, it *item) error {
+	err := eventItems(t, burrow, "burrow", "", func(e *Event, _ int, it *item) error {
 		if it.AccountID == "" || it.TokenID == "" || it.Amount == "" {
 			return nil
 		}
@@ -613,7 +621,7 @@ func (t *TxTree) VerifierWithdrawals(verifier string) ([]*VerifierWithdrawal, er
 		Msg        string `json:"msg"`
 	}
 	var out []*VerifierWithdrawal
-	err := eventItems(t, verifier, "dip4", "ft_withdraw", func(e *Event, it *item) error {
+	err := eventItems(t, verifier, "dip4", "ft_withdraw", func(e *Event, _ int, it *item) error {
 		amt, err := parseAmount(it.Amount)
 		if err != nil {
 			return err
@@ -643,7 +651,7 @@ func (t *TxTree) AccountManagerFees(am string) ([]*AccountManagerFee, error) {
 		Amount  string `json:"amount"`
 	}
 	var out []*AccountManagerFee
-	err := eventItems(t, am, "account_manager", "", func(e *Event, it *item) error {
+	err := eventItems(t, am, "account_manager", "", func(e *Event, _ int, it *item) error {
 		if !strings.HasPrefix(e.Event, "collect_") {
 			return nil
 		}

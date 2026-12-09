@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,9 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bisoncraft/caribou/wallet/asset/eth/evmkey"
 	"github.com/bisoncraft/caribou/wallet/db"
 	"github.com/bisoncraft/caribou/wallet/intents"
 	"github.com/bisoncraft/caribou/wallet/rhea"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 // secp256k1N is the secp256k1 group order.
@@ -61,6 +64,86 @@ func execArgsWith(t *testing.T, signed []byte, sig string, edit func(m map[strin
 	return []byte(`{"business":` + string(biz) + `,"signature":"` + sig + `","signer_wallet":` + sr.SignerWallet.String() + `}`)
 }
 
+// signAsIdentity signs a business's canonical bytes with the rig's lending
+// key, as another installation with the same seed would.
+func signAsIdentity(t *testing.T, r *withdrawRig, biz []byte) string {
+	t.Helper()
+	crypter, err := r.rig.core.encryptionKey(tPW)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appSeed, err := crypter.Decrypt(r.rig.core.creds().EncSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evmSeed, _ := AssetSeedAndPass(rheaEVMSeedAssetID, appSeed)
+	raw, zero, err := evmkey.PrivKeyFromSeedAccount(evmSeed, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zero()
+	priv, err := crypto.ToECDSA(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rhea.IdentityFromAddress(crypto.PubkeyToAddress(priv.PublicKey)) != r.id {
+		t.Fatal("derived key is not the rig's identity")
+	}
+	return signPersonalWith(t, priv, biz)
+}
+
+// signPersonalWith produces an EIP-191 signature over msg with priv, in
+// the form an MCA expects (v in {27, 28}, hex without 0x).
+func signPersonalWith(t *testing.T, priv *ecdsa.PrivateKey, msg []byte) string {
+	t.Helper()
+	hash := crypto.Keccak256([]byte(fmt.Sprintf("\x19Ethereum Signed Message:\n%d", len(msg))), msg)
+	sig, err := crypto.Sign(hash, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig[64] += 27
+	return hex.EncodeToString(sig)
+}
+
+// supersedingArgs builds exec arguments for the operation's business with
+// edit applied, signed over the edited business's canonical bytes by the
+// operation's identity: a different business at the same nonce.
+func supersedingArgs(t *testing.T, r *withdrawRig, op *RheaOp, edit func(m map[string]any)) []byte {
+	t.Helper()
+	args, err := rhea.ParseExecArgs(execArgsWith(t, op.Relayer.SignedRequest, signatureOf(t, op.Relayer.SignedRequest), edit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	biz, err := args.Business.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return execArgsWith(t, op.Relayer.SignedRequest, signAsIdentity(t, r, biz), edit)
+}
+
+// otherWalletArgs builds exec arguments for the operation's business with
+// edit applied, signed over the edited business's canonical bytes by priv,
+// under the signer wallet claimed: another wallet registered on the MCA
+// when claimed is priv's own address.
+func otherWalletArgs(t *testing.T, r *withdrawRig, op *RheaOp, priv *ecdsa.PrivateKey, claimed rhea.Identity,
+	edit func(m map[string]any)) []byte {
+	t.Helper()
+	args, err := rhea.ParseExecArgs(execArgsWith(t, op.Relayer.SignedRequest, signatureOf(t, op.Relayer.SignedRequest), edit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	biz, err := args.Business.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(execArgsWith(t, op.Relayer.SignedRequest, signPersonalWith(t, priv, biz), edit))
+	from := `"signer_wallet":` + r.id.Wallet().String()
+	if !strings.Contains(out, from) {
+		t.Fatal("signer wallet not found")
+	}
+	return []byte(strings.Replace(out, from, `"signer_wallet":`+claimed.Wallet().String(), 1))
+}
+
 func signatureOf(t *testing.T, signed []byte) string {
 	t.Helper()
 	sr, err := rhea.ParseSignedRequest(signed)
@@ -98,9 +181,8 @@ func TestRheaWithdrawReencodedSignature(t *testing.T) {
 // business consumed, once that exec is final and fully reported, whether
 // the relayer's batch or the history names it.
 func TestRheaWithdrawSuperseded(t *testing.T) {
-	otherBusiness := func(t *testing.T, op *RheaOp) []byte {
-		return execArgsWith(t, op.Relayer.SignedRequest, signatureOf(t, op.Relayer.SignedRequest),
-			func(m map[string]any) { m["deadline"] = "1" })
+	otherBusiness := func(t *testing.T, r *withdrawRig, op *RheaOp) []byte {
+		return supersedingArgs(t, r, op, func(m map[string]any) { m["deadline"] = "1" })
 	}
 	check := func(t *testing.T, r *withdrawRig, op *RheaOp) {
 		t.Helper()
@@ -115,7 +197,7 @@ func TestRheaWithdrawSuperseded(t *testing.T) {
 	// Named by the batch, first while not final: not yet superseded, and
 	// the unattributed state rests on evidence that may change.
 	r, op := submittedWithdraw(t)
-	args := otherBusiness(t, op)
+	args := otherBusiness(t, r, op)
 	batchReports(r, "othertx")
 	r.chain.execTree("othertx", args, false, fullSteps)
 	r.chain.setView(rheaTestMCA, "get_nonce", `{}`, `"91"`)
@@ -132,7 +214,7 @@ func TestRheaWithdrawSuperseded(t *testing.T) {
 
 	// Found only in the history.
 	r, op = submittedWithdraw(t)
-	r.chain.execTree("othertx", otherBusiness(t, op), true, fullSteps)
+	r.chain.execTree("othertx", otherBusiness(t, r, op), true, fullSteps)
 	r.chain.setView(rheaTestMCA, "get_nonce", `{}`, `"91"`)
 	r.eng.history.(*fakeRheaHistory).add(rhea.HistoryTypeRelayer, "othertx")
 	r.eng.pollOps(tCtx)
@@ -264,26 +346,37 @@ func TestRheaNonceReuse(t *testing.T) {
 func TestRheaDismissOp(t *testing.T) {
 	r, op := submittedWithdraw(t)
 	c := r.rig.core
-	if _, err := c.RheaDismissOp(op.ID); err == nil || !strings.Contains(err.Error(), "cannot be dismissed") {
+	if _, err := c.RheaDismissOp(tCtx, op.ID); err == nil || !strings.Contains(err.Error(), "cannot be dismissed") {
 		t.Fatalf("pending withdrawal dismissed: %v", err)
 	}
-	if _, err := c.RheaDismissOp("nonexistent"); err == nil {
+	if _, err := c.RheaDismissOp(tCtx, "nonexistent"); err == nil {
 		t.Fatalf("unknown operation dismissed")
 	}
 	// An exec at the nonce carrying the business under a signature that
-	// does not recover, with the full history read: unattributed on final
-	// evidence.
+	// does not recover, with the full history read, proves nothing: the
+	// operation is unattributed, never on final evidence, and cannot be
+	// dismissed.
 	other := strings.Replace(string(execArgs(t, op.Relayer.SignedRequest)), `"signature":"`, `"signature":"00`, 1)
 	r.chain.execTree("othertx", []byte(other), true, fullSteps)
 	r.chain.setView(rheaTestMCA, "get_nonce", `{}`, `"91"`)
 	r.eng.history.(*fakeRheaHistory).add(rhea.HistoryTypeRelayer, "othertx")
 	r.eng.pollOps(tCtx)
-	before := r.op(t, op.ID)
-	if before.State != db.RheaStateNonceConsumedUnattributed || !before.EvidenceFinal {
-		t.Fatalf("unattributed: %s final %t (%s)", before.State, before.EvidenceFinal, before.Notes)
+	if got := r.op(t, op.ID); got.State != db.RheaStateNonceConsumedUnattributed || got.EvidenceFinal {
+		t.Fatalf("unattributed: %s final %t (%s)", got.State, got.EvidenceFinal, got.Notes)
 	}
+	if _, err := c.RheaDismissOp(tCtx, op.ID); err == nil || !strings.Contains(err.Error(), "cannot be dismissed") {
+		t.Fatalf("unattributed operation dismissed: %v", err)
+	}
+	// A leg refund that could not be attributed, on final evidence.
+	if _, err := r.eng.updateOp(op.ID, func(o *RheaOp) bool {
+		o.State, o.EvidenceFinal = intents.StatusRefunded, true
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := r.op(t, op.ID)
 
-	got, err := c.RheaDismissOp(op.ID)
+	got, err := c.RheaDismissOp(tCtx, op.ID)
 	if err != nil {
 		t.Fatalf("RheaDismissOp: %v", err)
 	}
@@ -292,7 +385,13 @@ func TestRheaDismissOp(t *testing.T) {
 		stored.State != before.State || stored.Amount != before.Amount || stored.Fee != before.Fee || stored.Notes != before.Notes {
 		t.Fatalf("dismissed: %+v", stored)
 	}
-	again, err := c.RheaDismissOp(op.ID)
+	// The note says the dismissal moved nothing, repeats the operation's last
+	// notes, and says what is not recorded.
+	if n := stored.Dismissal.Note; !strings.Contains(n, "Dismissing moved no funds.") || strings.Contains(n, "no funds moved") ||
+		(before.Notes != "" && !strings.Contains(n, strings.TrimSuffix(before.Notes, "."))) || !strings.Contains(n, "could not be attributed") {
+		t.Fatalf("dismissal note %q (notes %q)", n, before.Notes)
+	}
+	again, err := c.RheaDismissOp(tCtx, op.ID)
 	if err != nil || !again.Dismissal.At.Equal(stored.Dismissal.At) {
 		t.Fatalf("second dismissal: %+v, %v", again, err)
 	}
@@ -319,10 +418,10 @@ func TestRheaDismissOp(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := c.RheaDismissOp("notfinal"); err == nil || !strings.Contains(err.Error(), "evidence is final") {
+	if _, err := c.RheaDismissOp(tCtx, "notfinal"); err == nil || !strings.Contains(err.Error(), "evidence is final") {
 		t.Fatalf("dismissal without final evidence: %v", err)
 	}
-	if _, err := c.RheaDismissOp("creation"); err == nil || !strings.Contains(err.Error(), "may still create") {
+	if _, err := c.RheaDismissOp(tCtx, "creation"); err == nil || !strings.Contains(err.Error(), "may still create") {
 		t.Fatalf("creation dismissal without a proof: %v", err)
 	}
 }
@@ -385,7 +484,7 @@ func TestRheaCreationNoAccountProof(t *testing.T) {
 			t.Fatalf("%s: creation guard released", name)
 		}
 		// Final evidence alone does not make a creation dismissable.
-		if _, err := r.rig.core.RheaDismissOp(got.ID); err == nil {
+		if _, err := r.rig.core.RheaDismissOp(tCtx, got.ID); err == nil {
 			t.Fatalf("%s: creation dismissed with final evidence and no no-account proof", name)
 		}
 	}
@@ -429,7 +528,7 @@ func TestRheaCreationNoAccountProof(t *testing.T) {
 	// A creation supply with the proof can be dismissed.
 	r, _ = rig(past)
 	poll(r)
-	if _, err := r.rig.core.RheaDismissOp("op"); err != nil {
+	if _, err := r.rig.core.RheaDismissOp(tCtx, "op"); err != nil {
 		t.Fatalf("dismissal with a proof: %v", err)
 	}
 }
@@ -638,7 +737,7 @@ func TestRheaCreationProofEmptyList(t *testing.T) {
 	if err := supplyDelivering(active, "rhea000001.multica.near", usdtToken); err == nil {
 		t.Fatalf("sweep allowed on an empty list")
 	}
-	if _, err := r.rig.core.RheaDismissOp("op"); err == nil {
+	if _, err := r.rig.core.RheaDismissOp(tCtx, "op"); err == nil {
 		t.Fatalf("dismissed on an empty list")
 	}
 
@@ -671,7 +770,7 @@ func TestRheaWithdrawMissingExecNotFinal(t *testing.T) {
 		if got.State != db.RheaStateNonceConsumedUnattributed || got.EvidenceFinal {
 			t.Fatalf("%s: %s final %t", name, got.State, got.EvidenceFinal)
 		}
-		if _, err := r.rig.core.RheaDismissOp(op.ID); err == nil {
+		if _, err := r.rig.core.RheaDismissOp(tCtx, op.ID); err == nil {
 			t.Fatalf("%s: dismissed without the consumed nonce's exec", name)
 		}
 	}
@@ -849,7 +948,7 @@ func TestRheaSupplyRefundFromProcessing(t *testing.T) {
 		if err := last.eng.checkCreationGuard(last.rig.core.rheaIdentities()[0]); err == nil {
 			t.Fatalf("%s: creation guard released", name)
 		}
-		if _, err := last.rig.core.RheaDismissOp("op"); err == nil {
+		if _, err := last.rig.core.RheaDismissOp(tCtx, "op"); err == nil {
 			t.Fatalf("%s: creation dismissed without a no-account proof", name)
 		}
 	}
@@ -1200,5 +1299,521 @@ func TestRheaSupplyReceivedRecomputed(t *testing.T) {
 	r.mock.setStatusIntents(supplyDepositAddr, intents.StatusRefunded, []string{createIntentHash}, "backtx")
 	if got := poll(); got.State != intents.StatusRefunded || got.Leg.Received || !got.Leg.VerifierRefunded {
 		t.Fatalf("corrected list: %s received %t refunded %t (%s)", got.State, got.Leg.Received, got.Leg.VerifierRefunded, got.Notes)
+	}
+}
+
+// TestRheaWithdrawSignerWalletCase attributes the operation's own business
+// whose signer wallet the relayer re-emitted in upper case: the wallet
+// binding is compared without regard to hex case.
+func TestRheaWithdrawSignerWalletCase(t *testing.T) {
+	r, op := submittedWithdraw(t)
+	args := strings.Replace(string(execArgs(t, op.Relayer.SignedRequest)),
+		`"signer_wallet":{"EVM":"`+string(r.id)+`"}`, `"signer_wallet":{"EVM":"`+strings.ToUpper(string(r.id))+`"}`, 1)
+	if !strings.Contains(args, strings.ToUpper(string(r.id))) {
+		t.Fatal("signer wallet not re-cased")
+	}
+	batchReports(r, "exectx")
+	r.chain.execTree("exectx", []byte(args), true, fullSteps)
+	r.chain.setView(rheaTestMCA, "get_nonce", `{}`, `"91"`)
+	r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing)
+	r.eng.pollOps(tCtx)
+	got := r.op(t, op.ID)
+	if got.State != db.RheaStateDelivering || got.Relayer.TxHash != "exectx" {
+		t.Fatalf("re-cased signer wallet: %s %s (%s)", got.State, got.Relayer.TxHash, got.Notes)
+	}
+	if _, err := r.rig.core.RheaDismissOp(tCtx, op.ID); err == nil {
+		t.Fatalf("attributed withdrawal dismissed")
+	}
+}
+
+// TestRheaWithdrawAmbiguousExec leaves a withdrawal unattributed, never on
+// final evidence and never NOT_EXECUTED, when the exec admitted at its
+// nonce is not provably a different business: the operation's business
+// re-encoded with an extra member under the original signature, the same
+// business under another signer wallet, and the same business under a
+// signature that does not recover.
+func TestRheaWithdrawAmbiguousExec(t *testing.T) {
+	cases := map[string]func(t *testing.T, r *withdrawRig, op *RheaOp) []byte{
+		"extra member": func(t *testing.T, r *withdrawRig, op *RheaOp) []byte {
+			return execArgsWith(t, op.Relayer.SignedRequest, signatureOf(t, op.Relayer.SignedRequest), func(m map[string]any) {
+				req := m["tx_requests"].([]any)[0].(map[string]any)
+				req["FunctionCall"].(map[string]any)["memo"] = "re-encoded"
+			})
+		},
+		"other signer wallet": func(t *testing.T, r *withdrawRig, op *RheaOp) []byte {
+			return []byte(strings.Replace(string(execArgs(t, op.Relayer.SignedRequest)),
+				`"signer_wallet":{"EVM":"`+string(r.id)+`"}`, `"signer_wallet":{"EVM":"0000000000000000000000000000000000000001"}`, 1))
+		},
+		"unrecoverable signature": func(t *testing.T, r *withdrawRig, op *RheaOp) []byte {
+			return []byte(strings.Replace(string(execArgs(t, op.Relayer.SignedRequest)), `"signature":"`, `"signature":"00`, 1))
+		},
+	}
+	for name, build := range cases {
+		t.Run(name, func(t *testing.T) {
+			r, op := submittedWithdraw(t)
+			args := build(t, r, op)
+			if bytes.Equal(args, execArgs(t, op.Relayer.SignedRequest)) {
+				t.Fatal("arguments unchanged")
+			}
+			// Named by the batch and found in the history, final and fully
+			// reported.
+			batchReports(r, "othertx")
+			r.chain.execTree("othertx", args, true, fullSteps)
+			r.chain.setView(rheaTestMCA, "get_nonce", `{}`, `"91"`)
+			r.eng.history.(*fakeRheaHistory).add(rhea.HistoryTypeRelayer, "othertx")
+			r.eng.pollOps(tCtx)
+			got := r.op(t, op.ID)
+			if got.State != db.RheaStateNonceConsumedUnattributed || got.EvidenceFinal || got.Relayer.SupersededBy != "" {
+				t.Fatalf("%s %s final %t (%s)", got.State, got.Relayer.SupersededBy, got.EvidenceFinal, got.Notes)
+			}
+			if _, err := r.rig.core.RheaDismissOp(tCtx, op.ID); err == nil {
+				t.Fatalf("ambiguous exec dismissed")
+			}
+		})
+	}
+}
+
+// TestRheaSupersedeCorroborated ends a superseded withdrawal only once a
+// quorum of endpoints reports the nonce consumed at a final block, on both
+// the batch-named and the history-search paths.
+func TestRheaSupersedeCorroborated(t *testing.T) {
+	for _, viaBatch := range []bool{true, false} {
+		r, op := submittedWithdraw(t)
+		if viaBatch {
+			batchReports(r, "othertx")
+		}
+		r.chain.execTree("othertx", supersedingArgs(t, r, op, func(m map[string]any) { m["deadline"] = "1" }), true, fullSteps)
+		r.chain.setView(rheaTestMCA, "get_nonce", `{}`, `"91"`)
+		r.eng.history.(*fakeRheaHistory).add(rhea.HistoryTypeRelayer, "othertx")
+
+		// One endpoint still reports the nonce unconsumed.
+		r.chain.allAnswers = []string{fmt.Sprintf(`"%d"`, op.Relayer.Nonce)}
+		r.eng.pollOps(tCtx)
+		if got := r.op(t, op.ID); got.State == db.RheaStateNotExecuted || got.Relayer.SupersededBy != "" {
+			t.Fatalf("batch %t: superseded against a dissenting endpoint: %s (%s)", viaBatch, got.State, got.Notes)
+		}
+		// Too few endpoints answer.
+		r.chain.allAnswers, r.chain.allErr = nil, errors.New("1 of 3 endpoints answered query, 2 needed")
+		r.elapse(rheaAttrMaxDelay)
+		r.eng.pollOps(tCtx)
+		if got := r.op(t, op.ID); got.State == db.RheaStateNotExecuted {
+			t.Fatalf("batch %t: superseded without a quorum: %s (%s)", viaBatch, got.State, got.Notes)
+		}
+		r.chain.allErr = nil
+		r.chain.allAnswers = []string{fmt.Sprintf(`"%d"`, op.Relayer.Nonce+1)}
+		r.elapse(rheaAttrMaxDelay)
+		r.eng.pollOps(tCtx)
+		if got := r.op(t, op.ID); got.State != db.RheaStateNotExecuted || got.Relayer.SupersededBy != "othertx" {
+			t.Fatalf("batch %t: corroborated supersession: %s (%s)", viaBatch, got.State, got.Notes)
+		}
+	}
+}
+
+// TestRheaSupplyHashesThenTerminal keeps a supply unresolved when 1Click
+// reports FAILED, or REFUNDED with an empty list, after it once listed NEAR
+// transactions, even when an empty non-terminal status cleared the stored
+// list in between and the engine restarted. The earlier list is not reused
+// as proof: the kept delivery it named is never attributed. A supply that
+// never listed NEAR transactions still ends on the reported status.
+func TestRheaSupplyHashesThenTerminal(t *testing.T) {
+	raw := readRheaTestdata(t, "tx-create-supply-1aqcDa8Y.json")
+	msg := createTreeMsg(t, raw)
+	for _, terminal := range []string{intents.StatusFailed, intents.StatusRefunded} {
+		for _, restart := range []bool{false, true} {
+			name := fmt.Sprintf("%s restart %t", terminal, restart)
+			r := newSupplyRig(t, false)
+			r.chain.txs[createTxHash] = raw
+			id := r.rig.core.rheaIdentities()[0]
+			op := &RheaOp{
+				ID: "op", Kind: db.RheaOpSupply, State: intents.StatusProcessing, TokenID: usdtToken, Creation: true,
+				AccountManager: rhea.Mainnet.AccountManager, CreatedAt: time.Now(),
+				Identity: string(id.Identity), DerivationVersion: uint32(id.Version),
+				Leg: &db.RheaLeg{
+					DepositAddress: supplyDepositAddr, Recipient: rhea.Mainnet.AccountManager, Status: intents.StatusProcessing,
+					CustomRecipientMsg: msg, Deadline: time.Now().Add(time.Hour), DepositTxID: "deposit-only",
+				},
+			}
+			if err := r.rig.db.StoreRheaOp(op); err != nil {
+				t.Fatal(err)
+			}
+			eng := r.eng
+			poll := func(step string) *RheaOp {
+				t.Helper()
+				cur, err := r.rig.db.RheaOp("op")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := eng.pollSupply(tCtx, cur); err != nil {
+					t.Fatalf("%s, %s: %v", name, step, err)
+				}
+				got, err := r.rig.db.RheaOp("op")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, createTxHash)
+			if got := poll("hashes"); !got.Leg.SawNearHashes || len(got.Leg.NearTxHashes) != 1 {
+				t.Fatalf("%s: hashes not recorded: %+v", name, got.Leg)
+			}
+			r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing)
+			if got := poll("empty"); !got.Leg.SawNearHashes || len(got.Leg.NearTxHashes) != 0 {
+				t.Fatalf("%s: empty list: %+v", name, got.Leg)
+			}
+			if restart {
+				eng = newRheaEngine(tLogger, rhea.Mainnet, r.chain, &fakeRheaHistory{}, r.rig.db, r.rig.core.rheaIdentities)
+				eng.c, eng.notify, eng.oneClick, eng.tickerRates = r.eng.c, r.eng.notify, r.eng.oneClick, r.eng.tickerRates
+			}
+			r.mock.setStatus(supplyDepositAddr, terminal)
+			got := poll("terminal")
+			if !supplyAttributing(got) || !got.Active() || got.EvidenceFinal || got.Leg.Received ||
+				got.Leg.CreditedTx != "" || len(got.Leg.NearTxHashes) != 0 {
+				t.Fatalf("%s: %s final %t received %t credited %q hashes %v (%s)", name, got.State, got.EvidenceFinal,
+					got.Leg.Received, got.Leg.CreditedTx, got.Leg.NearTxHashes, got.Notes)
+			}
+			if _, err := r.rig.core.RheaDismissOp(tCtx, "op"); err == nil {
+				t.Fatalf("%s: dismissed", name)
+			}
+		}
+
+		// Never listed: the reported status ends the operation.
+		r := newSupplyRig(t, false)
+		op := &RheaOp{ID: "op", Kind: db.RheaOpSupply, State: intents.StatusProcessing, TokenID: usdtToken,
+			AccountManager: rhea.Mainnet.AccountManager, CreatedAt: time.Now(),
+			Leg: &db.RheaLeg{DepositAddress: supplyDepositAddr, Recipient: rhea.Mainnet.AccountManager,
+				Status: intents.StatusProcessing, Deadline: time.Now().Add(time.Hour)}}
+		if err := r.rig.db.StoreRheaOp(op); err != nil {
+			t.Fatal(err)
+		}
+		r.mock.setStatus(supplyDepositAddr, terminal)
+		if err := r.eng.pollSupply(tCtx, op); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := r.rig.db.RheaOp("op"); got.State != terminal || got.Leg.SawNearHashes {
+			t.Fatalf("%s without hashes: %s", terminal, got.State)
+		}
+	}
+}
+
+// TestRheaWithdrawSupersededByOtherWallet ends a withdrawal NOT_EXECUTED
+// when a different business signed by another wallet registered on the MCA
+// was admitted at its nonce: the signature recovers, over that business's
+// own canonical bytes, to the exec's own signer wallet. The same business
+// signed by that wallet but claiming the operation's identity as its
+// signer wallet proves nothing.
+func TestRheaWithdrawSupersededByOtherWallet(t *testing.T) {
+	other, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherID := rhea.IdentityFromAddress(crypto.PubkeyToAddress(other.PublicKey))
+	edit := func(m map[string]any) { m["deadline"] = "1" }
+	for _, claimOwn := range []bool{true, false} {
+		r, op := submittedWithdraw(t)
+		claimed := otherID
+		if !claimOwn {
+			claimed = r.id
+		}
+		batchReports(r, "othertx")
+		r.chain.execTree("othertx", otherWalletArgs(t, r, op, other, claimed, edit), true, fullSteps)
+		r.chain.setView(rheaTestMCA, "get_nonce", `{}`, `"91"`)
+		r.eng.history.(*fakeRheaHistory).add(rhea.HistoryTypeRelayer, "othertx")
+		r.eng.pollOps(tCtx)
+		got := r.op(t, op.ID)
+		if claimOwn {
+			if got.State != db.RheaStateNotExecuted || got.Relayer.SupersededBy != "othertx" {
+				t.Fatalf("other wallet's business: %s (%s)", got.State, got.Notes)
+			}
+			continue
+		}
+		if got.State != db.RheaStateNonceConsumedUnattributed || got.EvidenceFinal || got.Relayer.SupersededBy != "" {
+			t.Fatalf("signer wallet mismatch: %s final %t (%s)", got.State, got.EvidenceFinal, got.Notes)
+		}
+	}
+}
+
+// TestRheaSupplyHashesThenTimeout holds a supply for receipt attribution
+// when its leg would end through local inference after 1Click listed NEAR
+// transactions: an empty INCOMPLETE_DEPOSIT past the deadline is inferred
+// FAILED, and an inferred FAILED stored that way (by an earlier binary,
+// before a restart) reaches its retirement horizon. Neither ends the
+// operation or releases the creation guard.
+func TestRheaSupplyHashesThenTimeout(t *testing.T) {
+	newOp := func(r *supplyRig) *RheaOp {
+		id := r.rig.core.rheaIdentities()[0]
+		return &RheaOp{
+			ID: "op", Kind: db.RheaOpSupply, State: intents.StatusProcessing, TokenID: usdtToken, Creation: true,
+			AccountManager: rhea.Mainnet.AccountManager, CreatedAt: time.Now(),
+			Identity: string(id.Identity), DerivationVersion: uint32(id.Version),
+			Leg: &db.RheaLeg{DepositAddress: supplyDepositAddr, Status: intents.StatusProcessing,
+				Recipient: rhea.Mainnet.AccountManager, DepositTxID: "origin-deposit",
+				Deadline: time.Now().Add(-intentsInferredHorizon - time.Hour)},
+		}
+	}
+	held := func(t *testing.T, r *supplyRig, step string) {
+		t.Helper()
+		got, err := r.rig.db.RheaOp("op")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Terminal() || !got.Active() || !supplyAttributing(got) || got.EvidenceFinal {
+			t.Fatalf("%s: %s inferred %t leg %s final %t", step, got.State, got.Leg.Inferred, got.Leg.Status, got.EvidenceFinal)
+		}
+		if err := r.eng.checkCreationGuard(r.rig.core.rheaIdentities()[0]); err == nil {
+			t.Fatalf("%s: creation guard released", step)
+		}
+	}
+	poll := func(t *testing.T, r *supplyRig) {
+		t.Helper()
+		cur, err := r.rig.db.RheaOp("op")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.eng.pollSupply(tCtx, cur); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Hashes, then an empty INCOMPLETE_DEPOSIT past the deadline.
+	r := newSupplyRig(t, false)
+	if err := r.rig.db.StoreRheaOp(newOp(r)); err != nil {
+		t.Fatal(err)
+	}
+	r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, "possible-delivery")
+	poll(t, r)
+	r.mock.setStatus(supplyDepositAddr, intents.StatusIncompleteDeposit)
+	poll(t, r)
+	held(t, r, "timeout")
+	poll(t, r)
+	held(t, r, "next pass")
+
+	// An inferred FAILED stored with the flag set, past its horizon, after
+	// a restart.
+	r = newSupplyRig(t, false)
+	op := newOp(r)
+	op.State, op.Leg.Status, op.Leg.Inferred, op.Leg.InferredFrom = intents.StatusFailed, intents.StatusFailed, true, intents.StatusIncompleteDeposit
+	op.Leg.SawNearHashes = true
+	if err := r.rig.db.StoreRheaOp(op); err != nil {
+		t.Fatal(err)
+	}
+	r.mock.setStatus(supplyDepositAddr, intents.StatusIncompleteDeposit)
+	poll(t, r)
+	held(t, r, "stored inference")
+}
+
+// TestRheaDismissCreatedAccount dismisses a creation supply whose delivery
+// named an MCA only once a quorum reports the account manager binding the
+// identity to that MCA, read outside the operation lock and rechecked
+// under it. RheaOp.MCA alone (here as from a transfer to the new account
+// that was refunded in full) is not enough. Once dismissed, the supply no
+// longer blocks sweeps of its token on the MCA.
+func TestRheaDismissCreatedAccount(t *testing.T) {
+	r := newSweepRig(t)
+	c := r.rig.core
+	bindArgs := `{"wallet":{"EVM":"` + string(r.id) + `"}}`
+	store := func() {
+		t.Helper()
+		if err := r.rig.db.StoreRheaOp(&RheaOp{ID: "creation", Kind: db.RheaOpSupply, State: db.RheaStateDeliveryUnresolved, Creation: true,
+			EvidenceFinal: true, AccountManager: rhea.Mainnet.AccountManager, MCA: rheaTestMCA, Identity: string(r.id),
+			TokenID: usdcTokenForTest, CreatedAt: time.Now(), Leg: &db.RheaLeg{DepositAddress: supplyDepositAddr, Received: true},
+			Notes: "1000000 returned to the account manager"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store()
+	if _, err := c.RheaSweepPreview(tCtx, usdcTokenForTest, nil, ""); err == nil || !strings.Contains(err.Error(), "still being delivered") {
+		t.Fatalf("sweep beside an unresolved creation supply: %v", err)
+	}
+	refused := func(step string) {
+		t.Helper()
+		if _, err := c.RheaDismissOp(tCtx, "creation"); err == nil || !strings.Contains(err.Error(), "may still create") {
+			t.Fatalf("%s: dismissed: %v", step, err)
+		}
+		if got := r.op(t, "creation"); got.Dismissal != nil || !got.Active() {
+			t.Fatalf("%s: %+v", step, got)
+		}
+	}
+	// The account manager reports no account.
+	r.chain.setView(rhea.Mainnet.AccountManager, "get_mca_by_wallet", bindArgs, `null`)
+	refused("null binding")
+	// One endpoint reports the MCA, another none or another account.
+	r.chain.setView(rhea.Mainnet.AccountManager, "get_mca_by_wallet", bindArgs, `"`+rheaTestMCA+`"`)
+	for _, other := range []string{`null`, `"rhea009999.multica.near"`} {
+		r.chain.allAnswers = []string{other}
+		refused("disagreeing endpoint " + other)
+	}
+	r.chain.allAnswers = nil
+	// An endpoint answers at another block than the final block read.
+	r.chain.allAnswers, r.chain.allAnswerBlock = []string{`"` + rheaTestMCA + `"`}, "otherblock"
+	refused("answer at another block")
+	r.chain.allAnswers, r.chain.allAnswerBlock = nil, ""
+	// No quorum.
+	r.chain.allErr = errors.New("1 of 3 endpoints answered")
+	refused("no quorum")
+	r.chain.allErr = nil
+	// The operation changes while the binding is read.
+	r.chain.quorumGate = func() {
+		r.chain.quorumGate = nil
+		if _, err := r.eng.updateOp("creation", func(o *RheaOp) bool {
+			o.MCA = "rhea009999.multica.near"
+			return true
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	if _, err := c.RheaDismissOp(tCtx, "creation"); err == nil || !strings.Contains(err.Error(), "changed while") {
+		t.Fatalf("dismissed across a change: %v", err)
+	}
+	store()
+
+	// Every endpoint binds the identity to the MCA at the final block.
+	r.chain.allAnswers = []string{`"` + rheaTestMCA + `"`}
+	got, err := c.RheaDismissOp(tCtx, "creation")
+	if err != nil {
+		t.Fatalf("RheaDismissOp: %v", err)
+	}
+	b := got.Dismissal.Binding
+	if b == nil || b.MCA != rheaTestMCA || b.BlockHash != r.chain.block.Hash || b.BlockHeight != r.chain.block.Height ||
+		!strings.Contains(got.Dismissal.Note, "binds the identity to "+rheaTestMCA) ||
+		!strings.Contains(got.Dismissal.Note, "Last evidence: 1000000 returned to the account manager.") {
+		t.Fatalf("dismissal %+v", got.Dismissal)
+	}
+	if _, err := c.RheaSweepPreview(tCtx, usdcTokenForTest, nil, ""); err != nil {
+		t.Fatalf("sweep after the dismissal: %v", err)
+	}
+	if err := r.eng.checkCreationGuard(r.rig.core.rheaIdentities()[0]); err != nil {
+		t.Fatalf("creation guard held after the dismissal: %v", err)
+	}
+}
+
+// sweepSupplyMismatchTree scripts a sweep exec into supply whose evidence
+// contradicts itself: amount sent to Burrow, used of it kept and the rest
+// refunded into the MCA, while Burrow logs a deposit of one internal unit.
+func (f *fakeRheaChain) sweepSupplyMismatchTree(hash string, args []byte, fee, amount, used string) {
+	root, call := "r-"+hash, "call-"+hash
+	u, _ := new(big.Int).SetString(used, 10)
+	a, _ := new(big.Int).SetString(amount, 10)
+	refund := new(big.Int).Sub(a, u)
+	res := synthReceipt{id: "res-" + hash, parent: call, predecessor: usdcTokenForTest, receiver: usdcTokenForTest, method: "ft_resolve_transfer",
+		args: []byte(`{"sender_id":"` + rheaTestMCA + `","receiver_id":"` + rhea.Mainnet.Burrow + `","amount":"` + amount + `"}`), result: `"` + used + `"`}
+	if refund.Sign() > 0 {
+		res.logs = []string{nep141Log(rhea.Mainnet.Burrow, rheaTestMCA, refund.String())}
+	}
+	f.synthTx(hash, rhea.Mainnet.Relayer, rheaTestMCA, "exec", args, true,
+		synthReceipt{id: "gas-" + hash, parent: root, predecessor: rheaTestMCA, receiver: rhea.Mainnet.Relayer, transfer: fee},
+		synthReceipt{id: call, parent: root, predecessor: rheaTestMCA, receiver: usdcTokenForTest, method: "ft_transfer_call",
+			logs: []string{nep141Log(rheaTestMCA, rhea.Mainnet.Burrow, amount)}},
+		synthReceipt{id: "otr-" + hash, parent: call, predecessor: usdcTokenForTest, receiver: rhea.Mainnet.Burrow, method: "ft_on_transfer",
+			logs: []string{burrowLog(rhea.BurrowEventDeposit, rheaTestMCA, usdcTokenForTest, "1")}, result: `"` + refund.String() + `"`},
+		res)
+}
+
+// TestRheaKeysAfterStateChange leaves no backoff or resubmission key behind
+// for an operation that left the states using it while a pass was in
+// flight: a Submit that returns after the poller moved the operation on,
+// and an attribution pass that fails, holding an operation read before a
+// dismissal or a terminal state change.
+func TestRheaKeysAfterStateChange(t *testing.T) {
+	key := func(r *withdrawRig, k string) bool {
+		r.eng.attrMtx.Lock()
+		defer r.eng.attrMtx.Unlock()
+		_, ok := r.eng.attrNext[k]
+		return ok
+	}
+
+	// Submit returns after the operation left the pending-business states.
+	r := newWithdrawRig(t)
+	entered, release := make(chan string), make(chan struct{})
+	r.sub.gate = func() {
+		ops, _ := r.rig.db.RheaOps()
+		entered <- ops[0].ID
+		<-release
+	}
+	done := make(chan error)
+	go func() {
+		_, err := r.rig.core.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
+		done <- err
+	}()
+	id := <-entered
+	if _, err := r.eng.updateOp(id, func(o *RheaOp) bool {
+		o.State = db.RheaStateExecuted
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if key(r, rheaResubmitKey(id)) {
+		t.Fatal("resubmission interval started after the operation left the pending states")
+	}
+	// Control: a submission still pending starts the interval.
+	r2, op2 := submittedWithdraw(t)
+	if !key(r2, rheaResubmitKey(op2.ID)) {
+		t.Fatal("no resubmission interval after a pending submission")
+	}
+
+	// A failed pass holding an operation read before its dismissal.
+	r, op := submittedWithdraw(t)
+	if _, err := r.eng.updateOp(op.ID, func(o *RheaOp) bool {
+		o.State, o.EvidenceFinal = intents.StatusRefunded, true
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stale := r.op(t, op.ID)
+	if _, err := r.rig.core.RheaDismissOp(tCtx, op.ID); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.eng.backoffOnError(tCtx, stale, errors.New("read failed"))
+	r.eng.deferAttribution(op.ID, "inconclusive")
+	if key(r, op.ID) {
+		t.Fatal("backoff scheduled after the dismissal")
+	}
+
+	// And one read before a terminal state change.
+	r, op = submittedWithdraw(t)
+	stale = r.op(t, op.ID)
+	if _, err := r.eng.updateOp(op.ID, func(o *RheaOp) bool {
+		o.State = db.RheaStateNotExecuted
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.eng.backoffOnError(tCtx, stale, errors.New("read failed"))
+	r.eng.deferAttribution(op.ID, "inconclusive")
+	if key(r, op.ID) {
+		t.Fatal("backoff scheduled after a terminal state change")
+	}
+	// And one read before a move to a state whose pass reads no backoff (a
+	// 1Click leg in flight). Its stale schedule is not shown either.
+	r, op = submittedWithdraw(t)
+	stale = r.op(t, op.ID)
+	if _, err := r.eng.updateOp(op.ID, func(o *RheaOp) bool {
+		o.State = db.RheaStateDelivering
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.eng.backoffOnError(tCtx, stale, errors.New("read failed"))
+	r.eng.deferAttribution(op.ID, "inconclusive")
+	if key(r, op.ID) {
+		t.Fatal("backoff scheduled after the move to DELIVERING")
+	}
+	r.eng.attrMtx.Lock()
+	r.eng.attrNext[op.ID] = time.Now().Add(time.Hour)
+	r.eng.attrMtx.Unlock()
+	ops, _ := r.rig.core.RheaOps()
+	for _, o := range ops {
+		if o.ID == op.ID && o.RetryAt != nil {
+			t.Fatal("unused schedule shown for a DELIVERING operation")
+		}
+	}
+	// Control: an active operation backs off.
+	r, op = submittedWithdraw(t)
+	_ = r.eng.backoffOnError(tCtx, r.op(t, op.ID), errors.New("read failed"))
+	if !key(r, op.ID) {
+		t.Fatal("no backoff for an active operation")
 	}
 }

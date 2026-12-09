@@ -6,10 +6,13 @@ package nearrpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bisoncraft/caribou/util"
 )
@@ -134,5 +137,123 @@ func TestCallActiveNoFailover(t *testing.T) {
 	_, endpointBad, err = c.CallActive(ctx, "send_tx", nil)
 	if err == nil || endpointBad || !IsCause(err, "INVALID_TRANSACTION") {
 		t.Fatalf("authoritative error: err %v, endpointBad %v", err, endpointBad)
+	}
+}
+
+// TestCallQuorum checks the quorum size, that every endpoint is awaited,
+// that a silent endpoint abstains once the overall deadline passes, and
+// that a caller's cancellation is reported as such.
+func TestCallQuorum(t *testing.T) {
+	ok := func(json.RawMessage) (any, *Error) { return "x", nil }
+	a, b, slow := newFakeRPCServer(t), newFakeRPCServer(t), newFakeRPCServer(t)
+	a.handle("status", ok)
+	b.handle("status", ok)
+	release := make(chan struct{})
+	slow.handle("status", func(json.RawMessage) (any, *Error) {
+		<-release
+		return "x", nil
+	})
+	t.Cleanup(func() { close(release) }) // runs before the servers close
+
+	oldTimeout := quorumTimeout
+	quorumTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { quorumTimeout = oldTimeout })
+
+	c, err := NewClient([]string{a.srv.URL, slow.srv.URL, b.srv.URL}, "", testLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	answers, err := c.CallQuorum(context.Background(), "status", nil)
+	if err != nil || len(answers) != 2 || answers[0].Endpoint != a.srv.URL || answers[1].Endpoint != b.srv.URL {
+		t.Fatalf("CallQuorum = %+v, %v", answers, err)
+	}
+	if elapsed := time.Since(start); elapsed < quorumTimeout || elapsed > 5*time.Second {
+		t.Fatalf("quorum call took %s, want the %s deadline", elapsed, quorumTimeout)
+	}
+	b.setHTTPErr(true)
+	if _, err := c.CallQuorum(context.Background(), "status", nil); err == nil {
+		t.Fatalf("one answer of three accepted")
+	}
+
+	// One configured endpoint is never a quorum outside simnet.
+	solo, err := NewClient([]string{a.srv.URL}, "", testLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := solo.CallQuorum(context.Background(), "status", nil); err == nil {
+		t.Fatalf("single endpoint accepted as a quorum")
+	}
+	solo.singleQuorum = true
+	if answers, err := solo.CallQuorum(context.Background(), "status", nil); err != nil || len(answers) != 1 {
+		t.Fatalf("simnet single endpoint: %+v, %v", answers, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.CallQuorum(ctx, "status", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled call: %v", err)
+	}
+}
+
+// TestCallQuorumDuplicateEndpoints counts one endpoint listed twice, in
+// any trivially different spelling, as one voter.
+func TestCallQuorumDuplicateEndpoints(t *testing.T) {
+	a := newFakeRPCServer(t)
+	a.handle("status", func(json.RawMessage) (any, *Error) { return "x", nil })
+	spellings := [][]string{
+		{a.srv.URL, a.srv.URL},
+		{a.srv.URL, a.srv.URL + "/"},
+		{a.srv.URL, strings.Replace(a.srv.URL, "http://", "HTTP://", 1)},
+	}
+	for _, eps := range spellings {
+		c, err := NewClient(eps, "", testLogger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if answers, err := c.CallQuorum(context.Background(), "status", nil); err == nil {
+			t.Fatalf("%v: one endpoint counted as %d voters", eps, len(answers))
+		}
+		if n := a.callCount("status"); n == 0 {
+			t.Fatalf("%v: endpoint not asked", eps)
+		}
+	}
+	for raw, want := range map[string]string{
+		"https://Rpc.Example.org:443/":    "https://rpc.example.org?",
+		"https://rpc.example.org/v1//":    "https://rpc.example.org/v1?",
+		"http://rpc.example.org:80":       "http://rpc.example.org?",
+		"https://rpc.example.org:8443/x/": "https://rpc.example.org:8443/x?",
+		"https://rpc.example.org/?key=1":  "https://rpc.example.org?key=1",
+	} {
+		if got := endpointKey(raw); got != want {
+			t.Errorf("endpointKey(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+// TestCallQuorumDeadlineKeepsErrors judges each reply by its own error: an
+// endpoint answering with a JSON-RPC error fails the call even when another
+// endpoint is still silent when the deadline passes.
+func TestCallQuorumDeadlineKeepsErrors(t *testing.T) {
+	a, b, dissent, slow := newFakeRPCServer(t), newFakeRPCServer(t), newFakeRPCServer(t), newFakeRPCServer(t)
+	for _, s := range []*fakeRPCServer{a, b} {
+		s.handle("status", func(json.RawMessage) (any, *Error) { return "x", nil })
+	}
+	dissent.handle("status", func(json.RawMessage) (any, *Error) {
+		return nil, &Error{Code: -32000, Cause: &ErrorCause{Name: "UNKNOWN_ACCOUNT"}, Message: "account absent"}
+	})
+	release := make(chan struct{})
+	slow.handle("status", func(json.RawMessage) (any, *Error) { <-release; return "x", nil })
+	t.Cleanup(func() { close(release) })
+	old := quorumTimeout
+	quorumTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { quorumTimeout = old })
+	c, err := NewClient([]string{a.srv.URL, b.srv.URL, dissent.srv.URL, slow.srv.URL}, "", testLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if answers, err := c.CallQuorum(context.Background(), "status", nil); err == nil || !strings.Contains(err.Error(), "UNKNOWN_ACCOUNT") &&
+		!strings.Contains(err.Error(), "account absent") {
+		t.Fatalf("error answer set aside after the deadline: %d answers, %v", len(answers), err)
 	}
 }

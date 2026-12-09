@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -57,6 +58,10 @@ type Client struct {
 	mtx       sync.Mutex
 	endpoints []*rpcEndpoint
 	active    int
+
+	// singleQuorum lets one answering endpoint satisfy CallQuorum. It is
+	// set only for simnet, whose harness runs a single node.
+	singleQuorum bool
 }
 
 // NewClient creates a Client over endpoints, ranked best first. torProxy
@@ -323,12 +328,55 @@ func (c *Client) NoEndpointServes(ctx context.Context, method string, params int
 	return true
 }
 
-// CallEach sends the request to every configured endpoint, ignoring
-// cooldowns, and returns each endpoint's result in configuration order. Any
-// endpoint that fails to answer, or answers with an error, fails the whole
-// call: callers use it to corroborate a negative, where one endpoint's
-// silence is evidence for nothing.
-func (c *Client) CallEach(ctx context.Context, method string, params interface{}) ([]json.RawMessage, error) {
+// endpointKey normalizes an endpoint URL for duplicate detection: the
+// scheme and host compared without regard to case, a default port
+// dropped, and trailing slashes removed from the path. An unparsable URL
+// is its own key.
+func endpointKey(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	scheme, host := strings.ToLower(u.Scheme), strings.ToLower(u.Host)
+	if (scheme == "https" && strings.HasSuffix(host, ":443")) || (scheme == "http" && strings.HasSuffix(host, ":80")) {
+		host = host[:strings.LastIndexByte(host, ':')]
+	}
+	return scheme + "://" + host + strings.TrimRight(u.EscapedPath(), "/") + "?" + u.RawQuery
+}
+
+// QuorumAnswer is one endpoint's answer to a quorum call.
+type QuorumAnswer struct {
+	Endpoint string
+	Result   json.RawMessage
+}
+
+// quorumTimeout bounds a whole quorum call. The endpoints are asked
+// concurrently, so it covers the slowest endpoint's single request with
+// some margin; an endpoint still silent when it elapses abstains.
+var quorumTimeout = 15 * time.Second
+
+// minQuorum is the number of distinct endpoints that must answer a quorum
+// call in production. Fewer answers mean the call is retried later; the
+// quorum is never lowered to fit the endpoints that answered.
+const minQuorum = 2
+
+// CallQuorum sends the request to every distinct configured endpoint (one
+// listed twice, after endpointKey normalization, is asked and counted
+// once) concurrently, ignoring cooldowns, under one overall deadline, and
+// returns the answers of the endpoints that answered, in configuration
+// order. Every endpoint is asked and awaited; the call never returns early
+// on the first answers.
+//
+// An endpoint abstains when it fails at the transport or HTTP layer, does
+// not answer before the deadline, does not serve the method, or reports
+// UNKNOWN_BLOCK (it has not seen the block yet): its silence is evidence
+// for nothing either way. Any other JSON-RPC error is an answer that cannot
+// agree, so it fails the call. The call also fails when fewer than the
+// quorum (two endpoints; one only on a client built for simnet) answer.
+// Callers corroborating a chain fact require every returned answer to
+// agree, so one dissenting endpoint defeats the conclusion while one
+// silent endpoint does not.
+func (c *Client) CallQuorum(ctx context.Context, method string, params any) ([]*QuorumAnswer, error) {
 	body, err := json.Marshal(jsonRPCRequest{
 		JSONRPC: "2.0",
 		ID:      rpcRequestID,
@@ -338,19 +386,72 @@ func (c *Client) CallEach(ctx context.Context, method string, params interface{}
 	if err != nil {
 		return nil, fmt.Errorf("error marshaling request: %w", err)
 	}
+	// One endpoint listed twice is one voter.
 	c.mtx.Lock()
-	eps := make([]*rpcEndpoint, len(c.endpoints))
-	copy(eps, c.endpoints)
-	c.mtx.Unlock()
-	results := make([]json.RawMessage, 0, len(eps))
-	for _, ep := range eps {
-		res, _, err := c.doRequest(ctx, ep.url, body)
-		if err != nil {
-			return nil, fmt.Errorf("endpoint %s: %w", ep.url, err)
+	urls := make([]string, 0, len(c.endpoints))
+	seen := make(map[string]bool, len(c.endpoints))
+	for _, ep := range c.endpoints {
+		if k := endpointKey(ep.url); !seen[k] {
+			seen[k] = true
+			urls = append(urls, ep.url)
 		}
-		results = append(results, res)
 	}
-	return results, nil
+	c.mtx.Unlock()
+
+	qctx, cancel := context.WithTimeout(ctx, quorumTimeout)
+	defer cancel()
+	type reply struct {
+		result      json.RawMessage
+		endpointBad bool
+		err         error
+	}
+	replies := make([]reply, len(urls))
+	var wg sync.WaitGroup
+	for i, u := range urls {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := &replies[i]
+			r.result, r.endpointBad, r.err = c.doRequest(qctx, u, body)
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	answers := make([]*QuorumAnswer, 0, len(urls))
+	var abstained []string
+	for i, u := range urls {
+		r := replies[i]
+		switch {
+		case r.err == nil:
+			answers = append(answers, &QuorumAnswer{Endpoint: u, Result: r.result})
+		// Each reply is judged by its own error. A request cut off by the
+		// deadline fails at the transport layer (endpointBad), so the
+		// deadline passing never turns another endpoint's error answer
+		// into an abstention.
+		case r.endpointBad || IsCause(r.err, "UNKNOWN_BLOCK"):
+			abstained = append(abstained, fmt.Sprintf("%s: %v", u, r.err))
+		default:
+			return nil, fmt.Errorf("%s answered %s with an error: %w", u, method, r.err)
+		}
+	}
+	need := minQuorum
+	if c.singleQuorum {
+		need = 1
+	}
+	if len(answers) < need {
+		first := "none"
+		if len(abstained) > 0 {
+			first = abstained[0]
+		}
+		return nil, fmt.Errorf("%d of %d endpoints answered %s, %d needed (first abstention: %s)",
+			len(answers), len(urls), method, need, first)
+	}
+	if len(abstained) > 0 {
+		c.log.Debugf("NEAR RPC quorum %s: %d endpoints abstained (first: %s)", method, len(abstained), abstained[0])
+	}
+	return answers, nil
 }
 
 // BlockUnservedEverywhere reports whether every configured endpoint fails to

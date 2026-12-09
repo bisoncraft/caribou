@@ -81,7 +81,7 @@ func (s *AppServer) apiRheaDismissOp(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, errors.New("missing operation ID"))
 		return
 	}
-	op, err := s.core.RheaDismissOp(form.ID)
+	op, err := s.core.RheaDismissOp(r.Context(), form.ID)
 	if err != nil {
 		s.writeAPIError(w, err)
 		return

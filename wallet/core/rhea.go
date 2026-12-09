@@ -33,6 +33,7 @@ import (
 	"github.com/bisoncraft/caribou/util/encode"
 	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 	"github.com/bisoncraft/caribou/wallet/db"
+	"github.com/bisoncraft/caribou/wallet/intents"
 	"github.com/bisoncraft/caribou/wallet/rhea"
 )
 
@@ -95,14 +96,17 @@ type RheaTestConfig struct {
 // rheaChain is the NEAR access the engine needs.
 type rheaChain interface {
 	rhea.Viewer
-	// CallFunctionAll runs a view on every configured endpoint at a named
-	// block; any endpoint failing to answer fails the call.
-	CallFunctionAll(ctx context.Context, contractID, method string, args []byte, blockHash string) ([]*rhea.ViewResult, error)
+	// CallFunctionQuorum runs a view at a named block on every configured
+	// endpoint and returns the answering endpoints' results; fewer than two
+	// answering endpoints fail the call (see nearrpc.Client.CallQuorum).
+	// The caller requires every result to agree.
+	CallFunctionQuorum(ctx context.Context, contractID, method string, args []byte, blockHash string) ([]*rhea.ViewResult, error)
 	FinalBlock(ctx context.Context) (*nearrpc.BlockHeader, error)
 	BlockByHash(ctx context.Context, blockHash string) (*nearrpc.BlockHeader, error)
-	// BlockByHashAll reads a block header from every configured endpoint;
-	// any endpoint failing to answer fails the call.
-	BlockByHashAll(ctx context.Context, blockHash string) ([]*nearrpc.BlockHeader, error)
+	// BlockByHashQuorum reads a block header from every configured
+	// endpoint and returns the answering endpoints' headers, under the same
+	// quorum as CallFunctionQuorum.
+	BlockByHashQuorum(ctx context.Context, blockHash string) ([]*nearrpc.BlockHeader, error)
 	ViewAccount(ctx context.Context, accountID, blockHash string) (*nearrpc.AccountView, error)
 	TxStatus(ctx context.Context, txHash, senderID, waitUntil string) (json.RawMessage, error)
 }
@@ -121,15 +125,15 @@ func (c nearRheaChain) CallFunction(ctx context.Context, contractID, method stri
 	return &rhea.ViewResult{Result: res.Result, BlockHeight: res.BlockHeight, BlockHash: res.BlockHash}, nil
 }
 
-// CallFunctionAll satisfies rheaChain.
-func (c nearRheaChain) CallFunctionAll(ctx context.Context, contractID, method string, args []byte, blockHash string) ([]*rhea.ViewResult, error) {
-	res, err := c.ViewClient.CallFunctionAll(ctx, contractID, method, args, blockHash)
+// CallFunctionQuorum satisfies rheaChain.
+func (c nearRheaChain) CallFunctionQuorum(ctx context.Context, contractID, method string, args []byte, blockHash string) ([]*rhea.ViewResult, error) {
+	res, err := c.ViewClient.CallFunctionQuorum(ctx, contractID, method, args, blockHash)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]*rhea.ViewResult, len(res))
 	for i, r := range res {
-		out[i] = &rhea.ViewResult{Result: r.Result, BlockHeight: r.BlockHeight, BlockHash: r.BlockHash}
+		out[i] = &rhea.ViewResult{Result: r.Result, BlockHeight: r.BlockHeight, BlockHash: r.BlockHash, Endpoint: r.Endpoint}
 	}
 	return out, nil
 }
@@ -223,6 +227,9 @@ type rheaEngine struct {
 	// submitting holds the operations with a relayer submission in flight
 	// (claimSubmit).
 	submitting map[string]bool
+
+	heightMtx sync.Mutex
+	heights   map[string]uint64 // block hash -> height (blockHeight)
 }
 
 func newRheaEngine(log util.Logger, dep *rhea.Deployment, chain rheaChain, history rheaHistory, store db.DB, identities func() []rheaIdentity) *rheaEngine {
@@ -1437,22 +1444,45 @@ func (c *Core) RheaOps() ([]*RheaOp, error) {
 
 // RheaDismissOp dismisses an unresolved lending operation whose evidence is
 // final (RheaOp.EvidenceFinal): a supply whose delivery is unresolved, a
-// withdrawal or sweep whose nonce was consumed by an exec that could not be
-// attributed, a sweep whose exec evidence is contradictory, or a withdrawal
-// or sweep leg refund that could not be attributed. A creation supply can
-// be dismissed only once it can no longer create the account. Dismissal
-// moves no funds and changes no amounts; the operation stops polling, leaves
-// the active set, releases any guard it held, and keeps its history with a
-// dismissal note. Dismissing a dismissed operation returns it unchanged.
-func (c *Core) RheaDismissOp(id string) (*RheaOp, error) {
+// sweep whose exec evidence is contradictory, or a withdrawal or sweep leg
+// refund that could not be attributed. A creation supply can be dismissed
+// only once it can no longer create the account: with a no-account proof,
+// or once a quorum of endpoints reports the account manager binding the
+// identity to the MCA its delivery named (read at a final block, outside
+// the operation lock). Dismissing moves no funds and changes no amounts or
+// accounting: the operation's ledger events stay as attributed (see
+// strandedLedger).
+// The operation stops polling, leaves the active set, releases any guard
+// it held, and keeps its history; the dismissal note repeats its last
+// notes. Dismissing a dismissed operation returns it unchanged.
+func (c *Core) RheaDismissOp(ctx context.Context, id string) (*RheaOp, error) {
 	eng, err := c.rheaEngine()
 	if err != nil {
 		return nil, err
 	}
-	return eng.dismissOp(id)
+	return eng.dismissOp(ctx, id)
 }
 
-func (e *rheaEngine) dismissOp(id string) (*RheaOp, error) {
+// dismissible checks that an operation can be dismissed. It reports whether
+// the operation is a creation supply that needs a corroborated binding of
+// its MCA first. The caller holds opMtx.
+func dismissible(op *RheaOp) (needBinding bool, err error) {
+	if !db.RheaUnresolvedStates[op.State] || op.Terminal() {
+		return false, fmt.Errorf("operation %s is %s, which cannot be dismissed", op.ID, op.State)
+	}
+	if !op.EvidenceFinal {
+		return false, fmt.Errorf("operation %s cannot be dismissed until its evidence is final", op.ID)
+	}
+	if op.Kind == db.RheaOpSupply && op.Creation && op.NoAccountProof == nil {
+		if op.MCA == "" {
+			return false, fmt.Errorf("operation %s may still create the lending account and cannot be dismissed", op.ID)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func (e *rheaEngine) dismissOp(ctx context.Context, id string) (*RheaOp, error) {
 	e.opMtx.Lock()
 	op, err := e.db.RheaOp(id)
 	if err != nil {
@@ -1463,31 +1493,70 @@ func (e *rheaEngine) dismissOp(id string) (*RheaOp, error) {
 		e.opMtx.Unlock()
 		return op, nil
 	}
-	if !db.RheaUnresolvedStates[op.State] || op.Terminal() {
-		e.opMtx.Unlock()
-		return nil, fmt.Errorf("operation %s is %s, which cannot be dismissed", id, op.State)
+	needBinding, err := dismissible(op)
+	e.opMtx.Unlock()
+	if err != nil {
+		return nil, err
 	}
-	if !op.EvidenceFinal {
-		e.opMtx.Unlock()
-		return nil, fmt.Errorf("operation %s cannot be dismissed until its evidence is final", id)
+	var binding *db.RheaBindingProof
+	if needBinding {
+		// Network reads never run under opMtx. The operation is reloaded
+		// and rechecked below.
+		if binding, err = e.corroborateBinding(ctx, op.Identity, op.MCA); err != nil {
+			return nil, fmt.Errorf("operation %s may still create the lending account and cannot be dismissed: %w", id, err)
+		}
 	}
-	if op.Kind == db.RheaOpSupply && op.Creation && op.NoAccountProof == nil {
-		e.opMtx.Unlock()
-		return nil, fmt.Errorf("operation %s may still create the lending account and cannot be dismissed", id)
+
+	e.opMtx.Lock()
+	defer e.opMtx.Unlock()
+	if op, err = e.db.RheaOp(id); err != nil {
+		return nil, err
 	}
-	op.Dismissal = &db.RheaDismissal{
-		At:   e.now(),
-		Note: fmt.Sprintf("dismissed in %s on final evidence; no funds moved", op.State),
+	if op.Dismissal != nil {
+		return op, nil
 	}
+	recheck, err := dismissible(op)
+	if err != nil {
+		return nil, err
+	}
+	if recheck != needBinding || (binding != nil && op.MCA != binding.MCA) {
+		return nil, fmt.Errorf("operation %s changed while its dismissal was checked; try again", id)
+	}
+	d := &db.RheaDismissal{At: e.now(), Binding: binding}
+	var effect string
+	if op.State == intents.StatusRefunded {
+		effect = "1Click reported a refund that could not be attributed to the account, so no STRANDED funds are recorded for it; " +
+			"any of it in the account's plain balance is recovered by sweeping the whole balance."
+	}
+	if binding != nil {
+		effect = strings.TrimSpace(fmt.Sprintf("%s The account manager binds the identity to %s at final block %d, so this supply can no longer create an account.",
+			effect, binding.MCA, binding.BlockHeight))
+	}
+	d.Note = dismissalNote(op, effect)
+	op.Dismissal = d
 	if err := e.db.StoreRheaOp(op); err != nil {
-		e.opMtx.Unlock()
+		op.Dismissal = nil
 		return nil, fmt.Errorf("error storing the dismissal: %w", err)
 	}
-	e.opMtx.Unlock()
+	// Under opMtx, then attrMtx (the engine's lock order): a pass that
+	// finishes later reloads the operation and schedules nothing for it.
 	e.clearAttributionBackoff(id)
 	e.clearResubmitInterval(id)
-	e.log.Infof("Operation %s dismissed in %s: %s", id, op.State, op.Notes)
-	e.notify(newRheaOpNote(op, "Operation dismissed",
-		fmt.Sprintf("Lending operation %s was dismissed. No funds were moved.", id), db.Data))
+	e.log.Infof("Operation %s dismissed in %s: %s", id, op.State, d.Note)
+	e.notify(newRheaOpNote(op, "Operation dismissed", fmt.Sprintf("Lending operation %s was dismissed. %s", id, d.Note), db.Data))
 	return op, nil
+}
+
+// dismissalNote is the note of a dismissal: what was dismissed, that
+// dismissing moved no funds, the operation's last notes (where its tokens
+// went, or that they came back), and what the dismissal changed (effect).
+func dismissalNote(op *RheaOp, effect string) string {
+	parts := []string{fmt.Sprintf("Dismissed in %s on final evidence. Dismissing moved no funds.", op.State)}
+	if n := strings.TrimSpace(op.Notes); n != "" {
+		parts = append(parts, fmt.Sprintf("Last evidence: %s.", strings.TrimSuffix(n, ".")))
+	}
+	if effect != "" {
+		parts = append(parts, effect)
+	}
+	return strings.Join(parts, " ")
 }

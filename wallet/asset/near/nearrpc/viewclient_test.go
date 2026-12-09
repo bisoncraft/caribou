@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -236,50 +237,112 @@ func TestViewClientTxStatusArchivalFallback(t *testing.T) {
 	}
 }
 
-func TestViewClientCallFunctionAll(t *testing.T) {
+func TestViewClientBlockByHashArchivalFallback(t *testing.T) {
+	cause := func(name string) *Error {
+		return &Error{Code: -32000, Name: "HANDLER_ERROR", Message: "Server error", Cause: &ErrorCause{Name: name}}
+	}
+	header := map[string]any{"header": map[string]any{"height": 7, "hash": "OLD", "prev_hash": "PREV", "timestamp": 1_000}}
+	regular, archival := newFakeRPCServer(t), newFakeRPCServer(t)
+	var regularErr *Error
+	regular.handle("block", func(json.RawMessage) (any, *Error) {
+		if regularErr != nil {
+			return nil, regularErr
+		}
+		return header, nil
+	})
+	archival.handle("block", func(json.RawMessage) (any, *Error) { return header, nil })
+	c := newTestViewClient(t, regular, archival)
+	ctx := context.Background()
+	for i, name := range []string{"UNKNOWN_BLOCK", "GARBAGE_COLLECTED_BLOCK"} {
+		regularErr = cause(name)
+		if h, err := c.BlockByHash(ctx, "OLD"); err != nil || h.Height != 7 || archival.callCount("block") != i+1 {
+			t.Fatalf("%s: %+v, %v", name, h, err)
+		}
+	}
+	// Another error is not retried on the archival endpoints.
+	regularErr = cause("INTERNAL_ERROR")
+	if _, err := c.BlockByHash(ctx, "OLD"); err == nil || archival.callCount("block") != 2 {
+		t.Fatalf("other error: %v", err)
+	}
+	// The archival answer is checked against the requested hash too.
+	regularErr = cause("UNKNOWN_BLOCK")
+	if _, err := c.BlockByHash(ctx, "NEW"); err == nil {
+		t.Fatalf("mismatched archival header accepted")
+	}
+	regularErr = nil
+	if _, err := c.BlockByHash(ctx, "OLD"); err != nil || archival.callCount("block") != 3 {
+		t.Fatalf("served block: %v", err)
+	}
+}
+
+func TestViewClientCallFunctionQuorum(t *testing.T) {
 	answer := func(result string, hash string) func(json.RawMessage) (any, *Error) {
 		return func(json.RawMessage) (any, *Error) {
 			return map[string]any{"result": byteArray(result), "block_height": 7, "block_hash": hash}, nil
 		}
 	}
-	a, b := newFakeRPCServer(t), newFakeRPCServer(t)
-	a.handle("query", answer("null", "HASH7"))
-	b.handle("query", answer("null", "HASH7"))
-	c, err := NewViewClient(&ViewClientConfig{Net: util.Simnet, Endpoints: []string{a.srv.URL, b.srv.URL}}, testLogger)
+	a, b, d := newFakeRPCServer(t), newFakeRPCServer(t), newFakeRPCServer(t)
+	for _, srv := range []*fakeRPCServer{a, b, d} {
+		srv.handle("query", answer("null", "HASH7"))
+	}
+	c, err := NewViewClient(&ViewClientConfig{Net: util.Testnet, Endpoints: []string{a.srv.URL, b.srv.URL, d.srv.URL}}, testLogger)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	res, err := c.CallFunctionAll(ctx, "multica.near", "get_mca_by_wallet", []byte(`{}`), "HASH7")
-	if err != nil || len(res) != 2 || string(res[0].Result) != "null" || string(res[1].Result) != "null" {
-		t.Fatalf("CallFunctionAll = %+v, %v", res, err)
+	res, err := c.CallFunctionQuorum(ctx, "multica.near", "get_mca_by_wallet", []byte(`{}`), "HASH7")
+	if err != nil || len(res) != 3 || string(res[0].Result) != "null" || res[0].Endpoint != a.srv.URL || res[2].Endpoint != d.srv.URL {
+		t.Fatalf("CallFunctionQuorum = %+v, %v", res, err)
 	}
-	if a.callCount("query") != 1 || b.callCount("query") != 1 {
+	if a.callCount("query") != 1 || b.callCount("query") != 1 || d.callCount("query") != 1 {
 		t.Fatalf("not every endpoint asked")
 	}
-	if _, err := c.CallFunctionAll(ctx, "multica.near", "get_mca_by_wallet", nil, ""); err == nil {
+	if _, err := c.CallFunctionQuorum(ctx, "multica.near", "get_mca_by_wallet", nil, ""); err == nil {
 		t.Fatalf("finality read accepted")
 	}
-	// One endpoint failing, erroring, or answering for another block fails
-	// the whole call.
-	b.setHTTPErr(true)
-	if _, err := c.CallFunctionAll(ctx, "multica.near", "get_mca_by_wallet", nil, "HASH7"); err == nil {
-		t.Fatalf("unreachable endpoint ignored")
-	}
-	b.setHTTPErr(false)
+	// An endpoint that does not know the block abstains; two answers are
+	// a quorum.
 	b.handle("query", func(json.RawMessage) (any, *Error) {
 		return nil, &Error{Code: -32000, Message: "Server error", Cause: &ErrorCause{Name: "UNKNOWN_BLOCK"}}
 	})
-	if _, err := c.CallFunctionAll(ctx, "multica.near", "get_mca_by_wallet", nil, "HASH7"); err == nil {
-		t.Fatalf("erroring endpoint ignored")
+	if res, err := c.CallFunctionQuorum(ctx, "multica.near", "get_mca_by_wallet", nil, "HASH7"); err != nil ||
+		len(res) != 2 || res[0].Endpoint != a.srv.URL || res[1].Endpoint != d.srv.URL {
+		t.Fatalf("abstaining endpoint: %+v, %v", res, err)
+	}
+	// A second abstention leaves one answer, short of the quorum.
+	d.setHTTPErr(true)
+	if _, err := c.CallFunctionQuorum(ctx, "multica.near", "get_mca_by_wallet", nil, "HASH7"); err == nil ||
+		!strings.Contains(err.Error(), "1 of 3 endpoints answered") {
+		t.Fatalf("one answer accepted: %v", err)
+	}
+	d.setHTTPErr(false)
+	// Any other JSON-RPC error, an answer for another block, and answers
+	// at different heights fail the call rather than abstaining.
+	b.handle("query", func(json.RawMessage) (any, *Error) {
+		return nil, &Error{Code: -32000, Message: "Server error", Cause: &ErrorCause{Name: "UNKNOWN_ACCOUNT"}}
+	})
+	if _, err := c.CallFunctionQuorum(ctx, "multica.near", "get_mca_by_wallet", nil, "HASH7"); err == nil {
+		t.Fatalf("erroring endpoint abstained")
+	}
+	b.handle("query", func(json.RawMessage) (any, *Error) {
+		return map[string]any{"result": byteArray("null"), "block_height": 8, "block_hash": "HASH7"}, nil
+	})
+	if _, err := c.CallFunctionQuorum(ctx, "multica.near", "get_mca_by_wallet", nil, "HASH7"); err == nil {
+		t.Fatalf("height disagreement ignored")
 	}
 	b.handle("query", answer("null", "HASH6"))
-	if _, err := c.CallFunctionAll(ctx, "multica.near", "get_mca_by_wallet", nil, "HASH7"); err == nil {
+	if _, err := c.CallFunctionQuorum(ctx, "multica.near", "get_mca_by_wallet", nil, "HASH7"); err == nil {
 		t.Fatalf("other-block answer ignored")
+	}
+	// A disagreeing answer is returned for the caller to reject.
+	b.handle("query", answer(`"rhea000001.multica.near"`, "HASH7"))
+	res, err = c.CallFunctionQuorum(ctx, "multica.near", "get_mca_by_wallet", nil, "HASH7")
+	if err != nil || len(res) != 3 || string(res[1].Result) != `"rhea000001.multica.near"` {
+		t.Fatalf("disagreeing answer: %+v, %v", res, err)
 	}
 }
 
-func TestViewClientBlockByHashAll(t *testing.T) {
+func TestViewClientBlockByHashQuorum(t *testing.T) {
 	header := func(hash string, ts uint64) func(json.RawMessage) (any, *Error) {
 		return func(json.RawMessage) (any, *Error) {
 			return map[string]any{"header": map[string]any{"height": 7, "hash": hash, "prev_hash": "PREV", "timestamp": ts}}, nil
@@ -288,27 +351,47 @@ func TestViewClientBlockByHashAll(t *testing.T) {
 	a, b := newFakeRPCServer(t), newFakeRPCServer(t)
 	a.handle("block", header("HASH7", 1_000))
 	b.handle("block", header("HASH7", 2_000))
-	c, err := NewViewClient(&ViewClientConfig{Net: util.Simnet, Endpoints: []string{a.srv.URL, b.srv.URL}}, testLogger)
+	c, err := NewViewClient(&ViewClientConfig{Net: util.Testnet, Endpoints: []string{a.srv.URL, b.srv.URL}}, testLogger)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	hs, err := c.BlockByHashAll(ctx, "HASH7")
-	if err != nil || len(hs) != 2 || !hs[0].Timestamp.Equal(time.Unix(0, 1_000)) || !hs[1].Timestamp.Equal(time.Unix(0, 2_000)) {
-		t.Fatalf("BlockByHashAll = %+v, %v", hs, err)
+	hs, err := c.BlockByHashQuorum(ctx, "HASH7")
+	if err != nil || len(hs) != 2 || !hs[0].Timestamp.Equal(time.Unix(0, 1_000)) || !hs[1].Timestamp.Equal(time.Unix(0, 2_000)) ||
+		hs[1].Endpoint != b.srv.URL {
+		t.Fatalf("BlockByHashQuorum = %+v, %v", hs, err)
 	}
 	if a.callCount("block") != 1 || b.callCount("block") != 1 {
 		t.Fatalf("not every endpoint asked")
 	}
-	if _, err := c.BlockByHashAll(ctx, ""); err == nil {
+	if _, err := c.BlockByHashQuorum(ctx, ""); err == nil {
 		t.Fatalf("unnamed block accepted")
 	}
 	b.handle("block", header("HASH6", 2_000))
-	if _, err := c.BlockByHashAll(ctx, "HASH7"); err == nil {
+	if _, err := c.BlockByHashQuorum(ctx, "HASH7"); err == nil {
 		t.Fatalf("other-block answer ignored")
 	}
+	// With two endpoints configured, both must answer.
 	b.setHTTPErr(true)
-	if _, err := c.BlockByHashAll(ctx, "HASH7"); err == nil {
-		t.Fatalf("unreachable endpoint ignored")
+	if _, err := c.BlockByHashQuorum(ctx, "HASH7"); err == nil {
+		t.Fatalf("one of two endpoints accepted")
+	}
+}
+
+// TestViewClientSimnetQuorum allows the simnet harness's single node to
+// corroborate alone, and no other network.
+func TestViewClientSimnetQuorum(t *testing.T) {
+	a := newFakeRPCServer(t)
+	a.handle("block", func(json.RawMessage) (any, *Error) {
+		return map[string]any{"header": map[string]any{"height": 7, "hash": "HASH7", "prev_hash": "PREV", "timestamp": 1_000}}, nil
+	})
+	for net, ok := range map[util.Network]bool{util.Simnet: true, util.Testnet: false, util.Mainnet: false} {
+		c, err := NewViewClient(&ViewClientConfig{Net: net, Endpoints: []string{a.srv.URL}, ArchivalEndpoints: []string{a.srv.URL}}, testLogger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.BlockByHashQuorum(context.Background(), "HASH7"); (err == nil) != ok {
+			t.Errorf("%s single-endpoint quorum: %v", net, err)
+		}
 	}
 }

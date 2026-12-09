@@ -359,6 +359,9 @@ type synthReceipt struct {
 	args     []byte
 	result   string
 	transfer string
+	// block is the hash of the block holding the receipt ("b" when
+	// empty).
+	block string
 }
 
 func eventLog(standard, event string, data map[string]any) string {
@@ -423,7 +426,11 @@ func (f *fakeRheaChain) synthTx(hash, signer, receiver, method string, args []by
 		for _, l := range r.logs {
 			logs = append(logs, l)
 		}
-		outcomes = append(outcomes, map[string]any{"id": r.id, "block_hash": "b", "outcome": map[string]any{
+		block := r.block
+		if block == "" {
+			block = "b"
+		}
+		outcomes = append(outcomes, map[string]any{"id": r.id, "block_hash": block, "outcome": map[string]any{
 			"executor_id": r.receiver, "logs": logs, "receipt_ids": append([]any{}, children[r.id]...), "status": status,
 		}})
 	}
@@ -890,20 +897,11 @@ func TestRheaFeeCap(t *testing.T) {
 }
 
 // TestRheaWithdrawDrawnFromAccount ends a withdrawal whose Burrow withdraw
-// moved less than was sent in its own terminal state, and settles exactly
-// the amount drawn against the STRANDED records, oldest first, taking part
-// of a record when the draw ends inside it.
+// moved less than was sent in its own terminal state, recording the draw
+// on the plain balance as a summary (TestRheaLedgerWithdrawExec covers
+// the ledger).
 func TestRheaWithdrawDrawnFromAccount(t *testing.T) {
 	r, op := submittedWithdraw(t)
-	now := time.Now()
-	for i, rec := range []struct{ id, amount string }{{"old", "300000"}, {"mid", "400000"}, {"new", "100000"}} {
-		if err := r.rig.db.StoreRheaOp(&RheaOp{
-			ID: rec.id, Kind: db.RheaOpSupply, State: db.RheaStateStranded, MCA: rheaTestMCA, TokenID: usdcTokenForTest,
-			Stranded: rec.amount, CreatedAt: now.Add(time.Duration(i-10) * time.Hour),
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
 	batchReports(r, "exectx")
 	r.chain.execTree("exectx", execArgs(t, op.Relayer.SignedRequest), true,
 		withdrawSteps{fee: "4750", withdrawn: "500000", sent: "1000000"})
@@ -913,34 +911,10 @@ func TestRheaWithdrawDrawnFromAccount(t *testing.T) {
 	if got.State != db.RheaStateDelivering || got.DrawnFromAccount != "500000" {
 		t.Fatalf("drawn: %s %q (%s)", got.State, got.DrawnFromAccount, got.Notes)
 	}
-	want := []db.RheaDraw{{OpID: "old", Amount: "300000"}, {OpID: "mid", Amount: "200000"}}
-	if len(got.Draws) != len(want) || got.Draws[0] != want[0] || got.Draws[1] != want[1] || len(got.Covers) != 0 {
-		t.Fatalf("draws %+v covers %v", got.Draws, got.Covers)
-	}
-	all, _ := r.rig.db.RheaOps()
-	if v, ids := attributedStranded(all, rheaTestMCA, usdcTokenForTest); v.String() != "300000" || len(ids) != 2 {
-		t.Fatalf("attributed %s %v after the draw", v, ids)
-	}
 	r.mock.setStatus(supplyDepositAddr, intents.StatusSuccess, "exectx")
 	r.eng.pollOps(tCtx)
 	if got = r.op(t, op.ID); got.State != db.RheaStateWithdrawnFromAccount || got.Active() {
 		t.Fatalf("leg success after a draw: %s (%s)", got.State, got.Notes)
-	}
-
-	// Part of a single record.
-	r, op = submittedWithdraw(t)
-	if err := r.rig.db.StoreRheaOp(&RheaOp{ID: "old", Kind: db.RheaOpSupply, State: db.RheaStateStranded, MCA: rheaTestMCA,
-		TokenID: usdcTokenForTest, Stranded: "1000000", CreatedAt: time.Now().Add(-time.Hour)}); err != nil {
-		t.Fatal(err)
-	}
-	batchReports(r, "exectx")
-	r.chain.execTree("exectx", execArgs(t, op.Relayer.SignedRequest), true,
-		withdrawSteps{fee: "4750", withdrawn: "500000", sent: "1000000"})
-	r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing)
-	r.eng.pollOps(tCtx)
-	all, _ = r.rig.db.RheaOps()
-	if v, _ := attributedStranded(all, rheaTestMCA, usdcTokenForTest); v.String() != "500000" {
-		t.Fatalf("500000 drawn from 1000000 stranded, %s still attributed", v)
 	}
 
 	// A full withdrawal still ends WITHDRAWN and draws nothing.
@@ -950,58 +924,8 @@ func TestRheaWithdrawDrawnFromAccount(t *testing.T) {
 	r.mock.setStatus(supplyDepositAddr, intents.StatusSuccess, "exectx")
 	r.eng.pollOps(tCtx)
 	r.eng.pollOps(tCtx)
-	if got = r.op(t, op.ID); got.State != db.RheaStateWithdrawn || got.DrawnFromAccount != "" || len(got.Draws) != 0 {
-		t.Fatalf("full withdrawal: %s drawn %q draws %v", got.State, got.DrawnFromAccount, got.Draws)
-	}
-}
-
-// TestRheaStrandedDraws reduces the attributed records exactly across
-// repeated partial draws, ignores the part of a draw past the attributed
-// records, and lets a moved sweep settle whatever a record has left.
-func TestRheaStrandedDraws(t *testing.T) {
-	now := time.Now()
-	ops := []*RheaOp{
-		{ID: "a", Kind: db.RheaOpSupply, MCA: rheaTestMCA, TokenID: usdcTokenForTest, Stranded: "1000000", CreatedAt: now.Add(-2 * time.Hour)},
-		{ID: "b", Kind: db.RheaOpSupply, MCA: rheaTestMCA, TokenID: usdcTokenForTest, Stranded: "400000", CreatedAt: now.Add(-time.Hour)},
-		{ID: "other", Kind: db.RheaOpSupply, MCA: rheaTestMCA, TokenID: "other.token", Stranded: "5", CreatedAt: now.Add(-3 * time.Hour)},
-	}
-	attributed := func() string {
-		v, _ := attributedStranded(ops, rheaTestMCA, usdcTokenForTest)
-		return v.String()
-	}
-	draw := func(id, amount string) []db.RheaDraw {
-		t.Helper()
-		w := &RheaOp{ID: id, Kind: db.RheaOpWithdraw, MCA: rheaTestMCA, TokenID: usdcTokenForTest, DrawnFromAccount: amount}
-		d, _ := parseTokenAmount(amount)
-		w.Draws = strandedDraws(ops, w, d)
-		ops = append(ops, w)
-		return w.Draws
-	}
-	if d := draw("w1", "300000"); len(d) != 1 || d[0] != (db.RheaDraw{OpID: "a", Amount: "300000"}) {
-		t.Fatalf("first draw %+v", d)
-	}
-	if got := attributed(); got != "1100000" {
-		t.Fatalf("after 300000: %s", got)
-	}
-	if d := draw("w2", "800000"); len(d) != 2 || d[0] != (db.RheaDraw{OpID: "a", Amount: "700000"}) || d[1] != (db.RheaDraw{OpID: "b", Amount: "100000"}) {
-		t.Fatalf("second draw %+v", d)
-	}
-	if got := attributed(); got != "300000" {
-		t.Fatalf("after 1100000: %s", got)
-	}
-	// Past the attributed records the rest is recovered balance.
-	if d := draw("w3", "500000"); len(d) != 1 || d[0] != (db.RheaDraw{OpID: "b", Amount: "300000"}) {
-		t.Fatalf("third draw %+v", d)
-	}
-	if got := attributed(); got != "0" {
-		t.Fatalf("after exhausting the records: %s", got)
-	}
-	// A moved sweep covering a partly drawn record settles its remainder.
-	ops = ops[:3]
-	draw("w1", "300000")
-	ops = append(ops, &RheaOp{ID: "s", Kind: db.RheaOpSweep, Supplied: "700000", Covers: []string{"a"}})
-	if got := attributed(); got != "400000" {
-		t.Fatalf("after a sweep covering a: %s", got)
+	if got = r.op(t, op.ID); got.State != db.RheaStateWithdrawn || got.DrawnFromAccount != "" {
+		t.Fatalf("full withdrawal: %s drawn %q", got.State, got.DrawnFromAccount)
 	}
 }
 

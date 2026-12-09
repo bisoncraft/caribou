@@ -19,6 +19,8 @@ type ViewResult struct {
 	Result      []byte
 	BlockHeight uint64
 	BlockHash   string
+	// Endpoint is the answering RPC endpoint, set on quorum reads only.
+	Endpoint string
 }
 
 // Viewer runs contract view calls. blockHash names the block to read at;

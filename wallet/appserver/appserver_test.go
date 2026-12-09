@@ -384,7 +384,7 @@ func (c *TCore) RheaOps() ([]*core.RheaOp, error) {
 	return c.rheaOps, c.rheaErr
 }
 
-func (c *TCore) RheaDismissOp(id string) (*core.RheaOp, error) {
+func (c *TCore) RheaDismissOp(_ context.Context, id string) (*core.RheaOp, error) {
 	c.rheaDismissed = append(c.rheaDismissed, id)
 	if c.rheaErr != nil {
 		return nil, c.rheaErr

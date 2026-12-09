@@ -35,14 +35,20 @@ const relayerResponseLimit = 1 << 22 // 4 MiB
 const ErrorTextLimit = 512
 
 // ErrorText makes relayer-supplied error text safe to log, persist, and
-// display: invalid UTF-8 is replaced, line breaks and other control
-// characters become spaces, and the text is cut at ErrorTextLimit bytes on
-// a character boundary, marked with an ellipsis.
+// display: invalid UTF-8 is replaced; line breaks, the Unicode line and
+// paragraph separators (U+2028, U+2029) and other control characters
+// become spaces; format characters (category Cf, which includes the bidi
+// embedding, override and isolate controls and the zero-width characters)
+// are removed; and the text is cut at ErrorTextLimit bytes on a character
+// boundary, marked with an ellipsis.
 func ErrorText(s string) string {
 	s = strings.ToValidUTF8(s, "\uFFFD")
 	s = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		switch {
+		case unicode.IsControl(r), r == '\u2028', r == '\u2029':
 			return ' '
+		case unicode.Is(unicode.Cf, r):
+			return -1
 		}
 		return r
 	}, s)

@@ -365,7 +365,17 @@ func TestRheaSweepSupply(t *testing.T) {
 		r.chain.sweepSupplyTree("sweeptx", args, sweepGasFeeNEAR, "1000000", "1000000", true)
 		r.eng.clearAttributionBackoff(op.ID)
 		r.eng.pollOps(tCtx)
-		if got = r.op(t, op.ID); got.State != db.RheaStateSupplied || got.Supplied != "1000000" || got.Active() {
+		got = r.op(t, op.ID)
+		if tt.name == "wrong amount" {
+			// The corrected tree reports another amount for a transfer the
+			// ledger recorded from the final tree: a conflicting duplicate,
+			// refused, and nothing changes.
+			if got.State != db.RheaStateExecuted || len(got.Ledger) != 1 || got.Ledger[0].Amount != "999999" {
+				t.Errorf("%s: conflicting evidence accepted: %s %+v (%s)", tt.name, got.State, got.Ledger, got.Notes)
+			}
+			continue
+		}
+		if got.State != db.RheaStateSupplied || got.Supplied != "1000000" || got.Active() {
 			t.Errorf("%s: corrected evidence: %+v (%s)", tt.name, got, got.Notes)
 		}
 	}
@@ -410,66 +420,6 @@ func TestRheaSweepRefusals(t *testing.T) {
 		if _, err := r.rig.core.RheaSweepPreview(tCtx, token, tt.dest, tt.amount); err == nil || !strings.Contains(err.Error(), tt.errStr) {
 			t.Errorf("%s: %v", tt.name, err)
 		}
-	}
-}
-
-// TestRheaSweepCovers separates attributed STRANDED funds from recovered
-// balance, and settles the attributed records once a sweep moves them.
-func TestRheaSweepCovers(t *testing.T) {
-	r := newSweepRig(t)
-	c := r.rig.core
-	if err := r.rig.db.StoreRheaOp(&db.RheaOp{ID: "w1", Kind: db.RheaOpWithdraw, State: db.RheaStateStranded, MCA: rheaTestMCA,
-		TokenID: usdcTokenForTest, Stranded: "400000", Relayer: &db.RheaRelayerLeg{}, Leg: &db.RheaLeg{}, CreatedAt: time.Now()}); err != nil {
-		t.Fatal(err)
-	}
-	pv, err := c.RheaSweepPreview(tCtx, usdcTokenForTest, nil, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pv.Attributed != "400000" || pv.Recovered != "600000" {
-		t.Fatalf("preview %+v", pv)
-	}
-	// A sweep of less than the attributed funds settles no record.
-	op, err := c.RheaSweepExecute(tPW, usdcTokenForTest, nil, "300000", 0, sweepGasFeeNEAR)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(op.Covers) != 0 {
-		t.Fatalf("partial sweep covers %v", op.Covers)
-	}
-	batchReports(r, "sweep1")
-	r.chain.sweepSupplyTree("sweep1", execArgs(t, op.Relayer.SignedRequest), sweepGasFeeNEAR, "300000", "300000", true)
-	r.eng.pollOps(tCtx)
-	if got := r.op(t, op.ID); got.State != db.RheaStateSupplied {
-		t.Fatalf("first sweep: %+v (%s)", got, got.Notes)
-	}
-
-	// A sweep of everything covers the record; once it moved the tokens,
-	// the record no longer counts as attributed funds in the account.
-	r.setPlainBalance("700000")
-	r.chain.setView(rheaTestMCA, "get_nonce", `{}`, `"91"`)
-	acct, _ := r.rig.db.RheaAccount(rhea.Mainnet.AccountManager, 1, string(r.id))
-	acct.VerifiedBelow = 91
-	_ = r.rig.db.StoreRheaAccount(acct)
-	op, err = c.RheaSweepExecute(tPW, usdcTokenForTest, nil, "", 0, sweepGasFeeNEAR)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(op.Covers) != 1 || op.Covers[0] != "w1" {
-		t.Fatalf("full sweep covers %v", op.Covers)
-	}
-	r.sub.mtx.Lock()
-	r.sub.batches["batch2"] = []*rhea.BatchRequest{{BatchID: "batch2", BatchStatus: rhea.BatchComplete, Result: &rhea.RequestResult{TxHash: "sweep2"}}}
-	r.sub.mtx.Unlock()
-	r.chain.sweepSupplyTree("sweep2", execArgs(t, op.Relayer.SignedRequest), sweepGasFeeNEAR, "700000", "500000", true)
-	r.eng.pollOps(tCtx)
-	if got := r.op(t, op.ID); got.State != db.RheaStatePartial || got.Stranded != "200000" {
-		t.Fatalf("second sweep: %+v (%s)", got, got.Notes)
-	}
-	ops, _ := r.rig.db.RheaOps()
-	attributed, ids := attributedStranded(ops, rheaTestMCA, usdcTokenForTest)
-	if attributed.String() != "200000" || len(ids) != 1 || ids[0] != op.ID {
-		t.Fatalf("attributed after the sweep: %s %v", attributed, ids)
 	}
 }
 

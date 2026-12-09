@@ -127,13 +127,6 @@ var RheaPendingBusinessStates = map[string]bool{
 	RheaStateSubmitUnknown: true,
 }
 
-// RheaDraw is the part of another operation's STRANDED record that a
-// withdrawal's draw on the MCA's plain balance used up, in token base units.
-type RheaDraw struct {
-	OpID   string `json:"opID"`
-	Amount string `json:"amount"`
-}
-
 // RheaLeg is an operation's 1Click leg. Amounts are the quote's base-unit
 // strings for the leg's assets.
 type RheaLeg struct {
@@ -159,6 +152,14 @@ type RheaLeg struct {
 	Status        string   `json:"status,omitempty"`
 	RefundReason  string   `json:"refundReason,omitempty"`
 	NearTxHashes  []string `json:"nearTxHashes,omitempty"`
+	// SawNearHashes records that 1Click listed NEAR transactions for a
+	// supply leg at some point. It is set before a later status can replace
+	// the list, and never cleared. A FAILED status, or a REFUNDED one with
+	// an empty list, after that goes through receipt attribution instead of
+	// ending the operation; the earlier list is never reused as current
+	// proof, so the operation stays unresolved until the current list
+	// settles it.
+	SawNearHashes bool `json:"sawNearHashes,omitempty"`
 	// IntentHashes is the intent hash list 1Click reported with
 	// NearTxHashes, stored and replaced together with it: a delivery is
 	// attributed only through a verifier withdrawal whose intent hash is on
@@ -218,22 +219,73 @@ type RheaRelayerLeg struct {
 
 // RheaNoAccountProof is the evidence that a creation supply can no longer
 // create its MCA: the transaction carrying its delivery is final and fully
-// reported, it created no MCA, and every configured endpoint reported no
-// MCA for the identity at a final block above every block of that
-// transaction.
+// reported, it created no MCA, and a quorum of RPC endpoints, with none
+// disagreeing, reported no MCA for the identity at a final block above
+// every block of that transaction.
 type RheaNoAccountProof struct {
 	DeliveryTx  string `json:"deliveryTx"`
 	BlockHeight uint64 `json:"blockHeight"`
 	BlockHash   string `json:"blockHash"`
 }
 
-// RheaDismissal records that the user dismissed an unresolved operation. It
-// moves no funds and changes no amounts: the operation keeps its state,
-// amounts, refunds, and notes, and leaves the active set.
+// RheaDismissal records that the user dismissed an unresolved operation.
+// Dismissing moves no funds and changes no accounting: the operation keeps
+// its state, amounts, refunds, notes, and ledger events, and leaves the
+// active set.
 type RheaDismissal struct {
 	At time.Time `json:"at"`
-	// Note says what was dismissed and on what evidence.
+	// Note says what was dismissed, on what evidence, what the operation's
+	// last evidence showed, and what the dismissal changed.
 	Note string `json:"note"`
+	// Binding is set on a creation supply dismissed after its delivery
+	// created the MCA (see RheaBindingProof).
+	Binding *RheaBindingProof `json:"binding,omitempty"`
+}
+
+// RheaBindingProof establishes that a creation supply's MCA exists: a
+// quorum of endpoints, none disagreeing, reported the account manager
+// binding the identity to MCA at a final block. RheaOp.MCA alone is not
+// such proof; it can name the receiver of a transfer that was refunded.
+type RheaBindingProof struct {
+	MCA         string `json:"mca"`
+	BlockHeight uint64 `json:"blockHeight"`
+	BlockHash   string `json:"blockHash"`
+}
+
+// RheaExecMovement is the movement of an operation's token through the
+// MCA's plain balance within its exec's receipt subtree, read from the
+// exec's final NEP-141 transfer events, in token base units.
+type RheaExecMovement struct {
+	// Out is everything of the token leaving the MCA, gross.
+	Out string `json:"out"`
+	// Returned is everything of the token paid into the MCA in the same
+	// subtree, such as the refund of a transfer call the receiver did not
+	// use in full.
+	Returned string `json:"returned"`
+}
+
+// RheaLedgerEvent is one verified NEP-141 transfer of an operation's token
+// into (a credit) or out of (a debit) its MCA's plain balance, read from a
+// final, fully reported receipt tree and placed at the height of the block
+// holding the receipt that logged it. Key identifies the movement (see
+// RheaLedgerKey), so the same transfer seen again, through another
+// transaction list, a reattribution, or another operation, is one event.
+type RheaLedgerEvent struct {
+	Key       string `json:"key"`
+	ReceiptID string `json:"receiptID"`
+	Token     string `json:"token"`
+	Account   string `json:"account"`
+	Credit    bool   `json:"credit"`
+	Amount    string `json:"amount"`
+	BlockHash string `json:"blockHash"`
+	Height    uint64 `json:"height"`
+}
+
+// RheaLedgerKey is a ledger event's identity: the receipt that logged the
+// transfer, the log's position in it, the item's position in the event's
+// data, the token, and the MCA.
+func RheaLedgerKey(receiptID string, logIndex, itemIndex int, token, account string) string {
+	return fmt.Sprintf("%s/%d/%d/%s/%s", receiptID, logIndex, itemIndex, token, account)
 }
 
 // RheaRefund is an amount attributed to a refund and the account it went
@@ -265,19 +317,22 @@ type RheaOp struct {
 	// GasToken is the token a sweep's GasPayment fee is paid in ("near"
 	// for native NEAR); Fee is then in that token's base units.
 	GasToken string `json:"gasToken,omitempty"`
-	// Covers lists the operations whose STRANDED funds a sweep moves: those
-	// recorded in the same MCA and token when the sweep was signed, all of
-	// them within the swept amount. Once the sweep's exec moved its tokens,
-	// the covered records no longer count as funds in the MCA.
-	Covers []string `json:"covers,omitempty"`
+	// ExecMovement is set on a sweep once its exec is attributed from
+	// final receipts. It describes the exec; the ledger applies Ledger, not
+	// this summary.
+	ExecMovement *RheaExecMovement `json:"execMovement,omitempty"`
 	// DrawnFromAccount is set on a withdrawal whose exec sent more than its
 	// Burrow withdrawal moved into the MCA: the token base units taken from
-	// the MCA's plain balance instead.
+	// the MCA's plain balance instead. It describes the exec; the ledger
+	// applies Ledger, not this summary.
 	DrawnFromAccount string `json:"drawnFromAccount,omitempty"`
-	// Draws allocates DrawnFromAccount to the STRANDED records it used up,
-	// oldest first; each drawn amount no longer counts as funds in the MCA.
-	// Any rest of the draw was recovered balance, which no record names.
-	Draws []RheaDraw `json:"draws,omitempty"`
+	// Ledger holds the verified movements of the operation's token
+	// through its MCA's plain balance, one per transfer, from every
+	// attributed phase (a supply's delivery, an exec, a refund payout).
+	// A later phase adds to it and never removes an event. Core derives
+	// the STRANDED records of an MCA and token by replaying the events of
+	// every operation in block order.
+	Ledger []RheaLedgerEvent `json:"ledger,omitempty"`
 
 	// Creation marks a supply that creates the MCA; CreationFee is the
 	// fee previewed for it and MinDelivered the delivery floor the user
@@ -350,12 +405,15 @@ func (op *RheaOp) Active() bool {
 }
 
 // RheaUnresolvedStates are the states an operation can be dismissed from:
-// active states in which the evidence does not settle the outcome.
+// active states in which final evidence can still leave the outcome
+// unsettled. NONCE_CONSUMED_UNATTRIBUTED is not one: an exec at the nonce
+// that is neither the operation's nor a provably different business may be
+// the operation's business re-encoded, so that state never rests on final
+// evidence.
 var RheaUnresolvedStates = map[string]bool{
-	RheaStateDeliveryUnresolved:        true,
-	RheaStateNonceConsumedUnattributed: true,
-	RheaStateExecuted:                  true,
-	intents.StatusRefunded:             true,
+	RheaStateDeliveryUnresolved: true,
+	RheaStateExecuted:           true,
+	intents.StatusRefunded:      true,
 }
 
 // RetireInference makes a locally inferred terminal leg state final,

@@ -412,16 +412,18 @@ func verifyMarketAsset(cat *intents.Catalog, assetID string, m *rhea.Market) err
 	return nil
 }
 
-// corroborateNoMCA requires every configured endpoint to answer null for the
-// identity at the named block before an MCA is created. A disagreement,
-// error, or unreachable endpoint blocks creation: a second creation for an
-// identity already bound would take the account manager's refund path.
+// corroborateNoMCA requires a quorum of endpoints (see
+// nearrpc.Client.CallQuorum) to answer null for the identity at the named
+// block. Too few answers, or any endpoint reporting an account, fails it:
+// a second creation for an identity already bound would take the account
+// manager's refund path. Creation planning and the no-account proof both
+// use it.
 func (e *rheaEngine) corroborateNoMCA(ctx context.Context, id rhea.Identity, blockHash string) error {
 	args, err := json.Marshal(map[string]rhea.Wallet{"wallet": id.Wallet()})
 	if err != nil {
 		return err
 	}
-	res, err := e.chain.CallFunctionAll(ctx, e.dep.AccountManager, "get_mca_by_wallet", args, blockHash)
+	res, err := e.chain.CallFunctionQuorum(ctx, e.dep.AccountManager, "get_mca_by_wallet", args, blockHash)
 	if err != nil {
 		return fmt.Errorf("absence of an account is not corroborated: %w", err)
 	}
@@ -430,10 +432,47 @@ func (e *rheaEngine) corroborateNoMCA(ctx context.Context, id rhea.Identity, blo
 	}
 	for _, r := range res {
 		if r.BlockHash != blockHash || !bytes.Equal(bytes.TrimSpace(r.Result), []byte("null")) {
-			return errors.New("an endpoint reports an account for this identity")
+			e.log.Meter("disagree:"+string(id), 10*time.Minute).Warnf("RPC endpoint %s reports an account for %s at block %s, against discovery",
+				r.Endpoint, id, blockHash)
+			return fmt.Errorf("endpoint %s reports an account for this identity", r.Endpoint)
 		}
 	}
 	return nil
+}
+
+// corroborateBinding establishes that the account manager binds identity
+// to mca: at the current final block, a quorum of endpoints reports mca for
+// the identity and none reports anything else (another MCA, null, or an
+// answer at another block). It never runs under opMtx.
+func (e *rheaEngine) corroborateBinding(ctx context.Context, identity, mca string) (*db.RheaBindingProof, error) {
+	id, err := rhea.ParseIdentity(identity)
+	if err != nil {
+		return nil, err
+	}
+	block, err := e.chain.FinalBlock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	args, err := json.Marshal(map[string]rhea.Wallet{"wallet": id.Wallet()})
+	if err != nil {
+		return nil, err
+	}
+	res, err := e.chain.CallFunctionQuorum(ctx, e.dep.AccountManager, "get_mca_by_wallet", args, block.Hash)
+	if err != nil {
+		return nil, fmt.Errorf("the account binding is not corroborated: %w", err)
+	}
+	if len(res) == 0 {
+		return nil, errors.New("the account binding is not corroborated: no endpoints")
+	}
+	for _, r := range res {
+		var got string
+		if r.BlockHash != block.Hash || json.Unmarshal(r.Result, &got) != nil || got != mca {
+			e.log.Meter("binding:"+identity, 10*time.Minute).Warnf("RPC endpoint %s reports %s for %s at block %s, not the account %s",
+				r.Endpoint, bytes.TrimSpace(r.Result), identity, block.Hash, mca)
+			return nil, fmt.Errorf("endpoint %s does not report the account %s for this identity", r.Endpoint, mca)
+		}
+	}
+	return &db.RheaBindingProof{MCA: mca, BlockHeight: block.Height, BlockHash: block.Hash}, nil
 }
 
 // noAccountProof establishes that a creation supply in DELIVERY_UNRESOLVED
@@ -445,7 +484,8 @@ func (e *rheaEngine) corroborateNoMCA(ctx context.Context, id rhea.Identity, blo
 //   - the quote deadline passed, so 1Click starts no new swap for the
 //     deposit;
 //   - a final block above every block of the delivery transaction, at which
-//     every configured endpoint reports no MCA for the identity.
+//     a quorum of endpoints reports no MCA for the identity, and none
+//     reports one.
 //
 // Any read that fails, and any endpoint reporting an account, leaves the
 // guard in place.
@@ -943,17 +983,38 @@ func opLeg(op *RheaOp) *intentsLeg {
 }
 
 // setOpLeg copies a leg back to its operation. A delivered leg (1Click
-// SUCCESS) moves the operation to DELIVERED for attribution.
+// SUCCESS) moves the operation to DELIVERED for attribution, and so does
+// any other terminal leg state once 1Click has listed NEAR transactions for
+// the supply (RheaLeg.SawNearHashes): a delivery may have run, so neither a
+// reported FAILED or REFUNDED, nor one inferred locally from a timeout or
+// made final by retirement, ends the operation without receipt
+// attribution. The caller sets SawNearHashes first.
 func setOpLeg(op *RheaOp, l *intentsLeg) {
 	op.Leg.Status = l.State
 	op.Leg.Inferred = l.Inferred
 	op.Leg.InferredFrom = l.InferredFrom
 	op.Leg.RefundReason = l.RefundReason
-	if l.State == intents.StatusSuccess {
+	switch {
+	case l.State == intents.StatusSuccess:
 		op.State = db.RheaStateDelivered
-	} else {
+	case op.Leg.SawNearHashes && legTerminal(l.State):
+		op.State = db.RheaStateDelivered
+	default:
 		op.State = l.State
 	}
+}
+
+// holdForAttribution moves a supply stored in a terminal leg state after
+// 1Click listed NEAR transactions for it (one persisted before setOpLeg
+// held such states, or an inferred state awaiting retirement) to
+// DELIVERED for receipt attribution. It reports whether it changed the
+// operation.
+func holdForAttribution(o *RheaOp) bool {
+	if !o.Leg.SawNearHashes || supplyAttributing(o) || !legTerminal(o.State) {
+		return false
+	}
+	o.State = db.RheaStateDelivered
+	return true
 }
 
 // supplyAttributing reports whether a supply's leg is done and its outcome
@@ -1124,6 +1185,18 @@ func (e *rheaEngine) pollSupply(ctx context.Context, op *RheaOp) error {
 	if supplyAttributing(op) {
 		return e.backoffOnError(ctx, op, e.pollAttributing(ctx, op))
 	}
+	if op.Leg.SawNearHashes && legTerminal(op.State) {
+		updated, err := e.updateOp(op.ID, holdForAttribution)
+		if err != nil {
+			return err
+		}
+		if updated != nil {
+			e.log.Infof("Supply %s: %s after 1Click listed NEAR transactions; attributing from receipts", op.ID, op.Leg.Status)
+			e.notifyOp(updated)
+			return e.backoffOnError(ctx, updated, e.pollAttributing(ctx, updated))
+		}
+		return nil
+	}
 	if opLeg(op).retireDue(e.now()) {
 		_, err := e.updateOp(op.ID, func(o *RheaOp) bool {
 			l := opLeg(o)
@@ -1162,19 +1235,22 @@ func (e *rheaEngine) pollSupply(ctx context.Context, op *RheaOp) error {
 			return false
 		}
 		prev := o.State
+		// Recorded before the list is replaced, so a later empty list
+		// cannot erase that 1Click once named NEAR transactions. A refund
+		// reported with NEAR transactions may follow a delivery the
+		// recipient kept, and once 1Click has named NEAR transactions a
+		// delivery may have run, so setOpLeg sends a FAILED or REFUNDED
+		// status to receipt attribution: the operation ends REFUNDED only
+		// on the proof pollAttributing requires (the delivery returned to
+		// the verifier in full), and with no current transaction to read
+		// it stays unresolved.
+		o.Leg.SawNearHashes = o.Leg.SawNearHashes || len(o.Leg.NearTxHashes) > 0 || len(hashes) > 0
 		l.adopt(status.Status)
 		if r := status.SwapDetails.RefundReason; r != "" {
 			l.RefundReason = r
 		}
 		setOpLeg(o, l)
 		o.Leg.NearTxHashes, o.Leg.IntentHashes = hashes, intentHashes
-		// A refund reported with NEAR transactions may follow a delivery
-		// the recipient kept: the operation is attributed from the
-		// receipts, and ends REFUNDED only on the proof pollAttributing
-		// requires (the delivery returned to the verifier in full).
-		if status.Status == intents.StatusRefunded && len(hashes) > 0 {
-			o.State = db.RheaStateDelivered
-		}
 		if o.State != prev {
 			e.log.Infof("Supply %s: %s → %s", o.ID, prev, o.State)
 		}
@@ -1189,7 +1265,7 @@ func (e *rheaEngine) pollSupply(ctx context.Context, op *RheaOp) error {
 			e.c.updateAssetBalance(updated.WalletAssetID)
 		}
 		if updated.State == db.RheaStateDelivered {
-			if status.Status == intents.StatusRefunded {
+			if status.Status != intents.StatusSuccess {
 				return e.backoffOnError(ctx, updated, e.pollAttributing(ctx, updated))
 			}
 			return e.attributeOp(ctx, updated, true)
@@ -1260,10 +1336,18 @@ func (e *rheaEngine) applyOpTimeout(id string) {
 		e.log.Errorf("Error applying the timeout to supply %s: %v", id, err)
 		return
 	}
-	if updated != nil {
-		e.log.Warnf("Supply %s timed out: %s (%s)", id, updated.State, updated.Leg.RefundReason)
-		e.notifyOp(updated)
+	if updated == nil {
+		return
 	}
+	if updated.State == db.RheaStateDelivered {
+		// Held by setOpLeg: 1Click listed NEAR transactions earlier, so
+		// the next pass attributes the receipts instead.
+		e.log.Warnf("Supply %s timed out as %s after 1Click listed NEAR transactions; attributing from receipts (%s)",
+			id, updated.Leg.Status, updated.Leg.RefundReason)
+	} else {
+		e.log.Warnf("Supply %s timed out: %s (%s)", id, updated.State, updated.Leg.RefundReason)
+	}
+	e.notifyOp(updated)
 }
 
 // pollAttributing keeps a delivered supply's 1Click view current while its
@@ -1306,6 +1390,7 @@ func (e *rheaEngine) pollAttributing(ctx context.Context, op *RheaOp) error {
 			// refund proof, the received mark, the final-evidence mark,
 			// and the no-account proof hold only for the lists they were
 			// established on.
+			o.Leg.SawNearHashes = o.Leg.SawNearHashes || len(o.Leg.NearTxHashes) > 0 || len(hs) > 0
 			o.Leg.NearTxHashes, o.Leg.IntentHashes = hs, ihs
 			o.Leg.VerifierRefunded = false
 			o.Leg.Received = false
@@ -1391,44 +1476,80 @@ func (e *rheaEngine) attributionDue(id string) bool {
 }
 
 // backoff doubles an operation's attribution delay, bounded by
-// rheaAttrMinDelay and maxDelay, and schedules the next attempt. It returns
-// the new delay.
-func (e *rheaEngine) backoff(id string, maxDelay time.Duration) time.Duration {
+// rheaAttrMinDelay and the cap maxDelay returns for the operation, and
+// schedules the next attempt. The stored operation is reloaded under opMtx
+// and the schedule written under attrMtx (the engine's lock order), and
+// nothing is scheduled for an operation that is missing, dismissed, or no
+// longer on a path that reads the schedule (usesAttributionBackoff): a pass
+// that finishes after a dismissal or a state change, holding an operation
+// read before it, leaves no key behind.
+// It returns the new delay and whether one was scheduled.
+func (e *rheaEngine) backoff(id string, maxDelay func(*RheaOp) time.Duration) (time.Duration, bool) {
+	e.opMtx.Lock()
+	defer e.opMtx.Unlock()
+	op, err := e.db.RheaOp(id)
+	if err != nil || !usesAttributionBackoff(op) {
+		return 0, false
+	}
+	limit := maxDelay(op)
 	e.attrMtx.Lock()
 	defer e.attrMtx.Unlock()
 	d := e.attrDelay[id] * 2
 	if d < rheaAttrMinDelay {
 		d = rheaAttrMinDelay
 	}
-	if d > maxDelay {
-		d = maxDelay
+	if d > limit {
+		d = limit
 	}
 	e.attrDelay[id] = d
 	e.attrNext[id] = e.now().Add(d)
-	return d
+	return d, true
 }
 
 // deferAttribution backs off an operation whose evidence is inconclusive.
 func (e *rheaEngine) deferAttribution(id, reason string) {
-	d := e.backoff(id, rheaAttrMaxDelay)
-	e.log.Debugf("Lending operation %s: next attempt in %s: %s", id, d, reason)
+	if d, ok := e.backoff(id, func(*RheaOp) time.Duration { return rheaAttrMaxDelay }); ok {
+		e.log.Debugf("Lending operation %s: next attempt in %s: %s", id, d, reason)
+	}
 }
 
 // backoffOnError backs off an operation after a due pass failed, and
-// returns the error. A business that may still be admitted backs off at
-// most rheaResubmitInterval, so its submission is followed promptly once
-// the failure clears. A canceled pass is not a failure.
+// returns the error. A business that may still be admitted (judged from
+// the stored operation, not op, which may predate a state change) backs
+// off at most rheaResubmitInterval, so its submission is followed promptly
+// once the failure clears. A canceled pass is not a failure.
 func (e *rheaEngine) backoffOnError(ctx context.Context, op *RheaOp, err error) error {
 	if err == nil || ctx.Err() != nil {
 		return err
 	}
-	maxDelay := rheaAttrMaxDelay
-	if db.RheaPendingBusinessStates[op.State] {
-		maxDelay = rheaResubmitInterval
+	d, ok := e.backoff(op.ID, func(o *RheaOp) time.Duration {
+		if db.RheaPendingBusinessStates[o.State] {
+			return rheaResubmitInterval
+		}
+		return rheaAttrMaxDelay
+	})
+	if ok {
+		e.log.Warnf("Lending operation %s: next attempt in %s after an error: %v", op.ID, d, err)
+	} else {
+		e.log.Warnf("Lending operation %s: pass failed after it left the active set: %v", op.ID, err)
 	}
-	d := e.backoff(op.ID, maxDelay)
-	e.log.Warnf("Lending operation %s: next attempt in %s after an error: %v", op.ID, d, err)
 	return err
+}
+
+// usesAttributionBackoff reports whether an operation is in a state whose
+// pass reads its attribution backoff (attributionDue): a supply being
+// attributed, a withdrawal or sweep resolving its submission, a sweep in
+// EXECUTED, and a withdrawal or sweep leg in REFUNDED. Other active states
+// (a 1Click leg in flight, for one) never read it.
+func usesAttributionBackoff(op *RheaOp) bool {
+	if op.Dismissal != nil {
+		return false
+	}
+	if op.Kind == db.RheaOpSupply {
+		return supplyAttributing(op)
+	}
+	return resolvingSubmission(op) || (op.Kind == db.RheaOpSweep && op.State == db.RheaStateExecuted) ||
+		op.State == intents.StatusRefunded
 }
 
 // retryAt returns when an operation's next attribution attempt is
@@ -1443,11 +1564,12 @@ func (e *rheaEngine) retryAt(id string) (time.Time, bool) {
 	return next, true
 }
 
-// stampRetryAt sets RetryAt on the operations that are backing off.
+// stampRetryAt sets RetryAt on the operations that are backing off, only
+// in a state whose pass reads the schedule (usesAttributionBackoff).
 func (e *rheaEngine) stampRetryAt(ops []*RheaOp) {
 	for _, op := range ops {
 		op.RetryAt = nil
-		if !op.Active() {
+		if !usesAttributionBackoff(op) {
 			continue
 		}
 		if t, ok := e.retryAt(op.ID); ok {
@@ -1724,6 +1846,28 @@ func attributeFinalTree(tree *rhea.TxTree, p *supplyAttributionParams) *supplyAt
 	return out
 }
 
+// deliveryReceipt returns the receipt of the one verifier withdrawal in
+// tree that delivers the operation's token to its recipient with its
+// message, under an intent reported for the swap, or "" when there is not
+// exactly one.
+func deliveryReceipt(tree *rhea.TxTree, p *supplyAttributionParams) string {
+	ws, err := tree.VerifierWithdrawals(p.verifier)
+	if err != nil {
+		return ""
+	}
+	var root string
+	for _, w := range ws {
+		if w.ReceiverID != p.recipient || w.Token != p.tokenID || w.Msg != p.msg || (p.intents != nil && !p.intents[w.IntentHash]) {
+			continue
+		}
+		if root != "" {
+			return ""
+		}
+		root = w.ReceiptID
+	}
+	return root
+}
+
 // attributeOp attributes a delivered supply from the receipt trees of the
 // NEAR transactions 1Click reported for it, refreshing the list from 1Click
 // when it is empty.
@@ -1902,6 +2046,26 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, fresh bool) er
 	}
 	unresolvedState := result.State == db.RheaStateDeliveryUnresolved
 	evidenceFinal := unresolvedState && len(errs) == 0 && len(matches) == 1 && result.final
+	// Once the one reported tree carrying the delivery is final and fully
+	// reported, the delivery's transfers through the MCA are ledger
+	// events, whatever the outcome: the delivery in, the supply transfer
+	// out, and Burrow's return. Their heights are read here, outside
+	// opMtx; until every one resolves nothing is stored and the pass is
+	// retried.
+	var ledger []db.RheaLedgerEvent
+	ledgerMCA := result.MCA
+	if ledgerMCA == "" && !op.Creation {
+		ledgerMCA = op.MCA
+	}
+	if len(errs) == 0 && len(matches) == 1 && result.final && ledgerMCA != "" {
+		if root := deliveryReceipt(matches[0], params); root != "" {
+			var lerr error
+			if ledger, lerr = e.ledgerEvents(ctx, matches[0], matches[0].Subtree(root), op.TokenID, ledgerMCA); lerr != nil {
+				return fmt.Errorf("supply %s delivery %s: %w", op.ID, matches[0].Hash, lerr)
+			}
+		}
+	}
+	var ledgerErr error
 	var proof *db.RheaNoAccountProof
 	if fresh && evidenceFinal && op.Creation && op.NoAccountProof == nil && result.MCA == "" {
 		var perr error
@@ -1928,7 +2092,12 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, fresh bool) er
 			}
 			o.Leg.CreditedTx, o.Leg.CreditedIntent = result.tx, result.intent
 		}
-		changed := o.State != result.State || o.Notes != result.Reason || o.EvidenceFinal != evidenceFinal
+		added, err := e.storeLedger(o, ledger)
+		if err != nil {
+			ledgerErr = err
+			return false
+		}
+		changed := added || o.State != result.State || o.Notes != result.Reason || o.EvidenceFinal != evidenceFinal
 		o.State = result.State
 		o.Notes = result.Reason
 		o.EvidenceFinal = evidenceFinal
@@ -1971,13 +2140,16 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, fresh bool) er
 	if err != nil {
 		return err
 	}
+	if ledgerErr != nil {
+		return fmt.Errorf("supply %s: %w", op.ID, ledgerErr)
+	}
 	if unresolvedState {
 		e.deferAttribution(op.ID, result.Reason)
 	} else {
 		e.clearAttributionBackoff(op.ID)
 	}
 	if updated != nil && updated.NoAccountProof != nil && op.NoAccountProof == nil {
-		e.log.Infof("Creation supply %s can no longer create the account: delivery %s is final and created none, and every endpoint reports no account at block %d",
+		e.log.Infof("Creation supply %s can no longer create the account: delivery %s is final and created none, and a quorum of endpoints reports no account at block %d",
 			updated.ID, updated.NoAccountProof.DeliveryTx, updated.NoAccountProof.BlockHeight)
 	}
 	if updated != nil {
