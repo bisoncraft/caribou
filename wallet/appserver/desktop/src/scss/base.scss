@@ -133,6 +133,7 @@ button {
   &.feature {
     background-color: var(--btn-feature-bg);
     border-color: var(--btn-feature-border-color);
+    color: var(--accent-contrast);
 
     &:hover {
       background-color: var(--btn-feature-hover-bg);
