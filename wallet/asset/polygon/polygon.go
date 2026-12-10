@@ -138,6 +138,9 @@ func (d *Driver) Open(cfg *asset.WalletConfig, logger util.Logger, net util.Netw
 		Net:              net,
 		DefaultProviders: defaultProviders,
 		MaxTxFeeGwei:     1000 * eth.GweiFactor, // 1000 POL
+		// Polygon enforces a minimum tip of 25 gwei and tips run to a few
+		// hundred gwei when it is busy.
+		MaxTipGwei: 2000,
 	})
 	if err != nil {
 		return nil, err

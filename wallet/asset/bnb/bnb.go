@@ -135,6 +135,9 @@ func (d *Driver) Open(cfg *asset.WalletConfig, logger util.Logger, net util.Netw
 		Net:              net,
 		DefaultProviders: defaultProviders,
 		MaxTxFeeGwei:     eth.GweiFactor, // 1 BNB
+		// BNB Smart Chain tips are usually below 1 gwei, and the wallet pays
+		// at least MinGasTipCap.
+		MaxTipGwei: 20,
 	})
 }
 

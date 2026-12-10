@@ -481,6 +481,7 @@ type baseWallet struct {
 	compat       *CompatibilityData
 	tokens       map[uint32]*Token
 	maxTxFeeGwei uint64
+	maxTipGwei   uint64
 	isOpStack    bool
 
 	startingBlocks atomic.Uint64
@@ -757,6 +758,8 @@ func newWallet(assetCFG *asset.WalletConfig, logger util.Logger, net util.Networ
 		Net:              net,
 		DefaultProviders: defaultProviders,
 		MaxTxFeeGwei:     GweiFactor, // 1 ETH
+		// Ethereum tips are usually below 2 gwei.
+		MaxTipGwei: 100,
 	})
 }
 
@@ -774,8 +777,14 @@ type EVMWalletConfig struct {
 	WalletInfo       asset.WalletInfo
 	Net              util.Network
 	// MaxTxFeeGwei is the absolute maximum fees we will allow for a single tx.
-	// It should be set to a relatively large value.
+	// It should be set to a relatively large value. A transaction whose gas
+	// limit at its max fee rate could pay more is refused.
 	MaxTxFeeGwei uint64
+	// MaxTipGwei is the highest priority fee per gas the wallet pays. A higher
+	// suggestion from the providers is lowered to it. It should be far above
+	// the chain's usual tips, since a transaction with too low a tip can wait
+	// a long time.
+	MaxTipGwei uint64
 	// IsOpStack is true for OP Stack L2s (Base, etc.) that have an additional
 	// L1 security fee for posting calldata to Ethereum.
 	IsOpStack bool
@@ -833,6 +842,7 @@ func NewEVMWallet(cfg *EVMWalletConfig) (w *ETHWallet, err error) {
 		wallets:             make(map[uint32]*assetWallet),
 		multiBalanceAddress: cfg.MultiBalAddress,
 		maxTxFeeGwei:        cfg.MaxTxFeeGwei,
+		maxTipGwei:          cfg.MaxTipGwei,
 		isOpStack:           cfg.IsOpStack,
 		netTxDB:             cfg.AssetCfg.NetworkTxDB,
 	}
@@ -896,6 +906,12 @@ func (w *ETHWallet) Connect(ctx context.Context) (_ *sync.WaitGroup, err error) 
 			return nil, err
 		}
 		rpcCl.finalizeConfs = w.finalizeConfs
+		if w.maxTipGwei > 0 {
+			rpcCl.maxTipCap = GweiToWei(w.maxTipGwei)
+		}
+		if w.maxTxFeeGwei > 0 {
+			rpcCl.maxTxFee = GweiToWei(w.maxTxFeeGwei)
+		}
 		cl = rpcCl
 	default:
 		return nil, fmt.Errorf("unknown wallet type %q", w.walletType)

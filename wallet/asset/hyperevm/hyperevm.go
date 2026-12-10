@@ -94,7 +94,10 @@ func (d *Driver) Open(cfg *asset.WalletConfig, logger util.Logger, net util.Netw
 		Net:              net,
 		DefaultProviders: defaultProviders,
 		MaxTxFeeGwei:     eth.GweiFactor, // 1 HYPE
-		PrivKeyFromSeed:  hyperliquid.PrivKeyFromSeed,
+		// HyperEVM fees can rise sharply when it is busy, so this leaves
+		// room above its usual tips.
+		MaxTipGwei:      1000,
+		PrivKeyFromSeed: hyperliquid.PrivKeyFromSeed,
 	})
 }
 

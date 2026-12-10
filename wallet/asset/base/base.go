@@ -136,7 +136,10 @@ func (d *Driver) Open(cfg *asset.WalletConfig, logger util.Logger, net util.Netw
 		Net:              net,
 		DefaultProviders: defaultProviders,
 		MaxTxFeeGwei:     eth.GweiFactor, // 1 ETH
-		IsOpStack:        true,
+		// Base tips are usually a small fraction of a gwei, and the wallet
+		// pays at least MinGasTipCap.
+		MaxTipGwei: 20,
+		IsOpStack:  true,
 	})
 }
 

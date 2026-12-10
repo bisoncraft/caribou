@@ -102,6 +102,12 @@ func WeiToGwei(v *big.Int) uint64 {
 	return 0
 }
 
+// weiToGweiString formats wei as gwei, to nine decimal places, for logs and
+// errors.
+func weiToGweiString(wei *big.Int) string {
+	return new(big.Rat).SetFrac(wei, gweiFactorBig).FloatString(9)
+}
+
 // WeiToGweiCeil converts *big.Int Wei to uint64 Gwei. If v is determined to be
 // unsuitable for a uint64, zero is returned. For values that are not even
 // multiples of 1 gwei, this function returns the ceiling. In general,

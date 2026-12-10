@@ -218,33 +218,44 @@ func (p *provider) headerByHash(ctx context.Context, h common.Hash) (*types.Head
 	return hdr, nil
 }
 
-// suggestTipCap returns a tip cap suggestion, cached if available, otherwise a
-// new RPC call is made.
+// suggestTipCap returns a tip cap suggestion, or MinGasTipCap if the provider
+// can't give one.
 func (p *provider) suggestTipCap(ctx context.Context, log util.Logger) *big.Int {
+	tipCap, err := p.tipCap(ctx)
+	if err != nil {
+		log.Errorf("error getting tip cap suggestion from %q: %v", p.host, err)
+		return GweiToWei(MinGasTipCap)
+	}
+	return tipCap
+}
+
+// tipCap returns the provider's tip cap suggestion, at least MinGasTipCap. A
+// suggestion is cached for tipCapSuggestionExpiration. A failed request marks
+// the provider failed.
+func (p *provider) tipCap(ctx context.Context) (*big.Int, error) {
 	if cachedV := p.tipCapV.Load(); cachedV != nil {
 		rec := cachedV.(*cachedTipCap)
 		if time.Since(rec.stamp) < tipCapSuggestionExpiration {
-			return rec.cap
+			return new(big.Int).Set(rec.cap), nil
 		}
 	}
 	tipCap, err := p.ec.SuggestGasTipCap(ctx)
 	if err != nil {
 		p.setFailed()
-		log.Errorf("error getting tip cap suggestion from %q: %v", p.host, err)
-		return GweiToWei(MinGasTipCap)
+		return nil, err
 	}
 
 	minGasTipCapWei := GweiToWei(MinGasTipCap)
 	if tipCap.Cmp(minGasTipCapWei) < 0 {
-		return tipCap.Set(minGasTipCapWei)
+		tipCap.Set(minGasTipCapWei)
 	}
 
 	p.tipCapV.Store(&cachedTipCap{
-		cap:   tipCap,
+		cap:   new(big.Int).Set(tipCap),
 		stamp: time.Now(),
 	})
 
-	return tipCap
+	return tipCap, nil
 }
 
 // refreshHeader fetches a header every headerCheckInterval. This keeps the
@@ -435,6 +446,12 @@ type multiRPCClient struct {
 	// subscription, allowing monitorBlocks to react without an additional
 	// HeaderByNumber call.
 	newHeadCh chan *types.Header
+
+	// maxTipCap, if set, is the highest tip currentFees returns. maxTxFee, if
+	// set, is the most txOpts lets a transaction pay: its gas limit at its
+	// max fee rate. Both are set once, before the client is used.
+	maxTipCap *big.Int
+	maxTxFee  *big.Int
 }
 
 var _ ethFetcher = (*multiRPCClient)(nil)
@@ -1475,6 +1492,14 @@ func (m *multiRPCClient) txOpts(ctx context.Context, val, maxGas uint64, maxFeeR
 		maxFeeRate = new(big.Int).Add(tipRate, new(big.Int).Mul(baseRate, big.NewInt(2)))
 	}
 
+	if m.maxTxFee != nil {
+		maxFee := new(big.Int).Mul(new(big.Int).SetUint64(maxGas), maxFeeRate)
+		if maxFee.Cmp(m.maxTxFee) > 0 {
+			return nil, fmt.Errorf("transaction could pay up to %s gwei in fees, above the maximum of %s gwei",
+				weiToGweiString(maxFee), weiToGweiString(m.maxTxFee))
+		}
+	}
+
 	txOpts := newTxOpts(ctx, m.creds.addr, val, maxGas, maxFeeRate, tipRate)
 
 	// If nonce is not nil, this indicates that we are trying to re-send an
@@ -1495,8 +1520,16 @@ func (m *multiRPCClient) txOpts(ctx context.Context, val, maxGas uint64, maxFeeR
 
 }
 
+// currentFees returns the base fee of the next block, from one provider's
+// best header, and the tip to pay: the median of every provider's suggestion,
+// no higher than maxTipCap.
+//
+// The base fee is taken from one provider because the network charges its own
+// base fee whatever a transaction's max fee allows, so a provider that
+// overstates it raises the max fee but not what is paid. The tip is paid in
+// full, so no single provider sets it.
 func (m *multiRPCClient) currentFees(ctx context.Context) (baseFees, tipCap *big.Int, err error) {
-	return baseFees, tipCap, m.withAny(ctx, func(ctx context.Context, p *provider) error {
+	err = m.withAny(ctx, func(ctx context.Context, p *provider) error {
 		hdr, err := p.bestHeader(ctx, m.log)
 		if err != nil {
 			return err
@@ -1507,11 +1540,55 @@ func (m *multiRPCClient) currentFees(ctx context.Context) (baseFees, tipCap *big
 		if baseFees.Cmp(minGasPrice) < 0 {
 			baseFees.Set(minGasPrice)
 		}
-
-		tipCap = p.suggestTipCap(ctx, m.log)
-
 		return nil
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+	tipCap = m.medianTipCap(ctx)
+	if m.maxTipCap != nil && tipCap.Cmp(m.maxTipCap) > 0 {
+		m.log.Meter("tip-above-max", 30*time.Minute).Warnf(
+			"Suggested tip cap of %s gwei is above the maximum of %s gwei, using the maximum",
+			weiToGweiString(tipCap), weiToGweiString(m.maxTipCap))
+		tipCap = new(big.Int).Set(m.maxTipCap)
+	}
+	return baseFees, tipCap, nil
+}
+
+// medianTipCap asks every provider not in a failed state for its tip cap
+// suggestion at once, and returns the median, the lower of the middle two for
+// an even count. Without any suggestion it returns MinGasTipCap.
+func (m *multiRPCClient) medianTipCap(ctx context.Context) *big.Int {
+	var (
+		mtx  sync.Mutex
+		tips []*big.Int
+		wg   sync.WaitGroup
+	)
+	for _, p := range m.providerList() {
+		if p.failed() {
+			continue
+		}
+		wg.Add(1)
+		go func(p *provider) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(ctx, defaultRequestTimeout)
+			defer cancel()
+			tip, err := p.tipCap(ctx)
+			if err != nil {
+				m.log.Errorf("error getting tip cap suggestion from %q: %v", p.host, err)
+				return
+			}
+			mtx.Lock()
+			tips = append(tips, tip)
+			mtx.Unlock()
+		}(p)
+	}
+	wg.Wait()
+	if len(tips) == 0 {
+		return GweiToWei(MinGasTipCap)
+	}
+	slices.SortFunc(tips, func(a, b *big.Int) int { return a.Cmp(b) })
+	return tips[(len(tips)-1)/2]
 }
 
 func (m *multiRPCClient) unlock(pw string) error {
