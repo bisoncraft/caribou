@@ -364,3 +364,32 @@ func TestAPIRheaDismissOp(t *testing.T) {
 		t.Fatalf("refused dismissal reported as ok: %v", resp)
 	}
 }
+
+func TestAPIRheaOverrideOp(t *testing.T) {
+	s, c, shutdown := newTServer(t, false)
+	defer shutdown()
+	post := func(body any) map[string]json.RawMessage {
+		t.Helper()
+		b, _ := json.Marshal(body)
+		rec := httptest.NewRecorder()
+		s.apiRheaOverrideOp(rec, httptest.NewRequest(http.MethodPost, "/api/rhea/ops/override", bytes.NewReader(b)))
+		var resp map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("bad response %q: %v", rec.Body.String(), err)
+		}
+		return resp
+	}
+	if resp := post(map[string]any{"acknowledge": core.RheaAckCreationGuard}); string(resp["ok"]) == "true" || len(c.rheaOverridden) != 0 {
+		t.Fatalf("override without an ID: %v", resp)
+	}
+	resp := post(map[string]any{"id": "op1", "acknowledge": core.RheaAckCreationGuard})
+	var op core.RheaOp
+	if string(resp["ok"]) != "true" || json.Unmarshal(resp["op"], &op) != nil || op.ID != "op1" || op.Override == nil ||
+		len(c.rheaOverridden) != 1 || c.rheaOverridden[0] != "op1 "+core.RheaAckCreationGuard {
+		t.Fatalf("override response %v, calls %v", resp, c.rheaOverridden)
+	}
+	c.rheaErr = errors.New("operation op1: pass the acknowledgement")
+	if resp := post(map[string]any{"id": "op1"}); string(resp["ok"]) == "true" {
+		t.Fatalf("refused override reported as ok: %v", resp)
+	}
+}

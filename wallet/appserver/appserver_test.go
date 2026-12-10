@@ -74,6 +74,7 @@ type TCore struct {
 	rheaSweepPreview     *core.RheaSweepPreview
 	rheaOps              []*core.RheaOp
 	rheaDismissed        []string
+	rheaOverridden       []string
 	rheaErr              error
 	rheaPreviewCalls     int
 	rheaExecuteCalls     int
@@ -390,6 +391,14 @@ func (c *TCore) RheaDismissOp(_ context.Context, id string) (*core.RheaOp, error
 		return nil, c.rheaErr
 	}
 	return &core.RheaOp{ID: id, Dismissal: &db.RheaDismissal{Note: "dismissed"}}, nil
+}
+
+func (c *TCore) RheaOverrideOp(_ context.Context, id, acknowledge string) (*core.RheaOp, error) {
+	c.rheaOverridden = append(c.rheaOverridden, id+" "+acknowledge)
+	if c.rheaErr != nil {
+		return nil, c.rheaErr
+	}
+	return &core.RheaOp{ID: id, Override: &db.RheaOverride{Kind: db.RheaOverrideCreationGuard}}, nil
 }
 
 func (c *TCore) RheaSupplyPreview(context.Context, uint32, string, uint64) (*core.RheaSupplyPreview, error) {

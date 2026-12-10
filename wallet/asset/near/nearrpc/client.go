@@ -368,10 +368,13 @@ const minQuorum = 2
 // on the first answers.
 //
 // An endpoint abstains when it fails at the transport or HTTP layer, does
-// not answer before the deadline, does not serve the method, or reports
-// UNKNOWN_BLOCK (it has not seen the block yet): its silence is evidence
-// for nothing either way. Any other JSON-RPC error is an answer that cannot
-// agree, so it fails the call. The call also fails when fewer than the
+// not answer before the deadline, does not serve the method, or reports a
+// node-side failure (nodeSideError): it has not seen the block, has
+// collected it, does not track the shard, is not synced, timed out, or
+// failed internally. Its silence is evidence for nothing either way. Any
+// other JSON-RPC error, an unrecognized cause included, is a chain answer
+// (UNKNOWN_ACCOUNT, a contract error) that cannot agree, so it fails the
+// call. The call also fails when fewer than the
 // quorum (two endpoints; one only on a client built for simnet) answer.
 // Callers corroborating a chain fact require every returned answer to
 // agree, so one dissenting endpoint defeats the conclusion while one
@@ -430,7 +433,7 @@ func (c *Client) CallQuorum(ctx context.Context, method string, params any) ([]*
 		// deadline fails at the transport layer (endpointBad), so the
 		// deadline passing never turns another endpoint's error answer
 		// into an abstention.
-		case r.endpointBad || IsCause(r.err, "UNKNOWN_BLOCK"):
+		case r.endpointBad || nodeSideError(r.err):
 			abstained = append(abstained, fmt.Sprintf("%s: %v", u, r.err))
 		default:
 			return nil, fmt.Errorf("%s answered %s with an error: %w", u, method, r.err)
@@ -452,6 +455,32 @@ func (c *Client) CallQuorum(ctx context.Context, method string, params any) ([]*
 		c.log.Debugf("NEAR RPC quorum %s: %d endpoints abstained (first: %s)", method, len(abstained), abstained[0])
 	}
 	return answers, nil
+}
+
+// nodeSideCauses are the JSON-RPC error causes that report the answering
+// node's own condition rather than the chain's state.
+var nodeSideCauses = map[string]bool{
+	"UNKNOWN_BLOCK":           true,
+	"GARBAGE_COLLECTED_BLOCK": true,
+	"UNAVAILABLE_SHARD":       true,
+	"NOT_SYNCED_YET":          true,
+	"NO_SYNCED_BLOCKS":        true,
+	"TIMEOUT_ERROR":           true,
+}
+
+// nodeSideError reports whether err is a JSON-RPC error about the answering
+// node rather than the chain: a top-level INTERNAL_ERROR, or a cause in
+// nodeSideCauses. A HANDLER_ERROR or REQUEST_VALIDATION_ERROR with any other
+// cause is a chain answer.
+func nodeSideError(err error) bool {
+	var rpcErr *Error
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	if rpcErr.Name == "INTERNAL_ERROR" {
+		return true
+	}
+	return rpcErr.Cause != nil && nodeSideCauses[rpcErr.Cause.Name]
 }
 
 // BlockUnservedEverywhere reports whether every configured endpoint fails to

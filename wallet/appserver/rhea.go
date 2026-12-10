@@ -95,6 +95,37 @@ func (s *AppServer) apiRheaDismissOp(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// apiRheaOverrideOp is the handler for the '/rhea/ops/override' API
+// request. It accepts a policy override for an operation whose evidence has
+// not arrived (see core.RheaOverrideOp). The acknowledgement must be the
+// value for the operation's override kind; without it the error names the
+// financial risk. No funds move.
+func (s *AppServer) apiRheaOverrideOp(w http.ResponseWriter, r *http.Request) {
+	form := new(struct {
+		ID          string `json:"id"`
+		Acknowledge string `json:"acknowledge"`
+	})
+	if !readPost(w, r, form) {
+		return
+	}
+	if form.ID == "" {
+		s.writeAPIError(w, errors.New("missing operation ID"))
+		return
+	}
+	op, err := s.core.RheaOverrideOp(r.Context(), form.ID, form.Acknowledge)
+	if err != nil {
+		s.writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, struct {
+		OK bool         `json:"ok"`
+		Op *core.RheaOp `json:"op"`
+	}{
+		OK: true,
+		Op: op,
+	})
+}
+
 // apiRheaSupplyPreview is the handler for the '/rhea/supply/preview' API
 // request. It returns a dry-quote preview of supplying value atoms of a
 // wallet asset to a lending market.

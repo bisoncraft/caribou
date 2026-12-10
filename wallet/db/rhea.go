@@ -156,10 +156,23 @@ type RheaLeg struct {
 	// supply leg at some point. It is set before a later status can replace
 	// the list, and never cleared. A FAILED status, or a REFUNDED one with
 	// an empty list, after that goes through receipt attribution instead of
-	// ending the operation; the earlier list is never reused as current
-	// proof, so the operation stays unresolved until the current list
-	// settles it.
+	// ending the operation.
 	SawNearHashes bool `json:"sawNearHashes,omitempty"`
+	// ListedNearTxHashes is every NEAR transaction 1Click has listed for a
+	// supply leg, in first-listed order, kept when a later status replaces
+	// or empties NearTxHashes. Attribution reads every one, so a
+	// transaction 1Click stops listing is still examined: a delivery it
+	// carries keeps the operation from being settled as anything else. It
+	// grows only, and holds at most one more entry than attribution reads,
+	// so a union over the bound is still recognized as one.
+	ListedNearTxHashes []string `json:"listedNearTxHashes,omitempty"`
+	// ListedComplete is set when ListedNearTxHashes has been kept since
+	// 1Click first listed a transaction for the leg, so it holds every
+	// transaction ever listed. A leg that saw transactions before the
+	// union was kept (SawNearHashes set with no union) never gets it: its
+	// earlier lists are lost, and a supply is ended on 1Click's report
+	// (RheaReportedEnd) only from a complete history.
+	ListedComplete bool `json:"listedComplete,omitempty"`
 	// IntentHashes is the intent hash list 1Click reported with
 	// NearTxHashes, stored and replaced together with it: a delivery is
 	// attributed only through a verifier withdrawal whose intent hash is on
@@ -183,6 +196,12 @@ type RheaLeg struct {
 	// was established on: every attribution recomputes it, and a changed
 	// transaction list clears it.
 	VerifierRefunded bool `json:"verifierRefunded,omitempty"`
+	// UnattributedStatus is 1Click's status for a withdrawal's or sweep's
+	// deposit address, read while its business is unattributed
+	// (NONCE_CONSUMED_UNATTRIBUTED). It is shown, and nothing else: it
+	// drives no attribution, ledger event, amount or leg state, because a
+	// deposit to the address does not identify the exec that made it.
+	UnattributedStatus string `json:"unattributedStatus,omitempty"`
 	// Inferred and InferredFrom carry the intents engine's
 	// locally-inferred terminal state semantics (see IntentsSwap).
 	Inferred     bool   `json:"inferred,omitempty"`
@@ -207,6 +226,12 @@ type RheaRelayerLeg struct {
 	// nonce and deadline semantics (a stale or expired business cannot
 	// execute), which a funded test has yet to confirm.
 	Unconfirmed bool `json:"unconfirmed,omitempty"`
+	// NonceConsumedAt is when a quorum of endpoints first corroborated the
+	// signed nonce consumed while no exec carrying the business was found
+	// (NONCE_CONSUMED_UNATTRIBUTED). The consuming exec, and so its block,
+	// is unknown; this is the earliest time the wallet knew the nonce was
+	// spent. It dates the unattributed-nonce override (RheaOverride).
+	NonceConsumedAt *time.Time `json:"nonceConsumedAt,omitempty"`
 	// SupersededBy and SupersedingBusiness name the exec that consumed the
 	// signed nonce with a different business: its transaction hash and the
 	// SHA-256 of that business's canonical encoding, in hex. Set with
@@ -240,6 +265,63 @@ type RheaDismissal struct {
 	// Binding is set on a creation supply dismissed after its delivery
 	// created the MCA (see RheaBindingProof).
 	Binding *RheaBindingProof `json:"binding,omitempty"`
+}
+
+// RheaReportedEnd records a supply ended in the terminal state 1Click
+// reported after it had listed NEAR transactions: every transaction it
+// ever listed (RheaLeg.ListedComplete), the supply's own deposit included,
+// read final and fully reported, and none carried a delivery
+// to the recipient with the operation's token and message, under any
+// intent. The ending trusts 1Click's report, since a delivery in a
+// transaction 1Click never listed cannot be ruled out on chain. The
+// operation records no ledger events, and the record keeps it from being
+// returned to receipt attribution.
+type RheaReportedEnd struct {
+	// Status is the reported REFUNDED or FAILED.
+	Status string    `json:"status"`
+	At     time.Time `json:"at"`
+	// NearTxHashes is every transaction read, the dropped ones included;
+	// IntentHashes the intent list reported with the current transactions.
+	NearTxHashes []string `json:"nearTxHashes,omitempty"`
+	IntentHashes []string `json:"intentHashes,omitempty"`
+}
+
+// Policy override kinds (RheaOverride.Kind).
+const (
+	// RheaOverrideUnattributedNonce acknowledges a withdrawal or sweep left
+	// in NONCE_CONSUMED_UNATTRIBUTED. It ends nothing: the operation stays
+	// active, the exec is still searched for, and a late exec is still
+	// attributed, with its leg followed and its ledger events recorded.
+	RheaOverrideUnattributedNonce = "unattributed_nonce"
+	// RheaOverrideCreationGuard releases the creation guard a creation
+	// supply holds while its delivery is attributed. The supply stays
+	// active and is still attributed.
+	RheaOverrideCreationGuard = "creation_guard"
+)
+
+// RheaOverride records a policy override: the user, warned of the
+// financial risk, acknowledged it in place of evidence that has not
+// arrived. It is not evidence and settles nothing: it sets no
+// EvidenceFinal, NoAccountProof or Dismissal, changes no amounts, ledger
+// events or state, and stops no polling. The fields after Note are the conditions
+// observed when it was accepted.
+type RheaOverride struct {
+	Kind string    `json:"kind"`
+	At   time.Time `json:"at"`
+	Note string    `json:"note"`
+	// QuoteDeadline is the 1Click quote deadline of the operation's leg.
+	QuoteDeadline time.Time `json:"quoteDeadline"`
+	// ServiceStatus is the 1Click status of the leg's deposit address,
+	// read when the override was accepted.
+	ServiceStatus string `json:"serviceStatus"`
+	// NonceConsumedAt is RheaRelayerLeg.NonceConsumedAt (unattributed
+	// nonce).
+	NonceConsumedAt *time.Time `json:"nonceConsumedAt,omitempty"`
+	// NoAccountBlockHeight and NoAccountBlockHash name the final block at
+	// which a quorum of endpoints reported no MCA for the identity
+	// (creation guard).
+	NoAccountBlockHeight uint64 `json:"noAccountBlockHeight,omitempty"`
+	NoAccountBlockHash   string `json:"noAccountBlockHash,omitempty"`
 }
 
 // RheaBindingProof establishes that a creation supply's MCA exists: a
@@ -366,6 +448,12 @@ type RheaOp struct {
 	NoAccountProof *RheaNoAccountProof `json:"noAccountProof,omitempty"`
 	// Dismissal is set when the user dismissed the operation.
 	Dismissal *RheaDismissal `json:"dismissal,omitempty"`
+	// Override is set when the user accepted a policy override for the
+	// operation (see RheaOverride).
+	Override *RheaOverride `json:"override,omitempty"`
+	// ReportedEnd is set on a supply ended in the state 1Click reported
+	// after it listed NEAR transactions (see RheaReportedEnd).
+	ReportedEnd *RheaReportedEnd `json:"reportedEnd,omitempty"`
 	// RetryAt is when an operation that is backing off will next be read.
 	// Core sets it when an operation is read for display; it is never
 	// stored (StoreRheaOp drops it).

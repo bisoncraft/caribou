@@ -73,6 +73,12 @@ type fakeRheaChain struct {
 	// quorumGate, when set, runs at the start of every CallFunctionQuorum,
 	// outside the lock.
 	quorumGate func()
+	// txGate, when set, runs once at the start of the next TxStatus,
+	// outside the lock.
+	txGate func()
+	// txSenders names the only sender a transaction can be read with; a
+	// transaction not in it is read with the relayer or the verifier.
+	txSenders map[string]string
 	// blockHeights sets BlockByHash heights; any other hash reports a block
 	// ten below the final block.
 	blockHeights map[string]uint64
@@ -102,13 +108,14 @@ func newFakeRheaChain(t *testing.T) *fakeRheaChain {
 		t.Fatal(err)
 	}
 	f := &fakeRheaChain{
-		t:        t,
-		block:    &nearrpc.BlockHeader{Height: rheaTestBlockHeight, Hash: rheaTestBlockHash, Timestamp: rheaTestBlockTime},
-		views:    make(map[string][]byte),
-		viewErr:  make(map[string]error),
-		accounts: make(map[string]*nearrpc.AccountView),
-		txs:      make(map[string][]byte),
-		txErr:    make(map[string]error),
+		t:         t,
+		block:     &nearrpc.BlockHeader{Height: rheaTestBlockHeight, Hash: rheaTestBlockHash, Timestamp: rheaTestBlockTime},
+		views:     make(map[string][]byte),
+		viewErr:   make(map[string]error),
+		accounts:  make(map[string]*nearrpc.AccountView),
+		txs:       make(map[string][]byte),
+		txErr:     make(map[string]error),
+		txSenders: make(map[string]string),
 	}
 	for _, v := range cv.Views {
 		if v.Result != nil {
@@ -227,9 +234,20 @@ func (f *fakeRheaChain) ViewAccount(_ context.Context, accountID, blockHash stri
 
 func (f *fakeRheaChain) TxStatus(_ context.Context, txHash, senderID, _ string) (json.RawMessage, error) {
 	f.mtx.Lock()
+	gate := f.txGate
+	f.txGate = nil
+	f.mtx.Unlock()
+	if gate != nil {
+		gate()
+	}
+	f.mtx.Lock()
 	defer f.mtx.Unlock()
 	f.txCalls++
-	if senderID != rhea.Mainnet.Relayer && senderID != rheaVerifier {
+	if want, ok := f.txSenders[txHash]; ok {
+		if senderID != want {
+			return nil, fmt.Errorf("wrong sender %s", senderID)
+		}
+	} else if senderID != rhea.Mainnet.Relayer && senderID != rheaVerifier {
 		return nil, fmt.Errorf("wrong sender %s", senderID)
 	}
 	if err := f.txErr[txHash]; err != nil {

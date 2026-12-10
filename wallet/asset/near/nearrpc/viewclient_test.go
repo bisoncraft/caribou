@@ -395,3 +395,74 @@ func TestViewClientSimnetQuorum(t *testing.T) {
 		}
 	}
 }
+
+// TestViewClientQuorumVoters keeps the quorum voters apart from the
+// ordinary endpoints: quorum reads ask only the voters, and ordinary reads
+// only the regular endpoints.
+func TestViewClientQuorumVoters(t *testing.T) {
+	regular, v1, v2 := newFakeRPCServer(t), newFakeRPCServer(t), newFakeRPCServer(t)
+	hdr := func(json.RawMessage) (any, *Error) {
+		return map[string]any{"header": map[string]any{"height": 7, "hash": "h", "timestamp": 1}}, nil
+	}
+	for _, s := range []*fakeRPCServer{regular, v1, v2} {
+		s.handle("block", hdr)
+	}
+	c, err := NewViewClient(&ViewClientConfig{Net: util.Mainnet, Endpoints: []string{regular.srv.URL},
+		QuorumEndpoints: []string{v1.srv.URL, v2.srv.URL}}, testLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs, err := c.BlockByHashQuorum(context.Background(), "h"); err != nil || len(hs) != 2 {
+		t.Fatalf("quorum read: %d headers, %v", len(hs), err)
+	}
+	if regular.callCount("block") != 0 || v1.callCount("block") != 1 || v2.callCount("block") != 1 {
+		t.Fatalf("quorum calls: regular %d, voters %d %d", regular.callCount("block"), v1.callCount("block"), v2.callCount("block"))
+	}
+	if _, err := c.BlockByHash(context.Background(), "h"); err != nil {
+		t.Fatal(err)
+	}
+	if regular.callCount("block") != 1 || v1.callCount("block") != 1 || v2.callCount("block") != 1 {
+		t.Fatalf("ordinary read reached a voter: regular %d, voters %d %d", regular.callCount("block"), v1.callCount("block"), v2.callCount("block"))
+	}
+
+	// The defaults: mainnet voters are their own list, without the
+	// endpoint broadcasts reach last, and Intear is never an ordinary
+	// endpoint.
+	for _, ep := range DefaultRPCEndpoints[util.Mainnet] {
+		if strings.Contains(ep, "intea") {
+			t.Fatalf("Intear is an ordinary endpoint: %v", DefaultRPCEndpoints[util.Mainnet])
+		}
+	}
+	d, err := NewViewClient(&ViewClientConfig{Net: util.Mainnet}, testLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := endpointURLs(d.quorum); !sameList(got, DefaultQuorumEndpoints[util.Mainnet]) {
+		t.Fatalf("default voters %v", got)
+	}
+	if got := endpointURLs(d.rpc); !sameList(got, DefaultRPCEndpoints[util.Mainnet]) {
+		t.Fatalf("default ordinary endpoints %v", got)
+	}
+}
+
+func endpointURLs(c *Client) []string {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	out := make([]string, len(c.endpoints))
+	for i, ep := range c.endpoints {
+		out[i] = ep.url
+	}
+	return out
+}
+
+func sameList(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}

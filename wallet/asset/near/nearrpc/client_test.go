@@ -257,3 +257,55 @@ func TestCallQuorumDeadlineKeepsErrors(t *testing.T) {
 		t.Fatalf("error answer set aside after the deadline: %d answers, %v", len(answers), err)
 	}
 }
+
+// TestCallQuorumNodeSideErrors checks that an endpoint reporting its own
+// condition abstains, while a chain answer or an unrecognized cause fails
+// the call.
+func TestCallQuorumNodeSideErrors(t *testing.T) {
+	ok := func(json.RawMessage) (any, *Error) { return "x", nil }
+	a, b, odd := newFakeRPCServer(t), newFakeRPCServer(t), newFakeRPCServer(t)
+	a.handle("query", ok)
+	b.handle("query", ok)
+	c, err := NewClient([]string{a.srv.URL, odd.srv.URL, b.srv.URL}, "", testLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cause := func(name string) *Error {
+		return &Error{Name: "HANDLER_ERROR", Code: -32000, Message: "Server error", Cause: &ErrorCause{Name: name}}
+	}
+	abstain := map[string]*Error{
+		"internal error":               {Name: "INTERNAL_ERROR", Code: -32000, Message: "Server error", Cause: &ErrorCause{Name: "INTERNAL_ERROR"}},
+		"internal error without cause": {Name: "INTERNAL_ERROR", Code: -32000, Message: "Server error"},
+		"unknown block":                cause("UNKNOWN_BLOCK"),
+		"garbage collected block":      cause("GARBAGE_COLLECTED_BLOCK"),
+		"unavailable shard":            cause("UNAVAILABLE_SHARD"),
+		"not synced yet":               cause("NOT_SYNCED_YET"),
+		"no synced blocks":             cause("NO_SYNCED_BLOCKS"),
+		"timeout":                      cause("TIMEOUT_ERROR"),
+	}
+	for name, e := range abstain {
+		odd.handle("query", func(json.RawMessage) (any, *Error) { return nil, e })
+		if answers, err := c.CallQuorum(context.Background(), "query", nil); err != nil || len(answers) != 2 {
+			t.Errorf("%s: %d answers, %v; want an abstention", name, len(answers), err)
+		}
+	}
+	fail := map[string]*Error{
+		"unknown account":             cause("UNKNOWN_ACCOUNT"),
+		"contract error":              cause("CONTRACT_EXECUTION_ERROR"),
+		"unrecognized cause":          cause("SOMETHING_NEW"),
+		"validation error":            {Name: "REQUEST_VALIDATION_ERROR", Code: -32700, Message: "Parse error", Cause: &ErrorCause{Name: "PARSE_ERROR"}},
+		"handler error without cause": {Name: "HANDLER_ERROR", Code: -32000, Message: "Server error"},
+	}
+	for name, e := range fail {
+		odd.handle("query", func(json.RawMessage) (any, *Error) { return nil, e })
+		if answers, err := c.CallQuorum(context.Background(), "query", nil); err == nil {
+			t.Errorf("%s: set aside, %d answers", name, len(answers))
+		}
+	}
+	// Two node-side abstentions leave one answer, short of the quorum.
+	b.handle("query", func(json.RawMessage) (any, *Error) { return nil, cause("NOT_SYNCED_YET") })
+	odd.handle("query", func(json.RawMessage) (any, *Error) { return nil, cause("UNAVAILABLE_SHARD") })
+	if _, err := c.CallQuorum(context.Background(), "query", nil); err == nil {
+		t.Fatal("one answer accepted after two abstentions")
+	}
+}

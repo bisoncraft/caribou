@@ -1005,9 +1005,12 @@ func (e *rheaEngine) resolveSubmission(ctx context.Context, op *RheaOp) error {
 		if search.superseding != nil {
 			return e.supersede(ctx, op, search.superseding)
 		}
-		// An unattributed nonce never rests on final evidence: only a
-		// superseding business accounts for it, and that ends the
-		// operation NOT_EXECUTED.
+		// An unattributed nonce never rests on final evidence: the
+		// operation's own exec, once found, is attributed, and a
+		// superseding business ends it NOT_EXECUTED. The
+		// unattributed-nonce override (RheaOverrideOp), which
+		// observeUnattributed dates, acknowledges the condition and
+		// resolves nothing: this search keeps running.
 		updated, err := e.updateOp(op.ID, func(o *RheaOp) bool {
 			if !resolvingSubmission(o) {
 				return false
@@ -1027,6 +1030,9 @@ func (e *rheaEngine) resolveSubmission(ctx context.Context, op *RheaOp) error {
 		if updated != nil && op.State != db.RheaStateNonceConsumedUnattributed {
 			e.log.Warnf("Withdrawal %s: %s", updated.ID, updated.Notes)
 			e.notifyWithdraw(updated)
+		}
+		if fresh, err := e.db.RheaOp(op.ID); err == nil && fresh.State == db.RheaStateNonceConsumedUnattributed && fresh.Active() {
+			e.observeUnattributed(ctx, fresh)
 		}
 		return nil
 	case nonce < op.Relayer.Nonce:

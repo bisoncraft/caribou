@@ -30,6 +30,7 @@ import (
 const (
 	usdtToken         = "usdt.tether-token.near"
 	createTxHash      = "1aqcDa8YCP1RDHMd3KSxKkfkayfzDPaaZZBi3Zfgfr7"
+	existingTxHash    = "Ey4MNC5dCdFL46w5DHayGtARHe7U4U1LWtrQRjpi84M3"
 	createdMCA        = "rhea001594.multica.near"
 	supplyDepositAddr = "0000000000000000000000000000000000000000000000000000000000000abc"
 )
@@ -260,10 +261,13 @@ type oneClickMock struct {
 	quotes      int
 	statuses    map[string]string
 	statusReads int
-	submitted   int
-	usdcPrice   float64
-	wnearPrice  float64
-	zecNear     bool
+	// statusGate, when set, runs once before the next status read is
+	// answered, outside the mock's lock.
+	statusGate func()
+	submitted  int
+	usdcPrice  float64
+	wnearPrice float64
+	zecNear    bool
 }
 
 func newOneClickMock(t *testing.T) *oneClickMock {
@@ -275,6 +279,15 @@ func newOneClickMock(t *testing.T) *oneClickMock {
 }
 
 func (m *oneClickMock) handle(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v0/status" {
+		m.mtx.Lock()
+		gate := m.statusGate
+		m.statusGate = nil
+		m.mtx.Unlock()
+		if gate != nil {
+			gate()
+		}
+	}
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
 	switch r.URL.Path {
@@ -339,6 +352,22 @@ func (m *oneClickMock) zecNearEntry() string {
 	}
 	return `,
 			{"assetId":"1cs_v1:near:nep141:zec.omft.near","decimals":8,"blockchain":"near","symbol":"ZEC","price":1,"contractAddress":"zec.omft.near"}`
+}
+
+// legReport is a 1Click SUCCESS status carrying an operation's stored
+// lists, as read in the pass that attributes them.
+func legReport(op *RheaOp) *intents.StatusResponse {
+	return &intents.StatusResponse{Status: intents.StatusSuccess, SwapDetails: intents.SwapDetails{
+		NearTxHashes: op.Leg.NearTxHashes, IntentHashes: op.Leg.IntentHashes,
+	}}
+}
+
+// setStatusGate sets a function run once before the next status read is
+// answered.
+func (m *oneClickMock) setStatusGate(gate func()) {
+	m.mtx.Lock()
+	defer m.mtx.Unlock()
+	m.statusGate = gate
 }
 
 // setQuote sets the quoted delivery and minimum delivery.
@@ -1101,7 +1130,7 @@ func TestRheaSupplyUnresolvedReconciles(t *testing.T) {
 	raw := readRheaTestdata(t, "tx-create-supply-1aqcDa8Y.json")
 	msg := createTreeMsg(t, raw)
 	// rig returns a supply rig whose chain serves the given transactions,
-	// with an unresolved creation supply reporting unknownhash.
+	// with an unresolved creation supply whose list the first status sets.
 	rig := func(txs map[string][]byte) (*supplyRig, *RheaOp) {
 		r := newSupplyRig(t, false)
 		for h, b := range txs {
@@ -1112,7 +1141,7 @@ func TestRheaSupplyUnresolvedReconciles(t *testing.T) {
 			AccountManager: rhea.Mainnet.AccountManager, CreatedAt: time.Now(),
 			Leg: &db.RheaLeg{
 				DepositAddress: supplyDepositAddr, Recipient: rhea.Mainnet.AccountManager, Status: intents.StatusSuccess,
-				CustomRecipientMsg: msg, NearTxHashes: []string{"unknownhash"},
+				CustomRecipientMsg: msg,
 			},
 		}
 		if err := r.rig.db.StoreRheaOp(op); err != nil {
@@ -1213,7 +1242,7 @@ func TestRheaSupplyUnresolvedReconciles(t *testing.T) {
 
 	// Attribution backs off while the transaction list is unchanged.
 	r, op = rig(map[string][]byte{createTxHash: raw})
-	r.mock.setStatus(supplyDepositAddr, intents.StatusSuccess, "unknownhash")
+	r.mock.setStatus(supplyDepositAddr, intents.StatusSuccess, existingTxHash)
 	if err := r.eng.pollSupply(tCtx, op); err != nil {
 		t.Fatal(err)
 	}
@@ -1233,6 +1262,18 @@ func TestRheaSupplyUnresolvedReconciles(t *testing.T) {
 	if got := state(r); got.State != db.RheaStateDeliveryUnresolved {
 		t.Fatalf("status read during backoff: %+v", got)
 	}
+	r.elapse(rheaAttrMaxDelay)
+	if err := r.eng.pollSupply(tCtx, state(r)); err != nil {
+		t.Fatal(err)
+	}
+	// The transaction the corrected list dropped is still read: while it
+	// is unreadable, the delivery stays unresolved.
+	if got := state(r); got.State != db.RheaStateDeliveryUnresolved || !strings.Contains(got.Notes, existingTxHash) {
+		t.Fatalf("corrected hash list with the dropped transaction unreadable: %+v (%s)", got, got.Notes)
+	}
+	r.chain.mtx.Lock()
+	r.chain.txs[existingTxHash] = readRheaTestdata(t, "tx-supply-existing-Ey4MNC5d.json")
+	r.chain.mtx.Unlock()
 	r.elapse(rheaAttrMaxDelay)
 	if err := r.eng.pollSupply(tCtx, state(r)); err != nil {
 		t.Fatal(err)
@@ -1295,7 +1336,7 @@ func TestRheaAttributeOpSelection(t *testing.T) {
 	// A status for another transaction than the one asked for is refused.
 	op, r := run("different-hash")
 	r.chain.txs["different-hash"] = raw
-	if err := r.eng.attributeOp(tCtx, op, true); err != nil {
+	if err := r.eng.attributeOp(tCtx, op, legReport(op)); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := r.rig.db.RheaOp("op"); got.State != db.RheaStateDeliveryUnresolved || !strings.Contains(got.Notes, "describes") {
@@ -1316,7 +1357,7 @@ func TestRheaAttributeOpSelection(t *testing.T) {
 			}
 		}
 	})
-	if err := r.eng.attributeOp(tCtx, op, true); err != nil {
+	if err := r.eng.attributeOp(tCtx, op, legReport(op)); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := r.rig.db.RheaOp("op"); got.State != db.RheaStateSupplied {
@@ -1327,7 +1368,7 @@ func TestRheaAttributeOpSelection(t *testing.T) {
 	op, r = run(createTxHash, "copy")
 	r.chain.txs[createTxHash] = raw
 	r.chain.txs["copy"] = rehash("copy", nil)
-	if err := r.eng.attributeOp(tCtx, op, true); err != nil {
+	if err := r.eng.attributeOp(tCtx, op, legReport(op)); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := r.rig.db.RheaOp("op"); got.State != db.RheaStateDeliveryUnresolved || !strings.Contains(got.Notes, "2 reported") {
@@ -1351,7 +1392,7 @@ func TestRheaAttributeOpSelection(t *testing.T) {
 			out["logs"] = kept
 		}
 	})
-	if err := r.eng.attributeOp(tCtx, op, true); err != nil {
+	if err := r.eng.attributeOp(tCtx, op, legReport(op)); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := r.rig.db.RheaOp("op"); got.State != db.RheaStateDeliveryUnresolved || !strings.Contains(got.Notes, "not final") {
@@ -1361,7 +1402,7 @@ func TestRheaAttributeOpSelection(t *testing.T) {
 	// A repeated hash is the same transaction, not a second delivery.
 	op, r = run(createTxHash, createTxHash)
 	r.chain.txs[createTxHash] = raw
-	if err := r.eng.attributeOp(tCtx, op, true); err != nil {
+	if err := r.eng.attributeOp(tCtx, op, legReport(op)); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := r.rig.db.RheaOp("op"); got.State != db.RheaStateSupplied {

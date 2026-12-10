@@ -19,6 +19,11 @@ type ViewClientConfig struct {
 	Net util.Network
 	// Endpoints overrides DefaultRPCEndpoints[Net].
 	Endpoints []string
+	// QuorumEndpoints overrides DefaultQuorumEndpoints[Net]. With none
+	// configured, quorum reads ask Endpoints when they are set, and
+	// otherwise DefaultQuorumEndpoints[Net], falling back to the regular
+	// endpoints.
+	QuorumEndpoints []string
 	// ArchivalEndpoints overrides DefaultArchivalRPCEndpoints[Net]. With
 	// none configured, TxStatus reports old transactions as unknown.
 	ArchivalEndpoints []string
@@ -34,6 +39,7 @@ type ViewClientConfig struct {
 // and block references describe what the answering endpoint reported.
 type ViewClient struct {
 	rpc      *Client
+	quorum   *Client // the voters of quorum reads
 	archival *Client // nil when no archival endpoint is configured
 }
 
@@ -50,10 +56,21 @@ func NewViewClient(cfg *ViewClientConfig, log util.Logger) (*ViewClient, error) 
 	if err != nil {
 		return nil, err
 	}
+	qeps := cfg.QuorumEndpoints
+	if len(qeps) == 0 && len(cfg.Endpoints) == 0 {
+		qeps = DefaultQuorumEndpoints[cfg.Net]
+	}
+	if len(qeps) == 0 {
+		qeps = eps
+	}
+	quorum, err := NewClient(qeps, cfg.TorProxy, log.SubLogger("QUORUM"))
+	if err != nil {
+		return nil, err
+	}
 	// The simnet harness runs one node, which is its own quorum. Every
 	// other network needs two answering endpoints for a corroboration.
-	rpc.singleQuorum = cfg.Net == util.Simnet
-	c := &ViewClient{rpc: rpc}
+	quorum.singleQuorum = cfg.Net == util.Simnet
+	c := &ViewClient{rpc: rpc, quorum: quorum}
 	archEps := cfg.ArchivalEndpoints
 	if len(archEps) == 0 {
 		archEps = DefaultArchivalRPCEndpoints[cfg.Net]
@@ -142,8 +159,8 @@ func (c *ViewClient) CallFunction(ctx context.Context, contractID, method string
 }
 
 // CallFunctionQuorum runs a view call at the block named by blockHash on
-// every configured regular endpoint (see Client.CallQuorum) and returns
-// the answering endpoints' results. It is for corroborating a chain fact
+// every quorum voter (ViewClientConfig.QuorumEndpoints; see
+// Client.CallQuorum) and returns the answering endpoints' results. It is for corroborating a chain fact
 // before acting on it irreversibly; the caller requires every result to
 // agree. An endpoint that does not know the block abstains. An answer that
 // cannot be decoded, reports a contract error, or is for another block
@@ -155,7 +172,7 @@ func (c *ViewClient) CallFunctionQuorum(ctx context.Context, contractID, method 
 	if len(args) == 0 {
 		args = []byte("{}")
 	}
-	answers, err := c.rpc.CallQuorum(ctx, "query", map[string]any{
+	answers, err := c.quorum.CallQuorum(ctx, "query", map[string]any{
 		"request_type": "call_function",
 		"account_id":   contractID,
 		"method_name":  method,
@@ -321,7 +338,7 @@ func (c *ViewClient) BlockByHashQuorum(ctx context.Context, blockHash string) ([
 	if blockHash == "" {
 		return nil, fmt.Errorf("BlockByHashQuorum needs a named block")
 	}
-	answers, err := c.rpc.CallQuorum(ctx, "block", map[string]any{"block_id": blockHash})
+	answers, err := c.quorum.CallQuorum(ctx, "block", map[string]any{"block_id": blockHash})
 	if err != nil {
 		return nil, err
 	}
