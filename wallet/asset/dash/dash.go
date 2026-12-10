@@ -39,6 +39,7 @@ var (
 	// wallets_mobile.go.
 	WalletInfo = &asset.WalletInfo{
 		Name:             "Dash",
+		AssetClass:       util.AssetClassCoins,
 		UnitInfo:         UnitInfo,
 		AvailableWallets: availableWallets,
 		BlockchainClass:  asset.BlockchainClassUTXO,

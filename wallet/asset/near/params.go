@@ -85,8 +85,9 @@ var (
 	// cross-checked as genuinely deployed, non-deleted NEAR accounts via
 	// the nearblocks.io indexer API.
 	TokenUSDC = &Token{
-		Name:     "USDC",
-		Decimals: 6,
+		Name:       "USDC",
+		AssetClass: util.AssetClassCash,
+		Decimals:   6,
 		UnitInfo: util.UnitInfo{
 			AtomicUnit: "µUSD",
 			Conventional: util.Denomination{
@@ -110,6 +111,7 @@ var (
 // Token describes a NEP-141 fungible token supported alongside native NEAR.
 type Token struct {
 	Name         string
+	AssetClass   util.AssetClass
 	Decimals     int
 	UnitInfo     util.UnitInfo
 	NetContracts map[util.Network]string

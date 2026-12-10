@@ -85,7 +85,8 @@ var (
 	// the networks it issues USDT on. USDT is not registered here (see
 	// reviews/stablecoin-support-plan.md Step 3).
 	TokenUSDC = &Token{
-		Name: "USDC",
+		Name:       "USDC",
+		AssetClass: util.AssetClassCash,
 		// Hex encoding of ASCII "USDC" left-justified at byte 0, per
 		// Circle's non-standard XRPL currency code.
 		Currency: "5553444300000000000000000000000000000000",
@@ -118,6 +119,7 @@ var (
 // Token describes an issued currency supported alongside native XRP.
 type Token struct {
 	Name       string
+	AssetClass util.AssetClass
 	Currency   string
 	Decimals   int
 	UnitInfo   util.UnitInfo

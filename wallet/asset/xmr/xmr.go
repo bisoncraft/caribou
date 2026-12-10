@@ -109,6 +109,7 @@ var (
 	// WalletInfo defines general information about a Monero wallet.
 	WalletInfo = &asset.WalletInfo{
 		Name:             "Monero",
+		AssetClass:       util.AssetClassCoins,
 		UnitInfo:         UnitInfo,
 		AvailableWallets: []*asset.WalletDefinition{nativeWalletDefinition},
 		Network: &asset.Network{

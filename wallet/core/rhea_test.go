@@ -1148,7 +1148,8 @@ func TestStartRheaEngine(t *testing.T) {
 	// registers no real asset of its own.
 	const rateAssetID = 0x7e57a7e
 	asset.Register(rateAssetID, &tDriver{winfo: &asset.WalletInfo{
-		UnitInfo: util.UnitInfo{Conventional: util.Denomination{Unit: "TRATE", ConversionFactor: 1e8}},
+		AssetClass: util.AssetClassCoins,
+		UnitInfo:   util.UnitInfo{Conventional: util.Denomination{Unit: "TRATE", ConversionFactor: 1e8}},
 	}}, true)
 	src := newCommonRateSource(nil)
 	src.fiatRates[rateAssetID] = &fiatRateInfo{rate: 3, lastUpdate: time.Now()}

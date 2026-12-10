@@ -70,7 +70,9 @@ func withDriver(assetID uint32, f func(Driver) error) error {
 	return f(drv)
 }
 
-// Register should be called by the init function of an asset's package.
+// Register should be called by the init function of an asset's package. It
+// panics if the driver's WalletInfo lacks a conversion factor or a valid
+// AssetClass.
 func Register(assetID uint32, driver Driver, overwrite ...bool) {
 	driversMtx.Lock()
 	defer driversMtx.Unlock()
@@ -84,12 +86,17 @@ func Register(assetID uint32, driver Driver, overwrite ...bool) {
 	if driver.Info().UnitInfo.Conventional.ConversionFactor == 0 {
 		panic(fmt.Sprint("asset: Registered driver doesn't have a conventional conversion factor set in the wallet info ", assetID))
 	}
+	if c := driver.Info().AssetClass; !c.IsValid() {
+		panic(fmt.Sprintf("asset: Registered driver for asset %d has invalid asset class %q", assetID, c))
+	}
 	drivers[assetID] = driver
 }
 
 // RegisterToken should be called to register tokens. If no nets are specified
 // the token will be registered for all networks. The user must invoke
-// SetNetwork to enable net-based filtering of package function output.
+// SetNetwork to enable net-based filtering of package function output. It
+// panics if the token's network is not registered or the token lacks a valid
+// AssetClass.
 func RegisterToken(
 	tokenID uint32,
 	token *util.Token,
@@ -105,6 +112,9 @@ func RegisterToken(
 	_, exists := drivers[token.NetworkID]
 	if !exists {
 		panic(fmt.Sprintf("token %d's network asset %d isn't registered", tokenID, token.NetworkID))
+	}
+	if !token.AssetClass.IsValid() {
+		panic(fmt.Sprintf("token %d has invalid asset class %q", tokenID, token.AssetClass))
 	}
 	tokens[tokenID] = &nettedToken{
 		Token: &Token{

@@ -17,6 +17,10 @@ declare global {
   }
 }
 
+// AssetClass is the part of the portfolio an asset belongs to, mirroring
+// util.AssetClass. Every asset has exactly one class.
+export type AssetClass = 'Gold' | 'Cash' | 'Coins' | 'Investments'
+
 export interface SupportedAsset {
   id: number
   symbol: string
@@ -30,6 +34,9 @@ export interface SupportedAsset {
   // asset (WETH -> ETH). Computed by the backend (core.normalizeTickerUnit),
   // which is the single source of the mapping.
   tickerGroup: string
+  // assetClass is the asset's class. Every member of a ticker group has the
+  // same class.
+  assetClass: AssetClass
 }
 
 export interface Token {

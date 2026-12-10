@@ -263,8 +263,9 @@ var (
 
 	// WalletInfo defines some general information about a Decred wallet.
 	WalletInfo = &asset.WalletInfo{
-		Name:     "Decred",
-		UnitInfo: UnitInfo,
+		Name:       "Decred",
+		AssetClass: util.AssetClassCoins,
+		UnitInfo:   UnitInfo,
 		AvailableWallets: []*asset.WalletDefinition{
 			spvWalletDefinition,
 			{

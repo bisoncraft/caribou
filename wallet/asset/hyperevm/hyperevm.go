@@ -43,6 +43,7 @@ var (
 	// address over either chain must stay reachable by this wallet.
 	WalletInfo = asset.WalletInfo{
 		Name:             "HyperEVM",
+		AssetClass:       util.AssetClassCoins,
 		UnitInfo:         UnitInfo,
 		AvailableWallets: []*asset.WalletDefinition{rpcWalletDefinition},
 		BlockchainClass:  asset.BlockchainClassEVM,

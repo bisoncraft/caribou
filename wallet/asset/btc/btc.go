@@ -46,6 +46,7 @@ var (
 	// mobile. See wallets_desktop.go and wallets_mobile.go.
 	WalletInfo = &asset.WalletInfo{
 		Name:             "Bitcoin",
+		AssetClass:       util.AssetClassCoins,
 		UnitInfo:         UnitInfo,
 		AvailableWallets: availableWallets,
 		BlockchainClass:  asset.BlockchainClassUTXO,

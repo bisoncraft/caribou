@@ -130,12 +130,42 @@ func (ui *UnitInfo) FormatSignedAtoms(v int64, plusSign ...bool) string {
 	return "-" + ui.FormatAtoms(uint64(-v))
 }
 
+// AssetClass is the part of the portfolio an asset belongs to. Every
+// registered asset has exactly one class, so class totals partition the
+// portfolio and each asset has one class view to open. Properties that can
+// combine (yield bearing, redeemable, wrapped) are not classes.
+type AssetClass string
+
+const (
+	// AssetClassGold is tokenized physical gold, e.g. PAXG and XAUT.
+	AssetClassGold AssetClass = "Gold"
+	// AssetClassCash is fiat-pegged stablecoins, e.g. USDC and USDT.
+	AssetClassCash AssetClass = "Cash"
+	// AssetClassCoins is the native coin of each network, e.g. BTC and ETH,
+	// and tokens that track no outside asset.
+	AssetClassCoins AssetClass = "Coins"
+	// AssetClassInvestments is tokenized stocks and funds.
+	AssetClassInvestments AssetClass = "Investments"
+)
+
+// IsValid is true for the defined AssetClass constants.
+func (c AssetClass) IsValid() bool {
+	switch c {
+	case AssetClassGold, AssetClassCash, AssetClassCoins, AssetClassInvestments:
+		return true
+	}
+	return false
+}
+
 // Token is a generic representation of a token-type asset.
 type Token struct {
 	// NetworkID is the asset ID of the network (chain) this token lives on.
 	NetworkID uint32 `json:"networkID"`
 	// Name is the display name of the token asset.
 	Name string `json:"name"`
+	// AssetClass is the token's class. It is independent of the network's
+	// class: a stablecoin on Ethereum is Cash, while ETH is Coins.
+	AssetClass AssetClass `json:"assetClass"`
 	// UnitInfo is the UnitInfo for the token.
 	UnitInfo UnitInfo `json:"unitInfo"`
 }

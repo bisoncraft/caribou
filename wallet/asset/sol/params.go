@@ -58,8 +58,9 @@ var (
 	// points at the testnet cluster, and util.Network has no separate Devnet
 	// value), so no testnet mint is listed here — same as USDT below.
 	TokenUSDC = &Token{
-		Name:     "USDC",
-		Decimals: 6,
+		Name:       "USDC",
+		AssetClass: util.AssetClassCash,
+		Decimals:   6,
 		UnitInfo: util.UnitInfo{
 			AtomicUnit: "µUSD",
 			Conventional: util.Denomination{
@@ -83,8 +84,9 @@ var (
 	// Solana Explorer, Solscan, Phantom, and OpenSea (2026-07-13). No
 	// devnet mint is known, so USDT is mainnet-only for now.
 	TokenUSDT = &Token{
-		Name:     "Tether",
-		Decimals: 6,
+		Name:       "Tether",
+		AssetClass: util.AssetClassCash,
+		Decimals:   6,
 		UnitInfo: util.UnitInfo{
 			AtomicUnit: "microUSD",
 			Conventional: util.Denomination{
@@ -101,8 +103,9 @@ var (
 
 // Token describes an SPL token supported alongside native SOL.
 type Token struct {
-	Name     string
-	Decimals uint8
-	UnitInfo util.UnitInfo
-	NetMints map[util.Network]string
+	Name       string
+	AssetClass util.AssetClass
+	Decimals   uint8
+	UnitInfo   util.UnitInfo
+	NetMints   map[util.Network]string
 }
