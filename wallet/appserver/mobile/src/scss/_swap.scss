@@ -422,6 +422,16 @@
   &.current {
     color: var(--text-color);
   }
+
+  &.failed {
+    color: var(--text-error);
+  }
+}
+
+.swap-step-sub {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-grey);
 }
 
 .swap-step-dot {
@@ -438,6 +448,11 @@
     background: var(--accent-strong);
     border-color: var(--accent-strong);
     color: var(--accent-contrast);
+  }
+
+  .failed & {
+    border-color: var(--text-error);
+    color: var(--text-error);
   }
 
   .current & {

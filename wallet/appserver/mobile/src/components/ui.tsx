@@ -1,6 +1,33 @@
-import { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, useEffect, useRef, useState } from 'react'
+import { HTMLAttributes, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import t from '@caribou/shared/intl'
 import { openExternal } from '../bridge'
+
+// ChipRow is a row of chips that scrolls sideways. While chips lie past its
+// end it carries the class "more", which fades the end out, so a row cut by
+// the edge reads as one that scrolls.
+export function ChipRow ({ className, children, ...rest }: HTMLAttributes<HTMLDivElement>) {
+  const ref = useRef<HTMLDivElement>(null)
+  const [more, setMore] = useState(false)
+  const check = () => {
+    const el = ref.current
+    if (el) setMore(el.scrollLeft + el.clientWidth < el.scrollWidth - 1)
+  }
+  // The chips change with each render, so the overflow is measured after
+  // each one; scrolling and resizing measure it again.
+  useLayoutEffect(check)
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    el.addEventListener('scroll', check, { passive: true })
+    const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(check)
+    ro?.observe(el)
+    return () => {
+      el.removeEventListener('scroll', check)
+      ro?.disconnect()
+    }
+  }, [])
+  return <div ref={ref} className={`${className ?? ''}${more ? ' more' : ''}`} {...rest}>{children}</div>
+}
 
 // Icon renders an icon-font glyph by its ico-* name.
 export function Icon ({ name, className }: { name: string, className?: string }) {
@@ -179,10 +206,11 @@ export function PasswordField ({ value, onChange, placeholder, autoComplete, aut
   )
 }
 
-// Segments is the setup progress bar: `of` segments, the first `n` filled.
-export function Segments ({ n, of }: { n: number, of: number }) {
+// Segments is a step progress bar: `of` segments, the first `n` filled.
+// label names it for assistive technology, the setup progress by default.
+export function Segments ({ n, of, label }: { n: number, of: number, label?: string }) {
   return (
-    <div className='segs' role='progressbar' aria-label={t('Setup progress')} aria-valuemin={1} aria-valuemax={of} aria-valuenow={n}>
+    <div className='segs' role='progressbar' aria-label={label ?? t('Setup progress')} aria-valuemin={1} aria-valuemax={of} aria-valuenow={n}>
       {Array.from({ length: of }, (_, i) => <span key={i} className={i < n ? 'on' : ''} />)}
     </div>
   )

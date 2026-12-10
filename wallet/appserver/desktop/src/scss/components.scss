@@ -1428,3 +1428,282 @@ button.swap-cta {
     bottom: -2px;
   }
 }
+
+// -----------------------------------------------------------------------
+// Gold view. Gold is drawn in the --metal tokens, which stay yellow in every
+// theme; --gold is orange in cool.
+
+// Wrapping rows of chips, buttons and columns.
+.gold-wrap {
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+// The holding card's two columns and the full-width row beneath them.
+.gold-columns {
+  gap: 1.75rem 2rem;
+}
+
+.gold-col-main {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+// The drawing is the view's centerpiece, so its column takes about 55% of
+// the card: some 400px at the 1024px minimum window width.
+.gold-col-art {
+  flex: 0 0 calc(55% - 1rem);
+  min-width: 0;
+  gap: 0.25rem;
+}
+
+.gold-full {
+  flex: 1 1 100%;
+}
+
+.gold-card {
+  background-color: var(--surface);
+  border-radius: 12px;
+}
+
+.gold-intro {
+  flex: 1 1 320px;
+  min-width: 0;
+  max-width: 60ch;
+}
+
+.gold-intro-wide {
+  max-width: 64ch;
+}
+
+// The remark under the unit chips keeps two lines of room, so switching
+// units does not move the card's height.
+.gold-remark {
+  min-height: 3em;
+  max-width: 52ch;
+}
+
+.gold-numeral {
+  line-height: 1.1;
+  letter-spacing: -0.015em;
+}
+
+.gold-normal {
+  font-weight: normal;
+}
+
+// The drawing hangs 10px into the card's padding on the left, where its
+// canvas margin sits.
+.gold-art {
+  margin-left: -10px;
+}
+
+.gold-next-art {
+  flex: 0 0 200px;
+  max-width: 100%;
+  margin-left: -10px;
+}
+
+.gold-next-body {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.gold-progress {
+  height: 10px;
+  border-radius: 999px;
+  background-color: var(--form-input-bg);
+  overflow: hidden;
+}
+
+.gold-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background-color: var(--metal-fill);
+}
+
+// The Gold leaf / Solid gold switch: one bordered group of two segments,
+// the chosen one filled with the accent.
+.gold-segmented {
+  padding: 2px;
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+
+  button {
+    padding: 0.2rem 0.9rem;
+    border: none;
+    border-radius: 999px;
+
+    &.selected {
+      background-color: var(--accent-strong);
+      color: var(--accent-contrast);
+    }
+  }
+}
+
+.gold-new {
+  border-radius: 999px;
+  background-color: var(--metal-fill);
+  color: var(--metal-contrast);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+// Ladder and kind chips: a rung reached is outlined in gold, the reference
+// is filled with it.
+.metal-chip {
+  &.done {
+    color: var(--metal);
+    border-color: color-mix(in srgb, var(--metal) 45%, transparent);
+  }
+
+  &.pressed,
+  &.pressed:hover {
+    background-color: var(--metal-fill);
+    border-color: var(--metal-fill);
+    color: var(--metal-contrast);
+  }
+}
+
+.gold-more-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.gold-more-unit {
+  border-radius: 8px;
+  border-color: transparent;
+  white-space: normal;
+
+  &.selected {
+    border-color: var(--accent-border);
+  }
+}
+
+.gold-obs-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.5rem;
+}
+
+.gold-obs {
+  border-top: 2px solid var(--metal-fill);
+}
+
+.gold-table-head th {
+  text-transform: uppercase;
+}
+
+// The name column holds the logo, the token name and its network on one
+// line each at the 1024px minimum width.
+.gold-th-name {
+  width: 32%;
+}
+
+.gold-usd-field {
+  min-height: 44px;
+  background-color: var(--form-input-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+}
+
+// Scoped under the field so it outranks the base input[type=text] rule.
+.gold-usd-field .gold-usd-input {
+  width: 96px;
+  border: 0;
+  outline: 0;
+  background-color: transparent;
+  color: var(--text-color);
+}
+
+// Buy gold and Sell gold dialogs.
+form.modal.gold-trade {
+  width: 400px;
+  border-radius: 16px;
+}
+
+.gold-icon-button {
+  border: none;
+  background: none;
+}
+
+// The amount field: a large numeral with its unit beside it. The field, not
+// the input inside it, shows focus.
+.gold-amount-field {
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background-color: var(--form-input-bg);
+
+  &:focus-within {
+    border-color: var(--accent-border);
+  }
+}
+
+// The field's own size class sets the numeral's size; the base input rule
+// would otherwise hold it at 18px.
+input[type=text].gold-amount-input {
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-size: inherit;
+}
+
+// A row of the Pay with and Get paid in lists.
+// A dialog row's label stays on one line; a long value wraps instead.
+.gold-line-label {
+  white-space: nowrap;
+}
+
+// The value shrinks to the room the label leaves, and a button in it wraps
+// rather than keeping the base rule's single line.
+.gold-line-value {
+  min-width: 0;
+
+  button {
+    white-space: normal;
+  }
+}
+
+.gold-pick-row {
+  border-radius: 10px;
+  white-space: normal;
+
+  &.selected {
+    border-color: var(--accent-border);
+    background-color: var(--form-input-bg);
+  }
+
+  &:disabled {
+    opacity: 0.6;
+  }
+}
+
+.gold-other-list {
+  max-height: 360px;
+}
+
+.gold-stages {
+  list-style: none;
+}
+
+// A progress stage's mark: an empty ring waiting, a filled check done.
+.gold-stage {
+  border: 2px solid var(--border-color);
+  border-radius: 50%;
+
+  &.done {
+    border-color: var(--metal-fill);
+    background-color: var(--metal-fill);
+    color: var(--metal-contrast);
+  }
+
+  &.current {
+    border-color: transparent;
+  }
+
+  &.failed {
+    border-color: var(--text-warning);
+  }
+}

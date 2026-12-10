@@ -2,7 +2,8 @@ import { useState, useEffect, FormEvent } from 'react'
 import t, { tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { postJSON } from '@caribou/shared/http'
-import { AssetVariant } from '@caribou/shared/assets'
+import { ActivateLabels, AssetVariant } from '@caribou/shared/assets'
+import { FormData } from '@caribou/shared/registry'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import Spinner from './Spinner'
 import { useModalBusy } from './modalBusy'
@@ -15,6 +16,13 @@ const walletTypeSPV = 'SPV'
 
 interface ActivateAssetParams {
   ticker: string
+  // returnTo is the form to open once activation succeeds, so a dialog
+  // series that needed the asset (Buy gold, Sell gold) resumes. Cancelling
+  // still closes.
+  returnTo?: FormData
+  // labels replaces the icon buttons with worded ones and the description
+  // with one line, for a caller that names its purpose (Buy gold).
+  labels?: ActivateLabels
 }
 
 const noSubmit = (e: FormEvent) => e.preventDefault()
@@ -45,10 +53,11 @@ interface NetworkRow {
   errMsg: string
 }
 
-export default function ActivateAsset ({ ticker }: ActivateAssetParams) {
+export default function ActivateAsset ({ ticker, returnTo, labels }: ActivateAssetParams) {
   const ta = app.tickerMap?.[ticker]
 
   const close = () => app.setForm({ form: '', data: {} })
+  const done = () => app.setForm(returnTo ?? { form: '', data: {} })
 
   if (!ta) {
     return (
@@ -67,10 +76,10 @@ export default function ActivateAsset ({ ticker }: ActivateAssetParams) {
 
   if (!isMultiNet) {
     // Single native asset — simple confirm flow as before.
-    return <NativeActivate ticker={ticker} close={close} />
+    return <NativeActivate ticker={ticker} close={close} done={done} labels={labels} />
   }
 
-  return <MultiNetActivate ticker={ticker} close={close} />
+  return <MultiNetActivate ticker={ticker} close={close} done={done} labels={labels} />
 }
 
 // SpvInfoPopover is a small popover that explains the "Increased security and
@@ -94,7 +103,7 @@ function SpvInfoPopover ({ onClose }: { onClose: () => void }) {
 // For assets that support both Electrum and SPV (BIP-157/158) wallet types
 // (currently BTC and LTC), it defaults to Electrum and provides an
 // "Increased security and privacy mode" checkbox to opt into SPV.
-function NativeActivate ({ ticker, close }: { ticker: string, close: () => void }) {
+function NativeActivate ({ ticker, close, done, labels }: { ticker: string, close: () => void, done: () => void, labels?: ActivateLabels }) {
   const [submitting, setSubmitting] = useState(false)
   const [err, setErr] = useState('')
   const [spvMode, setSpvMode] = useState(false)
@@ -152,7 +161,7 @@ function NativeActivate ({ ticker, close }: { ticker: string, close: () => void 
       setErr(r.errMsg || r.msg || t('Failed to activate asset'))
       return
     }
-    close()
+    done()
   }
 
   const toggleInfo = () => setShowInfo(v => !v)
@@ -195,20 +204,30 @@ function NativeActivate ({ ticker, close }: { ticker: string, close: () => void 
           </div>
         )}
       </div>
+      {labels && <div className="px-3 pb-2 fs14 grey text-center">{labels.note}</div>}
       <div className="d-flex px-3 pb-3">
-        <button type="button" className="flex-grow-1 me-2 fs16 has-tip flex-center" aria-label={t('Cancel')}
-          onClick={close} disabled={submitting}><span className="ico-close" /></button>
-        <button type="button" className="feature flex-grow-1 fs16 has-tip flex-center" aria-label={t('Activate Now')}
-          onClick={submit} disabled={submitting}>
-          {submitting ? <Spinner /> : <span className="ico-check" />}
-        </button>
+        {labels
+          ? <>
+              <button type="button" className="flex-grow-1 me-2 fs14 demi flex-center" onClick={close} disabled={submitting}>{labels.cancel}</button>
+              <button type="button" className="feature flex-grow-1 fs14 demi flex-center" onClick={submit} disabled={submitting}>
+                {submitting ? <Spinner /> : labels.confirm}
+              </button>
+            </>
+          : <>
+              <button type="button" className="flex-grow-1 me-2 fs16 has-tip flex-center" aria-label={t('Cancel')}
+                onClick={close} disabled={submitting}><span className="ico-close" /></button>
+              <button type="button" className="feature flex-grow-1 fs16 has-tip flex-center" aria-label={t('Activate Now')}
+                onClick={submit} disabled={submitting}>
+                {submitting ? <Spinner /> : <span className="ico-check" />}
+              </button>
+            </>}
       </div>
     </form>
   )
 }
 
 // MultiNetActivate handles tokens that exist on multiple networks.
-function MultiNetActivate ({ ticker, close }: { ticker: string, close: () => void }) {
+function MultiNetActivate ({ ticker, close, done, labels }: { ticker: string, close: () => void, done: () => void, labels?: ActivateLabels }) {
   const ta = app.tickerMap![ticker]
 
   // Build initial row state: one row per unique network that has a distinct variant.
@@ -293,12 +312,12 @@ function MultiNetActivate ({ ticker, close }: { ticker: string, close: () => voi
     .filter(r => !isNetworkActive(r.v) && r.checked)
     .every(r => r.status === 'done')
 
-  // Close after a successful batch via effect — calling close() (which
+  // Close after a successful batch via effect — calling done() (which
   // does app.setForm) directly in render mutates a parent during a
   // child's render, which React rejects.
   useEffect(() => {
-    if (allSucceeded) close()
-  }, [allSucceeded, close])
+    if (allSucceeded) done()
+  }, [allSucceeded, done])
 
   if (allSucceeded) return null
 
@@ -311,9 +330,11 @@ function MultiNetActivate ({ ticker, close }: { ticker: string, close: () => voi
         <span>{tvar('Activate {{ name }}', { name: ta.name })}</span>
       </header>
       <div className="px-3 pb-2 fs14 grey text-center">
-        {rows.length === 1
-          ? tvar('{{ name }} is a token on the {{ network }} network.', { name: ta.name, network: rows[0].networkName })
-          : tvar('{{ name }} is available on multiple networks. Which networks would you like to activate?', { name: ta.name })}
+        {labels
+          ? labels.note
+          : rows.length === 1
+            ? tvar('{{ name }} is a token on the {{ network }} network.', { name: ta.name, network: rows[0].networkName })
+            : tvar('{{ name }} is available on multiple networks. Which networks would you like to activate?', { name: ta.name })}
       </div>
       <div className="pb-2">
         {rows.map(row => {
@@ -385,8 +406,16 @@ function MultiNetActivate ({ ticker, close }: { ticker: string, close: () => voi
         </div>
       )}
       <div className="d-flex px-3 pb-3">
-        {phase !== 'done'
-          ? <>
+        {phase !== 'done' && labels && (
+          <>
+            <button type="button" className="flex-grow-1 me-2 fs14 demi flex-center" onClick={close} disabled={isRunning}>{labels.cancel}</button>
+            <button type="button" className="feature flex-grow-1 fs14 demi flex-center" onClick={activate} disabled={!anyChecked || isRunning}>
+              {isRunning ? <Spinner /> : labels.confirm}
+            </button>
+          </>
+        )}
+        {phase !== 'done' && !labels && (
+          <>
               <button type="button" className="flex-grow-1 me-2 fs16 has-tip flex-center" aria-label={t('Cancel')}
                 onClick={close} disabled={isRunning}><span className="ico-close" /></button>
               <button
@@ -398,12 +427,12 @@ function MultiNetActivate ({ ticker, close }: { ticker: string, close: () => voi
               >
                 {isRunning ? <Spinner /> : <span className="ico-check" />}
               </button>
-            </>
-          : (
-            <button type="button" className="flex-grow-1 fs16 has-tip flex-center" aria-label={t('Close')}
-              onClick={close}><span className="ico-check" /></button>
-            )
-        }
+          </>
+        )}
+        {phase === 'done' && (
+          <button type="button" className="flex-grow-1 fs16 has-tip flex-center" aria-label={t('Close')}
+            onClick={close}><span className="ico-check" /></button>
+        )}
       </div>
     </form>
   )

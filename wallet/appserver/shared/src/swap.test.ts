@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import app from './application'
 import Doc from './doc'
-import { makeAsset, makeUnitInfo, makeUser, makeWallet, resetApp } from './testUtils'
+import { makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
 import { IntentsAsset, IntentsSwap, StateKnownDepositTx, StateProcessing, StateSuccess } from './intents'
-import { WalletTransaction } from './registry'
+import { SupportedAsset, WalletTransaction } from './registry'
 import {
-  activeStep, bridgeTrust, displayBalance, plainAtoms, plainUSD, slippagePct, swapPickList, swapProgressInfo, unitInfoFor
+  activeStep, bridgeTrust, custodyEntries, displayBalance, plainAtoms, plainUSD, slippagePct, swapPickList, swapProgressInfo, unitInfoFor
 } from './swap'
 
 function intentsAsset (assetID: number, symbol: string, overrides: Partial<IntentsAsset> = {}): IntentsAsset {
@@ -54,6 +54,36 @@ beforeEach(() => {
 
 afterEach(() => {
   resetApp()
+})
+
+describe('custodyEntries', () => {
+  function tokenOnEth (id: number, symbol: string, unit: string) {
+    return makeAsset(id, symbol, { unitInfo: makeUnitInfo(unit, 1e6), token: { networkID: 60, name: unit, unitInfo: makeUnitInfo(unit, 1e6), definition: makeWalletDefinition(), contractAddress: '' } } as Partial<SupportedAsset>)
+  }
+
+  beforeEach(() => {
+    app.user = makeUser([
+      makeAsset(0, 'btc', { unitInfo: makeUnitInfo('BTC') }),
+      makeAsset(60, 'eth', { unitInfo: makeUnitInfo('ETH', 1e9) }),
+      makeAsset(2, 'ltc', { unitInfo: makeUnitInfo('LTC') }),
+      tokenOnEth(60001, 'usdc.eth', 'USDC'),
+      tokenOnEth(60002, 'xaut.eth', 'XAUT')
+    ], {})
+  })
+
+  it('lists the bridge of two tokens on one network once', () => {
+    expect(custodyEntries(intentsAsset(60001, 'usdc.eth'), intentsAsset(60002, 'xaut.eth'))).toEqual([
+      { chain: 'ETH', trust: bridgeTrust('ETH') }
+    ])
+  })
+
+  it('keeps every different entry, in order, and skips a missing side', () => {
+    expect(custodyEntries(intentsAsset(2, 'ltc'), null, intentsAsset(60002, 'xaut.eth'), intentsAsset(0, 'btc'))).toEqual([
+      { chain: 'LTC', trust: bridgeTrust('LTC') },
+      { chain: 'ETH', trust: bridgeTrust('ETH') },
+      { chain: 'BTC', trust: bridgeTrust('BTC') }
+    ])
+  })
 })
 
 describe('formatting helpers', () => {
