@@ -6,6 +6,7 @@ import RecoverSwaps from './RecoverSwaps'
 import ActivateAsset from './ActivateAsset'
 import ActivateNetwork from './ActivateNetwork'
 import TxDetail from './TxDetail'
+import { BuyGold, SellGold } from './GoldTrade'
 import { FormData } from '@caribou/shared/registry'
 import app from '@caribou/shared/application'
 import { modalBusy } from './modalBusy'
@@ -52,9 +53,11 @@ export default function Modals ({ fd }: ModalsParams) {
       // initial selection from these props on mount only.
       case 'receive': return <Receive key={`${fd.data?.ticker ?? ''}:${fd.data?.assetID ?? ''}`} ticker={fd.data?.ticker} assetID={fd.data?.assetID} />
       case 'send': return <Send ticker={fd.data?.ticker} />
-      case 'swap': return <Swap depositAddress={fd.data?.depositAddress} />
+      case 'swap': return <Swap depositAddress={fd.data?.depositAddress} ticker={fd.data?.ticker} />
       case 'recoverswaps': return <RecoverSwaps />
-      case 'activateasset': return <ActivateAsset ticker={fd.data.ticker} />
+      case 'activateasset': return <ActivateAsset ticker={fd.data.ticker} returnTo={fd.data.returnTo} labels={fd.data.labels} />
+      case 'buygold': return <BuyGold />
+      case 'sellgold': return <SellGold resume={fd.data?.resume} />
       case 'activatenetwork': return <ActivateNetwork assetID={fd.data.assetID} />
       case 'txdetail': return <TxDetail assetID={fd.data.assetID} tx={fd.data.tx} />
       default: return (<div className="flex-center">Unknown form: {fd.form}</div>)

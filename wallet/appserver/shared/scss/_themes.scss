@@ -29,8 +29,8 @@
 //
 // Every text token clears WCAG AA 4.5:1 against every surface token in its
 // theme, enforced by desktop/scripts/contrast.js (npm run contrast), which
-// parses this file. Decorative tokens (border-color, gold-soft, scrim-bg,
-// shadow) are exempt.
+// parses this file. Decorative tokens (border-color, gold-soft, metal-fill,
+// scrim-bg, shadow) are exempt.
 //
 // The default (warm) palette is emitted on body; the others apply via
 // body[data-theme="cool" | "light"]. Every palette is also emitted on the
@@ -63,6 +63,12 @@ $-themes: (
     "accent-green": #58b380,
     "gold": #d9b25e,
     "gold-soft": #e8ca86,
+    // Metal: the gold view's own gold, yellow in every theme (--gold is
+    // orange in cool). --metal is text, --metal-fill is decorative (bars,
+    // rules, chip fills) and --metal-contrast is text on --metal-fill.
+    "metal": #d9b25e,
+    "metal-fill": #d9b25e,
+    "metal-contrast": #17130d,
   ),
   "cool": (
     // Surfaces: body < input < surface < raised (inputs inset, see above).
@@ -88,6 +94,9 @@ $-themes: (
     "accent-green": #6fd9a0,
     "gold": #ff9955,
     "gold-soft": #ffbe8f,
+    "metal": #dcb866,
+    "metal-fill": #dcb866,
+    "metal-contrast": #1d242a,
   ),
   "light": (
     "body-bg": #f7f2e8,
@@ -110,6 +119,9 @@ $-themes: (
     "accent-green": #1e6e3d,
     "gold": #855c0c,
     "gold-soft": #ddbb6a,
+    "metal": #7f5a0d,
+    "metal-fill": #caa24c,
+    "metal-contrast": #2c2721,
   ),
 );
 

@@ -1,4 +1,4 @@
-import { useRef, useState, ReactNode } from 'react'
+import { useRef, useState, ReactElement, ReactNode } from 'react'
 import t, { tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { explorerTxURL } from '@caribou/shared/coinexplorers'
@@ -13,7 +13,7 @@ import {
   stateLabel, stateColorClass, assetTicker, assetName
 } from '@caribou/shared/intents'
 import {
-  slippagePresets, slippagePct, bridgeTrust, chainTicker, custodyDisclosure, screeningDisclosure,
+  slippagePresets, slippagePct, custodyEntries, gasShortText, custodyDisclosure, screeningDisclosure,
   unitInfoFor, usdValue, availableAtoms, displayBalance, swapPickList, fetchWalletTx, swapProgressInfo
 } from '@caribou/shared/swap'
 import { useSwapForm } from '@caribou/shared/useSwapForm'
@@ -23,11 +23,14 @@ interface SwapProps {
   // depositAddress opens the dialog directly on an existing swap's progress
   // view (e.g. from an Activity row).
   depositAddress?: string
+  // ticker focuses the form on one asset (useSwapForm's ticker option), as
+  // the Sell gold series does to offer a swap into ETH.
+  ticker?: string
 }
 
 type View = 'form' | 'pick' | 'review' | 'progress'
 
-export default function Swap ({ depositAddress }: SwapProps) {
+export default function Swap ({ depositAddress, ticker }: SwapProps) {
   const close = () => app.setForm({ form: '', data: {} })
 
   const [view, setView] = useState<View>(depositAddress ? 'progress' : 'form')
@@ -52,10 +55,11 @@ export default function Swap ({ depositAddress }: SwapProps) {
     requirePW, pw, setPW, executing, execErr, setExecErr, canExecute,
     sellUSD, buyUSD, sellAssetValue, buyAssetValue, sellUSDValue, buyUSDValue,
     sellFieldText, buyFieldText, rateText, minOutText, maxInText, etaText, feeBps,
-    overBalance, formStatus,
+    overBalance, formStatus, depositFeeAssetID,
     fetchPreview, flip, pick: pickFor, setMax, amountChanged, execute
   } = useSwapForm({
     liveView: view === 'form' || view === 'review' ? view : null,
+    ticker,
     onExecuted: s => {
       setSwap(s)
       setView('progress')
@@ -265,8 +269,13 @@ export default function Swap ({ depositAddress }: SwapProps) {
           {showCustody && (
             <div className="form-input-bg br5 p-2 my-1 fs12">
               <div className="grey mb-2">{custodyDisclosure()}</div>
-              <div className="mb-1"><span className="demi">{chainTicker(sellAsset)}:</span> {bridgeTrust(chainTicker(sellAsset))}.</div>
-              <div className="mb-2"><span className="demi">{chainTicker(buyAsset)}:</span> {bridgeTrust(chainTicker(buyAsset))}.</div>
+              {/* The list's bottom margin takes over from its last line's, so
+                  the gap before the screening paragraph stays 0.5rem. */}
+              <div className="mb-2">
+                {custodyEntries(sellAsset, buyAsset).map(e => (
+                  <div key={e.chain} className="mb-1"><span className="demi">{e.chain}:</span> {e.trust}.</div>
+                ))}
+              </div>
               <div className="grey">{screeningDisclosure()}</div>
             </div>
           )}
@@ -308,7 +317,8 @@ export default function Swap ({ depositAddress }: SwapProps) {
 
   // ---- Form view ----
 
-  const actionButton = () => {
+  // The return type makes a status without a case fail the type check.
+  const actionButton = (): ReactElement => {
     switch (formStatus) {
       case 'select':
         return <button type="button" className="feature swap-cta" disabled>{t('Select assets')}</button>
@@ -320,8 +330,13 @@ export default function Swap ({ depositAddress }: SwapProps) {
             {tvar('Not enough {{ ticker }}', { ticker: sellAsset ? assetTicker(sellAsset) : '' })}
           </button>
         )
+      case 'gas':
+        return <button type="button" className="feature swap-cta" disabled>{gasShortText(depositFeeAssetID)}</button>
       case 'retry':
         return <button type="button" className="feature swap-cta" onClick={fetchPreview}>{t('Retry quote')}</button>
+      // A failed sizing is a target-mode outcome, which this form does not
+      // request; the case keeps the switch whole.
+      case 'unsized':
       case 'quoting':
         return (
           <button type="button" className="feature swap-cta" disabled>

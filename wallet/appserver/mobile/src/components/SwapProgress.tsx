@@ -262,17 +262,38 @@ export default function SwapProgressScreen ({ depositAddress }: { depositAddress
   )
 }
 
-// StepItem is one step of the active-swap stepper, preceded by its
-// connecting bar after the first.
-function StepItem ({ label, index, step }: { label: string, index: number, step: number }) {
-  const state = index < step ? 'done' : index === step ? 'current' : ''
+export type StageState = 'done' | 'current' | 'waiting' | 'failed'
+
+interface StageItemProps {
+  label: string
+  // sub is a smaller line under the label, such as a time estimate.
+  sub?: string
+  state: StageState
+  // first leaves out the connecting bar; barDone fills it.
+  first: boolean
+  barDone: boolean
+}
+
+// StageItem is one stage of a stage row, preceded by its connecting bar
+// after the first. The swap progress screen and the gold flows share it.
+export function StageItem ({ label, sub, state, first, barDone }: StageItemProps) {
   return (
     <>
-      {index > 0 && <li className={index <= step ? 'swap-step-bar done' : 'swap-step-bar'} aria-hidden='true' />}
-      <li className={`swap-step ${state}`} aria-current={index === step ? 'step' : undefined}>
-        <span className='swap-step-dot'>{index < step && <Icon name='check' />}</span>
+      {!first && <li className={barDone ? 'swap-step-bar done' : 'swap-step-bar'} aria-hidden='true' />}
+      <li className={`swap-step ${state === 'waiting' ? '' : state}`} aria-current={state === 'current' ? 'step' : undefined}>
+        <span className='swap-step-dot'>
+          {state === 'done' && <Icon name='check' />}
+          {state === 'failed' && <Icon name='close' />}
+        </span>
         {label}
+        {sub && <span className='swap-step-sub'>{sub}</span>}
       </li>
     </>
   )
+}
+
+// StepItem is one step of the active-swap stepper.
+function StepItem ({ label, index, step }: { label: string, index: number, step: number }) {
+  const state = index < step ? 'done' : index === step ? 'current' : 'waiting'
+  return <StageItem label={label} state={state} first={index === 0} barDone={index <= step} />
 }

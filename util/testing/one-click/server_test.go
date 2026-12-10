@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math/big"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -626,6 +628,63 @@ func TestTokenCatalogAndQuote(t *testing.T) {
 	// 1 BTC * $60,000 -> USDC(6 dec) = 60000e6, minus 10 bps protocol fee.
 	if want := "59940000000"; resp.Quote.AmountOut != want {
 		t.Fatalf("amountOut = %s, want %s", resp.Quote.AmountOut, want)
+	}
+}
+
+// TestEVMHarnessTokens builds the eth driver from a harness directory
+// holding the USDC and XAUT contract files and checks that both tokens are
+// published in /v0/tokens under their contract-derived Intents IDs, at the
+// spec's scale and fallback price.
+func TestEVMHarnessTokens(t *testing.T) {
+	const xautContract = "0x5FbDB2315678afecb367f032d93F642f64180aa3"
+	dextest := t.TempDir()
+	ethDir := filepath.Join(dextest, "eth")
+	if err := os.MkdirAll(filepath.Join(ethDir, "harness-ctl"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for file, contract := range map[string]string{
+		"test_usdc_contract_address.txt": testUSDCContract,
+		"test_xaut_contract_address.txt": xautContract,
+	} {
+		if err := os.WriteFile(filepath.Join(ethDir, file), []byte(contract+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eth, err := newEVMDriver("eth", "eth", "http://127.0.0.1:1", dextest)
+	if err != nil {
+		t.Fatalf("newEVMDriver: %v", err)
+	}
+	s, err := New(&Config{Drivers: map[string]Driver{"btc": newFakeDriver("btc"), "eth": eth}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv := httptest.NewServer(s.Handler())
+	t.Cleanup(srv.Close)
+	c, err := intents.NewClient(&intents.Config{BaseURL: srv.URL, SigningKey: s.PubKey()}, testLogger)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	cat, err := c.Catalog(context.Background())
+	if err != nil {
+		t.Fatalf("Catalog: %v", err)
+	}
+	for _, want := range []struct {
+		symbol   string
+		contract string
+		decimals int
+		price    float64
+	}{
+		{"USDC", testUSDCContract, 6, 1},
+		{"XAUT", xautContract, 6, 3800},
+	} {
+		tok := cat.FindContract(60, want.contract)
+		if tok == nil {
+			t.Fatalf("%s not found by contract", want.symbol)
+		}
+		id := "nep141:eth-" + strings.ToLower(want.contract) + ".omft.near"
+		if tok.AssetID != id || tok.Symbol != want.symbol || tok.Decimals != want.decimals || tok.Price != want.price {
+			t.Fatalf("%s token = %+v, want ID %s, %d decimals, price %v", want.symbol, tok, id, want.decimals, want.price)
+		}
 	}
 }
 

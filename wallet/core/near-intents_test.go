@@ -1,9 +1,13 @@
 package core
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +22,7 @@ import (
 	"github.com/bisoncraft/caribou/wallet/asset"
 	"github.com/bisoncraft/caribou/wallet/intents"
 	"github.com/bisoncraft/caribou/wallet/txdb"
+	"github.com/decred/base58"
 )
 
 func unitInfo(convFactor uint64) *util.UnitInfo {
@@ -1464,5 +1469,736 @@ func TestIntentsTokenResolution(t *testing.T) {
 
 	if chainID := intentsChainID(usdcPolygonID); chainID != polID {
 		t.Errorf("intentsChainID(token) = %d", chainID)
+	}
+}
+
+func TestScaleIntentsPayment(t *testing.T) {
+	const maxU64 = ^uint64(0)
+	tests := []struct {
+		name              string
+		x, target, minOut uint64
+		want              uint64
+		ok                bool
+	}{
+		// ⌈1e6 × 29361 × 10005 ÷ (29000 × 10⁴)⌉ = ⌈1012954.53…⌉.
+		{"rounds up", 1_000_000, 29_361, 29_000, 1_012_955, true},
+		// A quote already at the target still gains the headroom.
+		{"headroom only", 10_000, 500, 500, 10_005, true},
+		// Above 2⁵³ a float64 would lose the odd low bit: (2⁵³+1) × 1.0005.
+		{"above 2^53", 1<<53 + 1, 1, 1, 9_011_702_854_368_364, true},
+		// An 18-decimal pay asset at a large amount: 12 × 10¹⁸ atoms
+		// doubled does not fit in uint64, though 1.5 times it does.
+		{"overflow", 12e18, 2, 1, 0, false},
+		{"large, in range", 12e18, 3, 2, 18_009_000_000_000_000_000, true},
+		{"near the top, unscaled", maxU64 - 10_000, 1, 1, 0, false},
+		{"zero minimum", 1_000, 1, 0, 0, false},
+		{"zero payment", 0, 1, 1, 0, false},
+	}
+	for _, tt := range tests {
+		got, ok := scaleIntentsPayment(tt.x, tt.target, tt.minOut)
+		if ok != tt.ok || got != tt.want {
+			t.Errorf("%s: got %d, %t; want %d, %t", tt.name, got, ok, tt.want, tt.ok)
+		}
+	}
+}
+
+func TestEstimateIntentsPayment(t *testing.T) {
+	// 29361 XAUT atoms (6 decimals) at $3648.43, paid in ETH gwei (9
+	// decimals) at $3000: ⌈29361 × 3648.43 × 10⁹ ÷ (3000 × 10⁶)⌉, with the
+	// float64 rates taken exactly.
+	if x, ok := estimateIntentsPayment(29_361, 3648.43, 3000, 6, 9); !ok || x != 35_707_185 {
+		t.Fatalf("estimate = %d, %t", x, ok)
+	}
+	if x, ok := estimateIntentsPayment(29_361, 3648.43, 3100, 6, 9); !ok || x != 34_555_340 {
+		t.Fatalf("estimate at $3100 = %d, %t", x, ok)
+	}
+	// A dust target still pays at least one atom.
+	if x, ok := estimateIntentsPayment(1, 1, 1e12, 6, 0); !ok || x != 1 {
+		t.Fatalf("dust estimate = %d, %t", x, ok)
+	}
+	for _, tt := range []struct {
+		name               string
+		destRate, origRate float64
+	}{
+		{"no dest rate", 0, 3000},
+		{"no origin rate", 3648.43, 0},
+		{"NaN", math.NaN(), 3000},
+		{"Inf", 3648.43, math.Inf(1)},
+	} {
+		if _, ok := estimateIntentsPayment(29_361, tt.destRate, tt.origRate, 6, 9); ok {
+			t.Errorf("%s: estimate accepted", tt.name)
+		}
+	}
+	// 18-decimal origin, a tiny origin price: outside uint64.
+	if _, ok := estimateIntentsPayment(1e12, 1e6, 1e-9, 6, 18); ok {
+		t.Error("overflowing estimate accepted")
+	}
+}
+
+func TestWithinIntentsOvershoot(t *testing.T) {
+	// 10 bps of 100000 is 100.
+	if !withinIntentsOvershoot(100_100, 100_000) {
+		t.Error("10 bps over rejected")
+	}
+	if withinIntentsOvershoot(100_101, 100_000) {
+		t.Error("over 10 bps accepted")
+	}
+	if !withinIntentsOvershoot(100_000, 100_000) {
+		t.Error("exact target rejected")
+	}
+}
+
+// TestSizeIntentsPayment drives the sizing search with quote functions in
+// wallet atoms.
+func TestSizeIntentsPayment(t *testing.T) {
+	const target = 10_000
+	run := func(start uint64, minOut func(x uint64) (uint64, error)) (p *IntentsPreview, x uint64, sized bool, calls []uint64, err error) {
+		quote := func(x uint64) (*IntentsPreview, error) {
+			calls = append(calls, x)
+			m, err := minOut(x)
+			if err != nil {
+				return nil, err
+			}
+			return &IntentsPreview{AtomsIn: x, MinAtomsOut: m}, nil
+		}
+		p, x, sized, err = sizeIntentsPayment(start, target, intentsSizingMaxQuotes, quote)
+		return
+	}
+
+	// Proportional with a fixed fee: one rescale lands.
+	p, x, sized, calls, err := run(10_000, func(x uint64) (uint64, error) { return (x - 30) * 99 / 100, nil })
+	if err != nil || !sized || len(calls) != 2 || p.MinAtomsOut < target || x != calls[1] {
+		t.Fatalf("affine: %v, sized %t, calls %v, min %d", err, sized, calls, p.MinAtomsOut)
+	}
+
+	// Outputs that fall as the payment grows: no round past the limit, and
+	// the closest round is the one reported.
+	p, x, sized, calls, err = run(10_000, func(x uint64) (uint64, error) {
+		if x > 12_000 {
+			return 1_000, nil
+		}
+		return 9_000, nil
+	})
+	if err != nil || sized || len(calls) != intentsSizingMaxQuotes || x != 10_000 || p.MinAtomsOut != 9_000 {
+		t.Fatalf("falling: %v, sized %t, calls %v, x %d", err, sized, calls, x)
+	}
+
+	// A first payment far above the target is rescaled down, and the
+	// cheaper sufficient payment wins.
+	p, x, sized, calls, err = run(20_000, func(x uint64) (uint64, error) { return x, nil })
+	if err != nil || !sized || len(calls) != 2 || x != 10_005 || p.MinAtomsOut != 10_005 {
+		t.Fatalf("overshoot: %v, sized %t, calls %v, x %d", err, sized, calls, x)
+	}
+
+	// A first payment outside the band is never the sized result, even
+	// when every rescale falls short: its overshoot is bounded by nothing.
+	p, x, sized, calls, err = run(20_000, func(x uint64) (uint64, error) {
+		if x < 20_000 {
+			return 9_999, nil
+		}
+		return 20_000, nil
+	})
+	if err != nil || sized || x == 20_000 || p.MinAtomsOut != 9_999 {
+		t.Fatalf("short rescale down: %v, sized %t, calls %v, x %d", err, sized, calls, x)
+	}
+
+	// A zero guaranteed minimum cannot be rescaled.
+	_, _, sized, calls, err = run(10_000, func(x uint64) (uint64, error) { return 0, nil })
+	if err != nil || sized || len(calls) != 1 {
+		t.Fatalf("zero minimum: %v, sized %t, calls %v", err, sized, calls)
+	}
+
+	errQuote := errors.New("quote failed")
+	if _, _, _, _, err = run(10_000, func(x uint64) (uint64, error) { return 0, errQuote }); !errors.Is(err, errQuote) {
+		t.Fatalf("first-quote error = %v", err)
+	}
+
+	if _, _, _, err := sizeIntentsPayment(10_000, 0, intentsSizingMaxQuotes, nil); err == nil {
+		t.Fatal("zero target accepted")
+	}
+}
+
+// TestSizeIntentsPaymentEndings covers how each way the search ends
+// decides the result, with scripted guaranteed minimums per quote.
+func TestSizeIntentsPaymentEndings(t *testing.T) {
+	const target = 1_000_000
+	errQuote := errors.New("quote failed")
+	// script returns each quote's guaranteed minimum in turn; a zero entry
+	// is a quote error.
+	script := func(mins ...uint64) func(uint64) (*IntentsPreview, error) {
+		i := 0
+		return func(x uint64) (*IntentsPreview, error) {
+			m := mins[i]
+			i++
+			if m == 0 {
+				return nil, errQuote
+			}
+			return &IntentsPreview{AtomsIn: x, MinAtomsOut: m}, nil
+		}
+	}
+	bps := func(b int64) uint64 { return uint64(target + target*b/10_000) }
+
+	// A first payment (a stale hint) 5% over, a rescale down 2 bps short and
+	// a rescale up 1 bp short: the 5% overpayment is not returned as sized.
+	p, x, sized, err := sizeIntentsPayment(1_050_000, target, 3, script(bps(500), bps(-2), bps(-1)))
+	if err != nil || sized || x == 1_050_000 || p.MinAtomsOut != bps(-1) {
+		t.Fatalf("stale first payment: %v, sized %t, x %d", err, sized, x)
+	}
+
+	// A first payment outside the band, then a quote error: the error.
+	if _, _, _, err = sizeIntentsPayment(1_050_000, target, 3, script(bps(500), 0)); !errors.Is(err, errQuote) {
+		t.Fatalf("error after an overshooting first payment = %v", err)
+	}
+
+	// A rescale outside the band, then a quote error: the error.
+	if _, _, _, err = sizeIntentsPayment(990_000, target, 3, script(bps(-100), bps(12), 0)); !errors.Is(err, errQuote) {
+		t.Fatalf("error after an overshooting rescale = %v", err)
+	}
+
+	// A rescale outside the band when the quote cap ends the search: sized,
+	// since drift and the headroom bound its overshoot.
+	p, x, sized, err = sizeIntentsPayment(990_000, target, 3, script(bps(-100), bps(12), bps(-1)))
+	if err != nil || !sized || p.MinAtomsOut != bps(12) {
+		t.Fatalf("capped rescale overshoot: %v, sized %t, x %d", err, sized, x)
+	}
+
+	// A short quote, then an error: not sized, with the closest quote.
+	p, x, sized, err = sizeIntentsPayment(990_000, target, 3, script(bps(-100), 0))
+	if err != nil || sized || x != 990_000 || p.MinAtomsOut != bps(-100) {
+		t.Fatalf("short then error: %v, sized %t, x %d", err, sized, x)
+	}
+}
+
+func TestSecantIntentsPayment(t *testing.T) {
+	// m = x − 100 through (1000, 900) and (1200, 1100), aiming at
+	// 1000 × 1.0005 = 1000.5: x = 1200 + (1000.5 − 1100) = 1100.5 → 1101.
+	if x, ok := secantIntentsPayment(1_000, 900, 1_200, 1_100, 1_000); !ok || x != 1_101 {
+		t.Fatalf("secant = %d, %t", x, ok)
+	}
+	// From the other side (the second point below the first).
+	if x, ok := secantIntentsPayment(1_200, 1_100, 1_000, 900, 1_000); !ok || x != 1_101 {
+		t.Fatalf("reversed secant = %d, %t", x, ok)
+	}
+	for _, tt := range []struct {
+		name                   string
+		x1, m1, x2, m2, target uint64
+	}{
+		{"equal minimums", 1_000, 900, 1_200, 900, 1_000},
+		{"falling slope", 1_000, 1_100, 1_200, 900, 1_000},
+		{"same payment", 1_000, 900, 1_000, 950, 1_000},
+		// A shallow line that reaches the aim only below zero payment.
+		{"not positive", 1_000, 1_000, 2_000, 1_001, 1},
+		{"overflow", 1, 1, 2, 2, ^uint64(0)},
+	} {
+		if x, ok := secantIntentsPayment(tt.x1, tt.m1, tt.x2, tt.m2, tt.target); ok {
+			t.Errorf("%s: secant %d accepted", tt.name, x)
+		}
+	}
+}
+
+func TestNextIntentsPayment(t *testing.T) {
+	prop := func(x, minOut, target uint64) uint64 {
+		v, _ := scaleIntentsPayment(x, target, minOut)
+		return v
+	}
+	// The first rescale is proportional.
+	if x, ok := nextIntentsPayment(false, 0, 0, 1_200, 1_100, 1_000); !ok || x != prop(1_200, 1_100, 1_000) {
+		t.Fatalf("first rescale = %d", x)
+	}
+	// Two points 20% apart on m = x − 100: the secant.
+	if x, ok := nextIntentsPayment(true, 1_000, 900, 1_200, 1_100, 1_000); !ok || x != 1_101 {
+		t.Fatalf("secant rescale = %d", x)
+	}
+	// Degenerate secants fall back to proportional.
+	if x, ok := nextIntentsPayment(true, 1_000, 900, 1_200, 900, 1_000); !ok || x != prop(1_200, 900, 1_000) {
+		t.Fatalf("flat fallback = %d", x)
+	}
+	if x, ok := nextIntentsPayment(true, 1_000, 1_300, 1_200, 1_100, 1_000); !ok || x != prop(1_200, 1_100, 1_000) {
+		t.Fatalf("falling fallback = %d", x)
+	}
+	// A hinted refresh: quote 1 is 1 bp short, the rescale moves x by 6 bps,
+	// and ±3 bps of drift skew the two minimums. Points under 1% apart
+	// always use the proportional rescale.
+	const target = 1_000_000_000
+	x1, x2 := uint64(1_000_000_000), uint64(1_000_600_000)
+	for _, d := range []int64{-3, 3} {
+		m1 := uint64(target - target/10_000)
+		m2 := uint64(int64(target) + (5+d)*target/10_000)
+		if x, ok := nextIntentsPayment(true, x1, m1, x2, m2, target); !ok || x != prop(x2, m2, target) {
+			t.Fatalf("close points, drift %d: %d, want %d", d, x, prop(x2, m2, target))
+		}
+	}
+	// A slope off by half (the minimums rise 110 for 300 of payment, where
+	// m = x − 100 would rise 300) steps past twice the proportional step
+	// and is clamped there: p = 1288, so 2p − x = 1276; the raw secant is
+	// 1275.
+	if x, ok := nextIntentsPayment(true, 1_000, 900, 1_300, 1_010, 1_000); !ok || x != 1_276 {
+		t.Fatalf("clamped secant = %d", x)
+	}
+}
+
+// TestSizeIntentsPaymentFixedCost sizes a small purchase whose fixed cost
+// per swap is 10% of the target, from an estimate 11% short. The
+// proportional rescale up overshoots by about 1.3%, a proportional rescale
+// down would land short, and the line through both quotes lands in the band.
+func TestSizeIntentsPaymentFixedCost(t *testing.T) {
+	const target = 1_000_000_000
+	const cost = target / 10
+	var calls []uint64
+	quote := func(x uint64) (*IntentsPreview, error) {
+		calls = append(calls, x)
+		var m uint64
+		if x > cost {
+			m = x - cost
+		}
+		return &IntentsPreview{AtomsIn: x, MinAtomsOut: m}, nil
+	}
+	p, x, sized, err := sizeIntentsPayment(990_000_000, target, intentsSizingMaxQuotes, quote)
+	if err != nil || !sized || len(calls) != 3 || !withinIntentsOvershoot(p.MinAtomsOut, target) {
+		t.Fatalf("fixed cost: %v, sized %t, calls %v, x %d, min %d", err, sized, calls, x, p.MinAtomsOut)
+	}
+	if p.MinAtomsOut != 1_000_500_000 || x != 1_100_500_000 {
+		t.Fatalf("fixed cost: x %d, min %d", x, p.MinAtomsOut)
+	}
+}
+
+// TestSizeIntentsPaymentDrift sizes against quotes that drift by up to
+// ±3 bps between requests, from an estimate 1.5% short: every drift
+// sequence ends sized within the quote cap.
+func TestSizeIntentsPaymentDrift(t *testing.T) {
+	const target = 1_000_000_000
+	drifts := []int64{-3, 0, 3}
+	for _, d1 := range drifts {
+		for _, d2 := range drifts {
+			for _, d3 := range drifts {
+				seq := []int64{d1, d2, d3}
+				i := 0
+				quote := func(x uint64) (*IntentsPreview, error) {
+					base := new(big.Int).SetUint64(x)
+					base.Mul(base, big.NewInt(9_850+seq[i]))
+					base.Quo(base, big.NewInt(10_000))
+					i++
+					return &IntentsPreview{AtomsIn: x, MinAtomsOut: base.Uint64()}, nil
+				}
+				p, _, sized, err := sizeIntentsPayment(target, target, intentsSizingMaxQuotes, quote)
+				if err != nil || !sized || p.MinAtomsOut < target {
+					t.Errorf("drift %v: %v, sized %t, min %d", seq, err, sized, p.MinAtomsOut)
+				}
+			}
+		}
+	}
+}
+
+// sizingRoute is a signed 1Click stub for sizing tests: ETH (18 decimals)
+// to XAUT (destDecimals) at $3000 and $3648.43. minOut maps a quoted
+// amountIn in wei to the guaranteed output in the destination's 1Click
+// units, or an error message the stub returns with HTTP 400.
+type sizingRoute struct {
+	destDecimals int
+	ethPrice     float64
+	xautPrice    float64
+	minOut       func(wei *big.Int) (*big.Int, string)
+
+	mtx  sync.Mutex
+	reqs []*intents.QuoteRequest
+}
+
+func (r *sizingRoute) requests() []*intents.QuoteRequest {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	return append([]*intents.QuoteRequest(nil), r.reqs...)
+}
+
+const (
+	sizingXautID       = 60007
+	sizingXautContract = "0x68749665FF8D2d112Fa859AA293F07A622782F38"
+	sizingEthIntents   = "nep141:eth.omft.near"
+)
+
+var sizingXautIntents = "nep141:eth-" + strings.ToLower(sizingXautContract) + ".omft.near"
+
+// midXautAtoms prices wei in XAUT atoms (6 decimals) at the route's mid
+// price, $3000 per ETH over $3648.43 per XAUT, truncating.
+func midXautAtoms(wei *big.Int) *big.Int {
+	return midXautAtomsAt(wei, 300_000)
+}
+
+// midXautAtomsAt prices wei in XAUT atoms at ethCents per ETH over $3648.43
+// per XAUT, truncating.
+func midXautAtomsAt(wei *big.Int, ethCents int64) *big.Int {
+	v := new(big.Int).Mul(wei, big.NewInt(ethCents*1e6))
+	return v.Quo(v, new(big.Int).Mul(big.NewInt(364_843), new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)))
+}
+
+// slip99 applies a 1% slippage tolerance, truncating.
+func slip99(v *big.Int) *big.Int {
+	v = new(big.Int).Mul(v, big.NewInt(9_900))
+	return v.Quo(v, big.NewInt(10_000))
+}
+
+// newSizingRig wires an engine to a sizingRoute stub, with an ETH wallet
+// (gwei atoms) and an XAUT token wallet (1e6 atoms).
+func newSizingRig(t *testing.T, route *sizingRoute) (*testRig, func()) {
+	t.Helper()
+	rig := newTestRig()
+	asset.RegisterToken(sizingXautID, &util.Token{
+		NetworkID:  60,
+		Name:       "Tether Gold",
+		AssetClass: util.AssetClassGold,
+		UnitInfo:   util.UnitInfo{Conventional: util.Denomination{Unit: "XAUT", ConversionFactor: 1e6}},
+	}, &asset.WalletDefinition{}, map[util.Network]string{util.Simnet: sizingXautContract}, true)
+	asset.SetNetwork(util.Simnet)
+
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0/tokens":
+			fmt.Fprintf(w, `[
+				{"assetId":%q,"decimals":18,"blockchain":"eth","symbol":"ETH","price":%f,"contractAddress":""},
+				{"assetId":%q,"decimals":%d,"blockchain":"eth","symbol":"XAUt","price":%f,"contractAddress":%q}
+			]`, sizingEthIntents, route.ethPrice, sizingXautIntents, route.destDecimals, route.xautPrice, sizingXautContract)
+		case "/v0/quote":
+			body, _ := io.ReadAll(r.Body)
+			req := new(intents.QuoteRequest)
+			if err := json.Unmarshal(body, req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			route.mtx.Lock()
+			route.reqs = append(route.reqs, req)
+			route.mtx.Unlock()
+			wei, _ := new(big.Int).SetString(req.Amount, 10)
+			minOut, msg := route.minOut(wei)
+			if msg != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprintf(w, `{"message":%q}`, msg)
+				return
+			}
+			rawQuote, _ := json.Marshal(map[string]any{
+				"amountIn":     req.Amount,
+				"amountInUsd":  "1",
+				"minAmountIn":  req.Amount,
+				"amountOut":    minOut.String(),
+				"amountOutUsd": "1",
+				"minAmountOut": minOut.String(),
+				"refundFee":    "0",
+				"withdrawFee":  "0",
+				"timeEstimate": 10,
+				"deadline":     req.Deadline,
+			})
+			ts := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+			sig, err := intents.SignQuote(priv, body, rawQuote, ts)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			envelope, _ := json.Marshal(map[string]any{
+				"timestamp":     ts,
+				"signature":     sig,
+				"correlationId": "c",
+				"quoteRequest":  json.RawMessage(body),
+				"quote":         json.RawMessage(rawQuote),
+			})
+			w.Write(envelope)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	client, err := intents.NewClient(&intents.Config{BaseURL: srv.URL, SigningKey: "ed25519:" + base58.Encode(pub)}, tLogger)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	eng := newTestIntentsEngine(rig)
+	eng.client = client
+	rig.core.intentsEng.Store(eng)
+
+	addWallet := func(assetID uint32, convFactor uint64, addr string) {
+		xcw, tw := newTWallet(assetID)
+		tw.info = &asset.WalletInfo{
+			BlockchainClass: asset.BlockchainClassAccount,
+			UnitInfo:        util.UnitInfo{Conventional: util.Denomination{ConversionFactor: convFactor}},
+		}
+		xcw.address = addr
+		rig.core.wallets[assetID] = xcw
+	}
+	addWallet(60, 1e9, "0x00000000000000000000000000000000000000aa")
+	addWallet(sizingXautID, 1e6, "0x00000000000000000000000000000000000000bb")
+	return rig, func() {
+		srv.Close()
+		rig.shutdown()
+	}
+}
+
+// TestIntentsPreviewSized sizes purchases through IntentsPreviewSized
+// against signed stub quotes.
+func TestIntentsPreviewSized(t *testing.T) {
+	const target = 29_361 // 0.029361 XAUT, about $107
+	affine := func(wei *big.Int) (*big.Int, string) {
+		return slip99(new(big.Int).Sub(midXautAtoms(wei), big.NewInt(150))), ""
+	}
+	checkRequests := func(t *testing.T, reqs []*intents.QuoteRequest, n int) {
+		t.Helper()
+		if len(reqs) != n {
+			t.Fatalf("%d quotes, want %d", len(reqs), n)
+		}
+		for _, req := range reqs {
+			if req.SwapType != intents.SwapTypeExactInput || !req.Dry || req.SlippageTolerance != 100 ||
+				req.DestinationAsset != sizingXautIntents || req.OriginAsset != sizingEthIntents {
+				t.Fatalf("sizing quote request %+v", req)
+			}
+		}
+	}
+
+	t.Run("one rescale with a fixed fee", func(t *testing.T) {
+		route := &sizingRoute{destDecimals: 6, ethPrice: 3000, xautPrice: 3648.43, minOut: affine}
+		rig, done := newSizingRig(t, route)
+		defer done()
+		p, err := rig.core.IntentsPreviewSized(tCtx, 60, sizingXautID, target, 0, 100)
+		if err != nil {
+			t.Fatalf("IntentsPreviewSized: %v", err)
+		}
+		// The catalog prices give the first payment, 35707185 gwei
+		// (no fiat rates in the rig); it falls short, and one rescale lands.
+		reqs := route.requests()
+		checkRequests(t, reqs, 2)
+		if reqs[0].Amount != "35707185000000000" {
+			t.Fatalf("first payment %s wei", reqs[0].Amount)
+		}
+		if !p.Sized || p.SizingFailed || p.SizedAtomsIn != 36_272_317 || p.AtomsIn != p.SizedAtomsIn || p.MinAtomsOut != 29_378 {
+			t.Fatalf("preview %+v", p)
+		}
+	})
+
+	t.Run("second rescale under price impact", func(t *testing.T) {
+		route := &sizingRoute{destDecimals: 6, ethPrice: 3000, xautPrice: 3648.43, minOut: func(wei *big.Int) (*big.Int, string) {
+			m := midXautAtoms(wei)
+			impact := new(big.Int).Mul(m, m)
+			impact.Quo(impact, big.NewInt(1_000_000))
+			return slip99(m.Sub(m, impact)), ""
+		}}
+		rig, done := newSizingRig(t, route)
+		defer done()
+		p, err := rig.core.IntentsPreviewSized(tCtx, 60, sizingXautID, target, 0, 100)
+		if err != nil {
+			t.Fatalf("IntentsPreviewSized: %v", err)
+		}
+		checkRequests(t, route.requests(), 3)
+		if !p.Sized || p.SizingFailed || p.SizedAtomsIn != 37_226_677 || p.MinAtomsOut != 29_377 {
+			t.Fatalf("preview %+v", p)
+		}
+	})
+
+	t.Run("could not size after three quotes", func(t *testing.T) {
+		route := &sizingRoute{destDecimals: 6, ethPrice: 3000, xautPrice: 3648.43, minOut: func(wei *big.Int) (*big.Int, string) {
+			m := midXautAtoms(wei)
+			impact := new(big.Int).Mul(m, m)
+			impact.Quo(impact, big.NewInt(100_000))
+			return slip99(m.Sub(m, impact)), ""
+		}}
+		rig, done := newSizingRig(t, route)
+		defer done()
+		p, err := rig.core.IntentsPreviewSized(tCtx, 60, sizingXautID, target, 0, 100)
+		if err != nil {
+			t.Fatalf("IntentsPreviewSized: %v", err)
+		}
+		checkRequests(t, route.requests(), intentsSizingMaxQuotes)
+		// The closest of the three is reported, below the target: the third
+		// quote, stepped along the line past the output's peak, guarantees
+		// less than the second.
+		if !p.Sized || !p.SizingFailed || p.SizedAtomsIn != 51_084_735 || p.MinAtomsOut != 24_117 {
+			t.Fatalf("preview %+v", p)
+		}
+	})
+
+	t.Run("target below the route minimum", func(t *testing.T) {
+		const minWei = 1e15
+		route := &sizingRoute{destDecimals: 6, ethPrice: 3000, xautPrice: 3648.43, minOut: func(wei *big.Int) (*big.Int, string) {
+			if wei.Cmp(big.NewInt(minWei)) < 0 {
+				return nil, "Amount is too low for bridge, try at least 1000000000000000"
+			}
+			return affine(wei)
+		}}
+		rig, done := newSizingRig(t, route)
+		defer done()
+		_, err := rig.core.IntentsPreviewSized(tCtx, 60, sizingXautID, 100, 0, 100)
+		if err == nil || !strings.Contains(err.Error(), "too low") {
+			t.Fatalf("error = %v", err)
+		}
+		if n := len(route.requests()); n != 1 {
+			t.Fatalf("%d quotes after a refusal", n)
+		}
+	})
+
+	t.Run("wallet fiat rates seed the estimate", func(t *testing.T) {
+		route := &sizingRoute{destDecimals: 6, ethPrice: 3000, xautPrice: 3648.43, minOut: affine}
+		rig, done := newSizingRig(t, route)
+		defer done()
+		src := newCommonRateSource(nil)
+		src.fiatRates[60] = &fiatRateInfo{rate: 3100, lastUpdate: time.Now()}
+		src.fiatRates[sizingXautID] = &fiatRateInfo{rate: 3648.43, lastUpdate: time.Now()}
+		rig.core.fiatRateSources["test"] = src
+		p, err := rig.core.IntentsPreviewSized(tCtx, 60, sizingXautID, target, 0, 100)
+		if err != nil {
+			t.Fatalf("IntentsPreviewSized: %v", err)
+		}
+		if reqs := route.requests(); len(reqs) < 1 || reqs[0].Amount != "34555340000000000" {
+			t.Fatalf("first payment not from the fiat rates: %+v", reqs)
+		}
+		if !p.Sized || p.SizingFailed || p.MinAtomsOut < target {
+			t.Fatalf("preview %+v", p)
+		}
+	})
+
+	t.Run("pay asset without any price", func(t *testing.T) {
+		route := &sizingRoute{destDecimals: 6, ethPrice: 0, xautPrice: 3648.43, minOut: affine}
+		rig, done := newSizingRig(t, route)
+		defer done()
+		if _, err := rig.core.IntentsPreviewSized(tCtx, 60, sizingXautID, target, 0, 100); err == nil || !strings.Contains(err.Error(), "no price") {
+			t.Fatalf("error = %v", err)
+		}
+		if n := len(route.requests()); n != 0 {
+			t.Fatalf("%d quotes without a price", n)
+		}
+	})
+
+	t.Run("finer 1Click decimals floor the minimum", func(t *testing.T) {
+		// The same route with XAUT at 9 1Click decimals, each guaranteed
+		// minimum carrying 0.999 atom more. A floored conversion sizes
+		// exactly as at 6 decimals; a rounded-up one would not.
+		route := &sizingRoute{destDecimals: 9, ethPrice: 3000, xautPrice: 3648.43, minOut: func(wei *big.Int) (*big.Int, string) {
+			m, _ := affine(wei)
+			m.Mul(m, big.NewInt(1000))
+			return m.Add(m, big.NewInt(999)), ""
+		}}
+		rig, done := newSizingRig(t, route)
+		defer done()
+		p, err := rig.core.IntentsPreviewSized(tCtx, 60, sizingXautID, target, 0, 100)
+		if err != nil {
+			t.Fatalf("IntentsPreviewSized: %v", err)
+		}
+		if p.SizedAtomsIn != 36_272_317 || p.MinAtomsOut != 29_378 {
+			t.Fatalf("preview %+v", p)
+		}
+	})
+
+	// The payment a fixed-fee sizing settles on at $3000, used as the hint.
+	const hint = 36_272_317
+	affineAt := func(ethCents int64) func(wei *big.Int) (*big.Int, string) {
+		return func(wei *big.Int) (*big.Int, string) {
+			return slip99(new(big.Int).Sub(midXautAtomsAt(wei, ethCents), big.NewInt(150))), ""
+		}
+	}
+	hinted := []struct {
+		name           string
+		ethCents       int64
+		hint           uint64
+		quotes         int
+		atomsIn, min   uint64
+		firstAmountWei string
+	}{
+		// Nothing moved: the hint is quoted once and stands.
+		{"unchanged price", 300_000, hint, 1, hint, 29_378, "36272317000000000"},
+		// ETH fell 1%: the hinted payment falls short and is rescaled up.
+		{"pay asset fell", 297_000, hint, 2, 36_637_349, 29_377, "36272317000000000"},
+		// ETH rose 1%: the hinted payment overshoots the band and is
+		// rescaled down.
+		{"pay asset rose", 303_000, hint, 2, 35_908_874, 29_375, "36272317000000000"},
+		// A hint ten times too large costs quotes, not gold.
+		{"hint far too large", 300_000, hint * 10, 3, 36_269_728, 29_376, "362723170000000000"},
+		// A hint past the exact range of the client's numbers is ignored for
+		// the estimate.
+		{"hint out of range", 300_000, 1 << 60, 2, hint, 29_378, "35707185000000000"},
+	}
+	for _, tt := range hinted {
+		t.Run("hint: "+tt.name, func(t *testing.T) {
+			route := &sizingRoute{destDecimals: 6, ethPrice: 3000, xautPrice: 3648.43, minOut: affineAt(tt.ethCents)}
+			rig, done := newSizingRig(t, route)
+			defer done()
+			p, err := rig.core.IntentsPreviewSized(tCtx, 60, sizingXautID, target, tt.hint, 100)
+			if err != nil {
+				t.Fatalf("IntentsPreviewSized: %v", err)
+			}
+			reqs := route.requests()
+			checkRequests(t, reqs, tt.quotes)
+			if reqs[0].Amount != tt.firstAmountWei {
+				t.Fatalf("first payment %s wei", reqs[0].Amount)
+			}
+			if !p.Sized || p.SizingFailed || p.SizedAtomsIn != tt.atomsIn || p.MinAtomsOut != tt.min || p.MinAtomsOut < target {
+				t.Fatalf("preview %+v", p)
+			}
+		})
+	}
+
+	t.Run("hint below the route minimum", func(t *testing.T) {
+		route := &sizingRoute{destDecimals: 6, ethPrice: 3000, xautPrice: 3648.43, minOut: func(wei *big.Int) (*big.Int, string) {
+			if wei.Cmp(big.NewInt(1e15)) < 0 {
+				return nil, "Amount is too low for bridge, try at least 1000000000000000"
+			}
+			return affine(wei)
+		}}
+		rig, done := newSizingRig(t, route)
+		defer done()
+		// A tiny hint is refused by the service: an error, never a sized
+		// result below the target.
+		if _, err := rig.core.IntentsPreviewSized(tCtx, 60, sizingXautID, target, 1, 100); err == nil {
+			t.Fatal("no error for a refused hint")
+		}
+	})
+
+	t.Run("plain preview unchanged", func(t *testing.T) {
+		route := &sizingRoute{destDecimals: 6, ethPrice: 3000, xautPrice: 3648.43, minOut: affine}
+		rig, done := newSizingRig(t, route)
+		defer done()
+		p, err := rig.core.IntentsPreview(tCtx, 60, sizingXautID, 36_272_317, 100, false)
+		if err != nil {
+			t.Fatalf("IntentsPreview: %v", err)
+		}
+		checkRequests(t, route.requests(), 1)
+		if p.Sized || p.SizingFailed || p.SizedAtomsIn != 0 || p.AtomsIn != 36_272_317 || p.MinAtomsOut != 29_378 {
+			t.Fatalf("preview %+v", p)
+		}
+	})
+}
+
+// TestIntentsAcceptedFloor covers execute's accept bounds, and that a
+// sized purchase's committed quote is held to its target.
+func TestIntentsAcceptedFloor(t *testing.T) {
+	// Exact-input without a target: the previewed minimum, as before.
+	if f, err := intentsAcceptedFloor(5_000, false, 29_000, 0, 0); err != nil || f != 29_000 {
+		t.Fatalf("unsized floor = %d, %v", f, err)
+	}
+	// A sized purchase: the larger of the preview's minimum and the target.
+	if f, err := intentsAcceptedFloor(5_000, false, 29_000, 0, 29_361); err != nil || f != 29_361 {
+		t.Fatalf("sized floor = %d, %v", f, err)
+	}
+	if f, err := intentsAcceptedFloor(5_000, false, 29_366, 0, 29_361); err != nil || f != 29_366 {
+		t.Fatalf("sized floor above target = %d, %v", f, err)
+	}
+	// Exact-output: the requested output, as before.
+	if f, err := intentsAcceptedFloor(29_361, true, 0, 5_000, 0); err != nil || f != 29_361 {
+		t.Fatalf("exact-output floor = %d, %v", f, err)
+	}
+	if _, err := intentsAcceptedFloor(5_000, false, 0, 0, 29_361); err == nil {
+		t.Fatal("missing previewed minimum accepted with a target")
+	}
+	if _, err := intentsAcceptedFloor(29_361, true, 0, 0, 0); err == nil {
+		t.Fatal("missing previewed maximum accepted")
+	}
+	if _, err := intentsAcceptedFloor(29_361, true, 0, 5_000, 29_361); err == nil {
+		t.Fatal("target accepted on exact-output")
+	}
+
+	// The floor against a committed quote: a target of 29361 with a stale
+	// preview minimum of 29000 rejects a commitment of 29360.
+	ui := unitInfo(1e6)
+	floor, _ := intentsAcceptedFloor(5_000, false, 29_000, 0, 29_361)
+	if err := checkQuoteBounds(29_360, floor, 5_000, 5_000, ui, ui); err == nil {
+		t.Fatal("commitment below the target accepted")
+	}
+	if err := checkQuoteBounds(29_361, floor, 5_000, 5_000, ui, ui); err != nil {
+		t.Fatalf("commitment at the target rejected: %v", err)
 	}
 }

@@ -9,6 +9,10 @@ export default class State {
   static recordersLK = 'recorders'
   static themeLK = 'theme'
   static sidebarCollapsedLK = 'sidebarCollapsed'
+  // The gold view's chosen weight unit, and the highest gold leaf rung the
+  // holding has reached, which marks a newly crossed rung once.
+  static goldUnitLK = 'goldUnit'
+  static goldRungLK = 'goldRung'
   static localeSpecsKey = 'localeSpecsLK'
   static localeKey = 'localeLK'
   static recordMissingTranslationsLK = 'recordMissingTranslationsLK'

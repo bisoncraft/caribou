@@ -1,4 +1,4 @@
-import t from './intl'
+import t, { tvar } from './intl'
 import app from './application'
 import Doc from './doc'
 import { postJSON } from './http'
@@ -46,6 +46,25 @@ export function bridgeTrust (chain: string): string {
   return t(bridgeTrustMap[chain.toUpperCase()] ?? 'bridge custody by a third-party bridge operator')
 }
 
+// CustodyEntry is one settlement chain's line in the custody disclosure.
+export interface CustodyEntry {
+  chain: string
+  trust: string
+}
+
+// custodyEntries lists the custody lines for a swap's assets, each identical
+// line once, so two tokens on one network name its bridge a single time.
+export function custodyEntries (...assets: Array<IntentsAsset | null | undefined>): CustodyEntry[] {
+  const out: CustodyEntry[] = []
+  for (const a of assets) {
+    if (!a) continue
+    const chain = chainTicker(a)
+    const trust = bridgeTrust(chain)
+    if (!out.some(e => e.chain === chain && e.trust === trust)) out.push({ chain, trust })
+  }
+  return out
+}
+
 // custodyDisclosure is the lead paragraph of the custody disclosure shown
 // before a swap is confirmed.
 export function custodyDisclosure (): string {
@@ -56,6 +75,13 @@ export function custodyDisclosure (): string {
 // automatic refunds, and seed-derived addresses.
 export function screeningDisclosure (): string {
   return t('Deposits are screened for sanctions compliance and may rarely be delayed or refused. If a swap cannot complete, funds are returned automatically. All refund and destination addresses are derived from the wallet seed, so funds at rest are never in third-party custody.')
+}
+
+// gasShortText says the wallet lacks the coin that pays a token deposit's
+// network fee, by the fee asset's ticker.
+export function gasShortText (feeAssetID: number | null | undefined): string {
+  const ticker = feeAssetID == null ? '' : app.user?.assets[feeAssetID]?.unitInfo.conventional.unit ?? ''
+  return tvar('Not enough {{ ticker }} for the network fee', { ticker })
 }
 
 // chainTicker resolves the settlement network's native ticker for an Intents
@@ -105,6 +131,22 @@ export function availableAtoms (assetID: number | null): number {
 // balanceUSD prices a swappable asset's available wallet balance.
 export function balanceUSD (a: IntentsAsset): number {
   return usdValue(a, availableAtoms(a.assetID) / Math.pow(10, a.atomDecimals))
+}
+
+// feeAssetID is the asset that pays an asset's network fees.
+export function feeAssetID (assetID: number): number {
+  return app.user?.assets[assetID]?.token?.networkID ?? assetID
+}
+
+// cannotPayFee reports whether a token's parent chain lacks the coin for
+// its network fee: no wallet, a zero balance whatever the estimate, or a
+// balance under the estimate. A zero balance is checked on its own because
+// the fee state reports a fee of 0 when the estimate fails.
+export function cannotPayFee (assetID: number, fee: number | null): boolean {
+  const fid = feeAssetID(assetID)
+  if (!app.wallet(fid)) return true
+  const avail = availableAtoms(fid)
+  return avail === 0 || (fee !== null && avail < fee)
 }
 
 // plainAtoms renders atoms as a plain decimal string for use as an input

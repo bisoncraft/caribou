@@ -1,4 +1,4 @@
-import { ReactNode, useRef, useState } from 'react'
+import { ReactElement, ReactNode, useRef, useState } from 'react'
 import t, { tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import Doc from '@caribou/shared/doc'
@@ -6,7 +6,7 @@ import CoinLogo from '@caribou/shared/components/CoinLogo'
 import NetworkedTokenLogo from '@caribou/shared/components/NetworkedTokenLogo'
 import { IntentsAsset, assetTicker, assetName } from '@caribou/shared/intents'
 import {
-  slippagePresets, slippagePct, bridgeTrust, chainTicker, custodyDisclosure, screeningDisclosure,
+  slippagePresets, slippagePct, custodyDisclosure, custodyEntries, gasShortText, screeningDisclosure,
   unitInfoFor, usdValue, availableAtoms, displayBalance, swapPickList
 } from '@caribou/shared/swap'
 import { useSwapForm, SwapSide } from '@caribou/shared/useSwapForm'
@@ -104,7 +104,7 @@ export default function Swap ({ ticker }: { ticker?: string }) {
     preview, previewErr, previewing, nextRefreshAt, depositFeeReady, depositFeeErr, depositFeeText, retryDepositFee,
     requirePW, pw, setPW, executing, execErr, setExecErr, canExecute,
     sellUSD, buyUSD, sellAssetValue, buyAssetValue, sellFieldText, buyFieldText,
-    rateText, minOutText, maxInText, etaText, feeBps, overBalance, formStatus,
+    rateText, minOutText, maxInText, etaText, feeBps, overBalance, formStatus, depositFeeAssetID,
     fetchPreview, flip, pick, setMax, amountChanged, execute
   } = useSwapForm({
     // The picker suspends live quoting, as the desktop picker view does.
@@ -216,7 +216,8 @@ export default function Swap ({ ticker }: { ticker?: string }) {
     )
   }
 
-  const action = () => {
+  // The return type makes a status without a case fail the type check.
+  const action = (): ReactElement => {
     switch (formStatus) {
       case 'select':
         return <button type='button' className='btn' disabled>{t('Select assets')}</button>
@@ -228,8 +229,13 @@ export default function Swap ({ ticker }: { ticker?: string }) {
             {tvar('Not enough {{ ticker }}', { ticker: sellAsset ? assetTicker(sellAsset) : '' })}
           </button>
         )
+      case 'gas':
+        return <button type='button' className='btn' disabled>{gasShortText(depositFeeAssetID)}</button>
       case 'retry':
         return <button type='button' className='btn' onClick={() => { fetchPreview() }}>{t('Retry quote')}</button>
+      // A failed sizing is a target-mode outcome, which this form does not
+      // request; the case keeps the switch whole.
+      case 'unsized':
       case 'quoting':
         return <button type='button' className='btn' disabled><Spinner small />{t('Fetching quote...')}</button>
       case 'fee':
@@ -328,8 +334,6 @@ export default function Swap ({ ticker }: { ticker?: string }) {
       </Sheet>
     )
   } else if (sheet === 'review' && sellAsset && buyAsset) {
-    const sellChain = chainTicker(sellAsset)
-    const buyChain = chainTicker(buyAsset)
     const foot = (
       <div className='swap-confirm'>
         {previewErr && <div role='alert' className='warn swap-msg'>{previewErr}</div>}
@@ -404,10 +408,9 @@ export default function Swap ({ ticker }: { ticker?: string }) {
           <Icon name='info' />
           <div>
             <p>{custodyDisclosure()}</p>
-            <p className='swap-trust'><span className='demi'>{sellChain}:</span> {bridgeTrust(sellChain)}.</p>
-            {buyChain !== sellChain && (
-              <p className='swap-trust'><span className='demi'>{buyChain}:</span> {bridgeTrust(buyChain)}.</p>
-            )}
+            {custodyEntries(sellAsset, buyAsset).map(e => (
+              <p key={e.chain} className='swap-trust'><span className='demi'>{e.chain}:</span> {e.trust}.</p>
+            ))}
             <p>{screeningDisclosure()}</p>
           </div>
         </div>

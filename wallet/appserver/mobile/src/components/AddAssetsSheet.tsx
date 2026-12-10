@@ -3,7 +3,7 @@ import t, { tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { postJSON } from '@caribou/shared/http'
 import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
-import { TickerAsset, AssetVariant, networkID } from '@caribou/shared/assets'
+import { ActivateLabels, TickerAsset, AssetVariant, networkID } from '@caribou/shared/assets'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import { Check, Icon, Sheet, Spinner } from './ui'
 
@@ -224,9 +224,130 @@ function InactiveRow ({ ta, busy, setBusy, pin }: InactiveRowProps) {
   )
 }
 
+// Focus is an activation a flow asks for: one ticker, worded for the flow's
+// purpose when labels are given, and onActivated to carry the flow on once
+// the wallet exists (the mobile counterpart of the desktop dialog's
+// returnTo).
+export interface Focus {
+  ticker: string
+  labels?: ActivateLabels
+  onActivated: () => void
+}
+
+// FocusedActivate is the sheet's single-asset mode. A token confirms the
+// networks it activates on, the networks a flow prefers picked already; a
+// native asset with an SPV option shows it.
+function FocusedActivate ({ focus, onClose }: { focus: Focus, onClose: () => void }) {
+  const ta = app.tickerMap?.[focus.ticker]
+  const nets = ta ? networkRows(ta) : []
+  const native = ta ? !nativeVariant(ta).token : false
+  const spv = native && nets[0] ? spvChoice(nets[0].netID) : null
+  const [spvOn, setSpvOn] = useState(false)
+  const [picked, setPicked] = useState<Set<number>>(() => {
+    const inactive = nets.filter(n => !n.active)
+    const priority = inactive.filter(n => app.user?.assets[n.netID]?.info?.network?.priority)
+    return new Set((priority.length > 0 || inactive.length > 1 ? priority : inactive).map(n => n.netID))
+  })
+  const [running, setRunning] = useState<number | null>(null)
+  const [err, setErr] = useState('')
+
+  if (!ta) {
+    return (
+      <Sheet title={t('Unknown asset')} onClose={onClose}>
+        <div className='empty'>{t('Unknown asset')}</div>
+      </Sheet>
+    )
+  }
+
+  const ids = native ? nets.map(n => n.netID).slice(0, 1) : nets.filter(n => !n.active && picked.has(n.netID)).map(n => n.netID)
+  const busy = running !== null
+
+  const run = async () => {
+    setErr('')
+    const errs: string[] = []
+    for (const id of ids) {
+      setRunning(id)
+      const e = await activateNetwork(id, spv ? (spvOn ? spv.spv : spv.electrum) : undefined)
+      if (e) errs.push(nets.length > 1 ? `${app.user?.assets[id]?.name ?? ''}: ${e}` : e)
+    }
+    setRunning(null)
+    if (errs.length > 0) {
+      setErr(errs.join('\n'))
+      return
+    }
+    focus.onActivated()
+  }
+
+  const togglePick = (id: number) => {
+    const next = new Set(picked)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    setPicked(next)
+  }
+
+  const foot = (
+    <div className='btn-row'>
+      <button type='button' className='btn secondary' disabled={busy} onClick={onClose}>{focus.labels?.cancel ?? t('Cancel')}</button>
+      <button type='button' className='btn' disabled={busy || ids.length === 0} onClick={run}>
+        {busy && <Spinner />}
+        {focus.labels?.confirm ?? tvar('Activate {{ name }}', { name: ta.name })}
+      </button>
+    </div>
+  )
+
+  // A busy sheet stays open, so the activation's outcome is not lost.
+  return (
+    <Sheet title={tvar('Activate {{ name }}', { name: ta.name })} onClose={() => { if (!busy) onClose() }} foot={foot}>
+      <div className='row'>
+        <CoinLogo ticker={ta.ticker} alt='' className='coin' />
+        <div className='grow'><div className='t1'>{ta.name}</div><div className='t2'>{ta.ticker}</div></div>
+      </div>
+      {focus.labels?.note && <p className='fs14 mt8'>{focus.labels.note}</p>}
+      {/* With one possible network there is nothing to choose: it is picked,
+          and the note names it. */}
+      {!native && nets.length > 1 && (
+        <fieldset className='net-pick mt12'>
+          <legend>{t('Which networks would you like to activate?')}</legend>
+          {nets.map(n => (
+            <button
+              key={n.netID}
+              type='button'
+              role='checkbox'
+              aria-checked={n.active || picked.has(n.netID)}
+              className='net-opt'
+              disabled={n.active || busy}
+              onClick={() => togglePick(n.netID)}
+            >
+              <Check on={n.active || picked.has(n.netID)} small />
+              <CoinLogo ticker={n.ticker} alt='' className='coin-sm' />
+              <span className='grow fs15'>{n.name}</span>
+              {n.active && <span className='grey fs12'>{t('Active')}</span>}
+              {running === n.netID && <Spinner />}
+            </button>
+          ))}
+        </fieldset>
+      )}
+      {spv && <SpvOption on={spvOn} onChange={setSpvOn} disabled={busy} />}
+      {err && <div role='alert' className='row-err pre'>{err}</div>}
+    </Sheet>
+  )
+}
+
+interface AddAssetsSheetProps {
+  onClose: () => void
+  // focus narrows the sheet to one activation a flow needs.
+  focus?: Focus
+}
+
 // AddAssetsSheet lists the assets without a wallet, searchable, each with an
-// Activate control (desktop ActivateAsset parity).
-export default function AddAssetsSheet ({ onClose }: { onClose: () => void }) {
+// Activate control (desktop ActivateAsset parity). With focus it activates
+// the one asset a flow asked for.
+export default function AddAssetsSheet ({ onClose, focus }: AddAssetsSheetProps) {
+  if (focus) return <FocusedActivate focus={focus} onClose={onClose} />
+  return <AssetList onClose={onClose} />
+}
+
+function AssetList ({ onClose }: { onClose: () => void }) {
   const redraw = useForceUpdate()
   const [query, setQuery] = useState('')
   const [busy, setBusy] = useState(false)

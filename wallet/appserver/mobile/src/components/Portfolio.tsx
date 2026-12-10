@@ -5,6 +5,9 @@ import Doc from '@caribou/shared/doc'
 import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
 import { TickerAsset, compareByFiatValue, isVariantActive } from '@caribou/shared/assets'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
+import GoldGlyph from '@caribou/shared/components/GoldGlyph'
+import { useGoldUnit } from '@caribou/shared/goldTrade'
+import { goldCard } from '@caribou/shared/goldView'
 import { useNav } from '../nav'
 import { Icon, Spinner } from './ui'
 import AddAssetsSheet from './AddAssetsSheet'
@@ -64,8 +67,33 @@ function AssetListRow ({ ta }: { ta: TickerAsset }) {
   )
 }
 
+// GoldCard opens the gold screen: with gold, the names of the tokens held,
+// the weight in the chosen unit and its value, or the weight alone without a
+// price; with none, a plain "None yet" that opens the no-gold screen.
+export function GoldCard () {
+  const nav = useNav()
+  const [unit] = useGoldUnit()
+  const c = goldCard(unit)
+  return (
+    <button type='button' className='row tappable' onClick={() => nav.push({ kind: 'gold' })}>
+      <span className='gold-badge' aria-hidden='true'><GoldGlyph filled /></span>
+      <div className='grow'>
+        <div className='t1'>{t('Gold')}</div>
+        <div className='t2 ellipsis'>{c.names || t('None yet')}</div>
+      </div>
+      {c.weight && (
+        <div className='num'>
+          <div className='t1 mono metal'>{c.weight}</div>
+          {c.usd && <div className='t2 mono'>{c.usd}</div>}
+        </div>
+      )}
+      <Icon name='chevron-left' className='chev' />
+    </button>
+  )
+}
+
 // Portfolio is the home tab: total value, the Receive / Send / Swap actions,
-// and the list of held assets sorted by fiat value.
+// the Gold card, and the list of held assets sorted by fiat value.
 export default function Portfolio () {
   const redraw = useForceUpdate()
   const [adding, setAdding] = useState(false)
@@ -117,6 +145,11 @@ export default function Portfolio () {
               </div>
             </section>
             <AssetActions />
+            <section aria-label={t('Gold')} className='pt24'>
+              <div className='list gutter'>
+                <GoldCard />
+              </div>
+            </section>
             <div className='sec-row home-sec'>
               <h2 className='lbl'>{t('Assets')}</h2>
               <button type='button' className='link add-link' onClick={() => setAdding(true)}>

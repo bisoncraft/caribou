@@ -1,13 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import app from './application'
-import { makeAsset, makeUnitInfo, makeUser, makeWallet, resetApp } from './testUtils'
+import { postJSON } from './http'
+import { makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
 import { WalletTransaction } from './registry'
 import { TxType } from './tx'
-import { IntentsSwap, StateProcessing, StateSuccess } from './intents'
-import { ActivityFilter, FeedEntry, TxSource, mergeFeed, mergeSwaps, upsertSwap } from './activity'
+import { IntentsSwap, StateDepositFailed, StateExpired, StateProcessing, StateRefunded, StateSuccess } from './intents'
+import { ActivityFilter, FeedEntry, TxSource, classFeed, fetchSources, loadClassFeed, mergeFeed, mergeSwaps, upsertSwap } from './activity'
+
+vi.mock('./http', () => ({ postJSON: vi.fn() }))
 
 const btcID = 0
 const ethID = 60
+const xautID = 60001
 
 function tx (id: string, assetID: number, type: number, timestamp: number, recipient?: string): WalletTransaction {
   return {
@@ -66,7 +70,13 @@ beforeEach(() => {
   resetApp()
   app.user = makeUser([
     makeAsset(btcID, 'btc', { unitInfo: makeUnitInfo('BTC'), wallet: makeWallet(btcID) }),
-    makeAsset(ethID, 'eth', { unitInfo: makeUnitInfo('ETH', 1e9), wallet: makeWallet(ethID) })
+    makeAsset(ethID, 'eth', { unitInfo: makeUnitInfo('ETH', 1e9), wallet: makeWallet(ethID) }),
+    makeAsset(xautID, 'xaut.eth', {
+      unitInfo: makeUnitInfo('XAUT', 1e6),
+      wallet: makeWallet(xautID),
+      assetClass: 'Gold',
+      token: { networkID: ethID, name: 'Tether Gold', unitInfo: makeUnitInfo('XAUT', 1e6), definition: makeWalletDefinition(), contractAddress: '' }
+    })
   ])
   app.prepareTickerAssets()
 })
@@ -203,5 +213,99 @@ describe('swap record merging', () => {
     const prev = [swap('a', 100), swap('b', 50, StateProcessing)]
     const next = upsertSwap(prev, swap('b', 50, StateSuccess))
     expect(next.map(s => [s.depositAddress, s.state])).toEqual([['b', StateSuccess], ['a', StateSuccess]])
+  })
+})
+
+describe('fetchSources', () => {
+  const post = vi.mocked(postJSON)
+  beforeEach(() => {
+    post.mockReset()
+    post.mockImplementation(async (_path: string, body: any) => ({ ok: true, txs: [tx(`${body.ticker}-1`, 0, TxType.Receive, 1)], moreAvailable: false }))
+  })
+
+  it('fetches every active ticker without a filter', async () => {
+    const got = await fetchSources(20)
+    expect(Array.from(got.keys()).sort()).toEqual(['BTC', 'ETH', 'XAUT'])
+    expect(post.mock.calls.map(c => c[1].ticker).sort()).toEqual(['BTC', 'ETH', 'XAUT'])
+    for (const c of post.mock.calls) expect(c[1]).toMatchObject({ n: 20, past: true })
+  })
+
+  it('fetches only the tickers the filter keeps', async () => {
+    const got = await fetchSources(10, ta => ta.assetClass === 'Gold')
+    expect(Array.from(got.keys())).toEqual(['XAUT'])
+    expect(post.mock.calls.map(c => c[1])).toEqual([{ ticker: 'XAUT', n: 10, past: true }])
+  })
+})
+
+describe('classFeed', () => {
+  const isGold = (assetID: number) => assetID === xautID
+  // XAUT holds a plain receive, the payout of a purchase and the deposit of a
+  // sale. The swaps: the purchase (done), the sale (refunded), one still
+  // running, an expired quote and a failed deposit for gold, and a BTC to ETH
+  // swap that does not touch gold.
+  const xautTxs = () => [
+    tx('xaut-payout', xautID, TxType.Receive, 900),
+    tx('xaut-sale-deposit', xautID, TxType.Send, 800, 'dep-sale'),
+    tx('xaut-recv', xautID, TxType.Receive, 500)
+  ]
+  const gold = (extra: Partial<IntentsSwap>) => ({ destAssetID: xautID, destAsset: 'XAUT', ...extra })
+  const swaps = () => [
+    swap('dep-buy', 880, StateSuccess, gold({ destinationTxs: ['xaut-payout'] })),
+    swap('dep-sale', 790, StateRefunded, { originAssetID: xautID, originAsset: 'XAUT' }),
+    swap('dep-live', 100, StateProcessing, gold({})),
+    swap('dep-expired', 950, StateExpired, gold({})),
+    swap('dep-failed-deposit', 940, StateDepositFailed, gold({})),
+    swap('dep-other', 990, StateSuccess)
+  ]
+
+  it('keeps swaps touching the class, legs folded into them, running swaps first', () => {
+    const feed = classFeed(sources(['XAUT', xautTxs(), false]), swaps(), isGold, 5)
+    expect(ids(feed)).toEqual(['swap:dep-live', 'swap:dep-buy', 'swap:dep-sale', 'xaut-recv'])
+  })
+
+  it('stops at n', () => {
+    const feed = classFeed(sources(['XAUT', xautTxs(), false]), swaps(), isGold, 2)
+    expect(ids(feed)).toEqual(['swap:dep-live', 'swap:dep-buy'])
+  })
+
+  it('drops entries below the watermark of a source with more history', () => {
+    const feed = classFeed(sources(['XAUT', xautTxs().slice(0, 2), true]), swaps(), isGold, 5)
+    expect(ids(feed)).toEqual(['swap:dep-live', 'swap:dep-buy'])
+  })
+})
+
+describe('loadClassFeed', () => {
+  const post = vi.mocked(postJSON)
+  const isGold = (assetID: number) => assetID === xautID
+  const isGoldTicker = (ta: { assetClass: string }) => ta.assetClass === 'Gold'
+  // The first batch holds only the legs of two purchases; receives follow in
+  // the second.
+  const legs = [tx('leg-1', xautID, TxType.Receive, 900), tx('leg-2', xautID, TxType.Receive, 800)]
+  const later = [1, 2, 3, 4, 5].map(i => tx(`recv-${i}`, xautID, TxType.Receive, 700 - i))
+  const swaps = [
+    swap('dep-1', 900, StateSuccess, { destAssetID: xautID, destinationTxs: ['leg-1'] }),
+    swap('dep-2', 800, StateSuccess, { destAssetID: xautID, destinationTxs: ['leg-2'] })
+  ]
+  beforeEach(() => {
+    post.mockReset()
+    post.mockImplementation(async (_path: string, body: any) => body.refID
+      ? { ok: true, txs: later, moreAvailable: false }
+      : { ok: true, txs: legs, moreAvailable: true })
+  })
+
+  it('loads further batches until n entries survive the folding', async () => {
+    const sources = await loadClassFeed(isGoldTicker, isGold, swaps, 5, 2, () => true)
+    expect(post).toHaveBeenCalledTimes(2)
+    expect(ids(classFeed(sources, swaps, isGold, 5))).toEqual(['swap:dep-1', 'swap:dep-2', 'recv-1', 'recv-2', 'recv-3'])
+  })
+
+  it('stops after the first batch when it already fills the feed', async () => {
+    await loadClassFeed(isGoldTicker, isGold, swaps, 2, 2, () => true)
+    expect(post).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops when superseded', async () => {
+    await loadClassFeed(isGoldTicker, isGold, swaps, 5, 2, () => false)
+    expect(post).toHaveBeenCalledTimes(1)
   })
 })

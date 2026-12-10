@@ -3,17 +3,21 @@ import { createContext, useContext } from 'react'
 // Tab is one of the bottom tab bar's root screens.
 export type Tab = 'portfolio' | 'activity' | 'networks' | 'settings'
 
-// Layer is a screen opened over a tab. Pushed screens (asset, network) keep
-// the tab bar; flows (receive, send, swap, swapProgress) take the whole frame.
+// Layer is a screen opened over a tab. Pushed screens (asset, network, gold)
+// keep the tab bar; flows (receive, send, swap, swapProgress, goldBuy,
+// goldSell) take the whole frame.
 export type Layer =
   | { kind: 'asset', ticker: string }
   | { kind: 'network', assetID: number }
+  | { kind: 'gold' }
+  | { kind: 'goldBuy' }
+  | { kind: 'goldSell' }
   | { kind: 'receive', ticker?: string, assetID?: number }
   | { kind: 'send', ticker?: string, assetID?: number }
   | { kind: 'swap', ticker?: string }
   | { kind: 'swapProgress', depositAddress: string }
 
-const flowKinds = new Set<Layer['kind']>(['receive', 'send', 'swap', 'swapProgress'])
+const flowKinds = new Set<Layer['kind']>(['receive', 'send', 'swap', 'swapProgress', 'goldBuy', 'goldSell'])
 
 // isFlow reports whether a layer takes the whole frame (no tab bar).
 export function isFlow (l: Layer): boolean {

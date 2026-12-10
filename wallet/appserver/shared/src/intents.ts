@@ -36,6 +36,12 @@ export interface IntentsPreview {
   appFees: AppFee[]
   refundFee: string
   withdrawFee: string
+  // Set on a preview sized for a target minimum output: sizedAtomsIn is the
+  // exact-input payment core chose, in origin atoms, and sizingFailed means
+  // no quote reached the target (the quote fields describe the closest).
+  sized?: boolean
+  sizedAtomsIn?: number
+  sizingFailed?: boolean
 }
 
 export interface IntentsSwap {

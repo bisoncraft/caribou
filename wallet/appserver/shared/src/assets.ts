@@ -265,3 +265,11 @@ export function networkBySymbol (symbol: string): NetworkSummary | undefined {
   const a = Object.values(assets).find(x => !x.token && x.symbol === symbol)
   return a ? summarizeNetwork(a, assets) : undefined
 }
+
+// ActivateLabels words an asset activation for a caller that names its
+// purpose: one line of description and the two buttons.
+export interface ActivateLabels {
+  note: string
+  cancel: string
+  confirm: string
+}

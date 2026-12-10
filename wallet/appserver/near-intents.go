@@ -37,14 +37,20 @@ func (s *AppServer) apiIntentsAssets(w http.ResponseWriter, r *http.Request) {
 // It returns a dry-quote price preview; no deposit address is created and
 // no compliance screening runs. value is denominated in the origin asset's
 // atoms for an exact-input preview, the destination asset's for
-// exact-output.
+// exact-output. A nonzero targetMinAtomsOut, in destination atoms, replaces
+// value and exactOutput: core sizes an exact-input payment whose
+// guaranteed minimum output reaches it (core.IntentsPreviewSized).
+// hintAtomsIn, allowed only with a target, is the payment a previous sized
+// preview chose for the same target and pair, where sizing starts.
 func (s *AppServer) apiIntentsPreview(w http.ResponseWriter, r *http.Request) {
 	form := new(struct {
-		OriginAssetID *uint32 `json:"originAssetID"`
-		DestAssetID   *uint32 `json:"destAssetID"`
-		Value         uint64  `json:"value"`
-		SlippageBps   int     `json:"slippageBps"`
-		ExactOutput   bool    `json:"exactOutput"`
+		OriginAssetID     *uint32 `json:"originAssetID"`
+		DestAssetID       *uint32 `json:"destAssetID"`
+		Value             uint64  `json:"value"`
+		SlippageBps       int     `json:"slippageBps"`
+		ExactOutput       bool    `json:"exactOutput"`
+		TargetMinAtomsOut uint64  `json:"targetMinAtomsOut"`
+		HintAtomsIn       uint64  `json:"hintAtomsIn"`
 	})
 	if !readPost(w, r, form) {
 		return
@@ -53,7 +59,21 @@ func (s *AppServer) apiIntentsPreview(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, errors.New("missing origin or destination asset ID"))
 		return
 	}
-	preview, err := s.core.IntentsPreview(r.Context(), *form.OriginAssetID, *form.DestAssetID, form.Value, form.SlippageBps, form.ExactOutput)
+	var preview *core.IntentsPreview
+	var err error
+	if form.TargetMinAtomsOut != 0 {
+		if form.Value != 0 || form.ExactOutput {
+			s.writeAPIError(w, errors.New("a target minimum output replaces value and exactOutput"))
+			return
+		}
+		preview, err = s.core.IntentsPreviewSized(r.Context(), *form.OriginAssetID, *form.DestAssetID, form.TargetMinAtomsOut, form.HintAtomsIn, form.SlippageBps)
+	} else {
+		if form.HintAtomsIn != 0 {
+			s.writeAPIError(w, errors.New("a payment hint applies only with a target minimum output"))
+			return
+		}
+		preview, err = s.core.IntentsPreview(r.Context(), *form.OriginAssetID, *form.DestAssetID, form.Value, form.SlippageBps, form.ExactOutput)
+	}
 	if err != nil {
 		s.writeAPIError(w, err)
 		return
@@ -73,17 +93,21 @@ func (s *AppServer) apiIntentsPreview(w http.ResponseWriter, r *http.Request) {
 // service. Each direction echoes its displayed preview bound, and a
 // committed quote falling outside it is rejected before any funds move:
 // minAtomsOut (the preview's minimum output) for exact-input, maxAtomsIn
-// (the preview's computed input) for exact-output.
+// (the preview's computed input) for exact-output. A sized purchase
+// executes as exact-input with value set to the preview's sizedAtomsIn and
+// also echoes its targetMinAtomsOut, which core holds the committed quote's
+// guaranteed minimum to as well.
 func (s *AppServer) apiIntentsExecute(w http.ResponseWriter, r *http.Request) {
 	form := new(struct {
-		OriginAssetID *uint32          `json:"originAssetID"`
-		DestAssetID   *uint32          `json:"destAssetID"`
-		Value         uint64           `json:"value"`
-		SlippageBps   int              `json:"slippageBps"`
-		ExactOutput   bool             `json:"exactOutput"`
-		MinAtomsOut   uint64           `json:"minAtomsOut"`
-		MaxAtomsIn    uint64           `json:"maxAtomsIn"`
-		Pass          encode.PassBytes `json:"pass"`
+		OriginAssetID     *uint32          `json:"originAssetID"`
+		DestAssetID       *uint32          `json:"destAssetID"`
+		Value             uint64           `json:"value"`
+		SlippageBps       int              `json:"slippageBps"`
+		ExactOutput       bool             `json:"exactOutput"`
+		MinAtomsOut       uint64           `json:"minAtomsOut"`
+		MaxAtomsIn        uint64           `json:"maxAtomsIn"`
+		TargetMinAtomsOut uint64           `json:"targetMinAtomsOut"`
+		Pass              encode.PassBytes `json:"pass"`
 	})
 	defer form.Pass.Clear()
 	if !readPost(w, r, form) {
@@ -118,7 +142,7 @@ func (s *AppServer) apiIntentsExecute(w http.ResponseWriter, r *http.Request) {
 	}
 	defer zero(pass)
 
-	swap, err := s.core.IntentsExecute(pass, *form.OriginAssetID, *form.DestAssetID, form.Value, form.SlippageBps, form.ExactOutput, form.MinAtomsOut, form.MaxAtomsIn)
+	swap, err := s.core.IntentsExecute(pass, *form.OriginAssetID, *form.DestAssetID, form.Value, form.SlippageBps, form.ExactOutput, form.MinAtomsOut, form.MaxAtomsIn, form.TargetMinAtomsOut)
 	if err != nil {
 		s.writeAPIError(w, fmt.Errorf("swap error: %w", err))
 		return

@@ -1,0 +1,303 @@
+// Gold screen, Portfolio Gold card and the Buy gold / Sell gold flows. Gold
+// is drawn in the --metal tokens, which stay yellow in every theme (--gold is
+// orange in cool): --metal for text, --metal-fill for fills and rules, and
+// --metal-contrast for text on --metal-fill.
+
+.gold-card {
+  padding: 16px;
+  border-radius: 16px;
+  background: var(--surface);
+}
+
+// A label with a value at the line's end.
+.gold-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.gold-title {
+  font-size: 22px;
+  font-weight: 600;
+}
+
+// A large numeral with its unit beside it, wrapping when long.
+.gold-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+}
+
+.gold-num-xl,
+.gold-num-lg,
+.gold-big {
+  font-family: var(--mono);
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.015em;
+  overflow-wrap: anywhere;
+}
+
+.gold-num-xl,
+.gold-num-lg {
+  color: var(--metal);
+}
+
+.gold-num-xl {
+  font-size: 44px;
+}
+
+.gold-num-lg {
+  font-size: 28px;
+}
+
+.gold-big {
+  font-size: 22px;
+}
+
+.gold-unit {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.gold-headline {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.gold-normal {
+  font-weight: 400;
+}
+
+// The canvas keeps a margin inside its edges, so the drawing hangs into the
+// card's padding by that much.
+.gold-art {
+  margin: 0 -10px;
+}
+
+// A rule across the card above its lower part.
+.gold-rule {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-color);
+}
+
+.gold-next {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.gold-next-art {
+  flex: 0 0 110px;
+  margin-left: -10px;
+}
+
+.gold-progress {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--form-input-bg);
+  overflow: hidden;
+}
+
+.gold-progress-fill {
+  height: 100%;
+  border-radius: 4px;
+  background: var(--metal-fill);
+}
+
+// The Gold leaf / Solid gold switch: two equal segments, the chosen one
+// filled with the accent.
+.gold-seg {
+  display: flex;
+  padding: 3px;
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+
+  button {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 36px;
+    border-radius: 9px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-grey);
+
+    &.on {
+      background: var(--accent-strong);
+      color: var(--accent-contrast);
+    }
+  }
+}
+
+// A row of chips that scrolls sideways, bleeding to the card's edges. While
+// chips lie past the end (ChipRow's "more"), the end fades out.
+.gold-pills {
+  margin: 12px -16px 0;
+  padding: 0 16px;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
+
+  &.more {
+    mask-image: linear-gradient(to right, #000 calc(100% - 56px), transparent);
+  }
+
+  .fp {
+    white-space: nowrap;
+  }
+}
+
+.body > .gold-pills {
+  margin: 12px calc(var(--gutter) * -1) 0;
+  padding: 0 var(--gutter);
+}
+
+// Ladder and kind chips: a rung reached is outlined in gold, the pick is
+// filled with it.
+.metal-chip {
+  gap: 4px;
+
+  &.done {
+    color: var(--metal);
+    border-color: color-mix(in srgb, var(--metal) 45%, transparent);
+  }
+
+  &.pressed {
+    background: var(--metal-fill);
+    border-color: var(--metal-fill);
+    color: var(--metal-contrast);
+  }
+}
+
+.gold-new {
+  display: inline-block;
+  margin-right: 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--metal-fill);
+  color: var(--metal-contrast);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  vertical-align: 1px;
+}
+
+.gold-obs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin: 0 4px;
+}
+
+.gold-obs {
+  padding-top: 12px;
+  border-top: 2px solid var(--metal-fill);
+}
+
+.gold-calc {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.gold-calc-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: var(--form-input-bg);
+  border: 1px solid var(--border-color);
+
+  &:focus-within {
+    border-color: var(--accent-border);
+  }
+
+  input {
+    width: 84px;
+    background: none;
+    border: 0;
+    outline: none;
+    color: var(--text-color);
+    font-size: 17px;
+  }
+}
+
+/*
+ * Flows
+ */
+
+.gold-steps {
+  flex: none;
+  display: flex;
+  padding: 4px var(--gutter) 8px;
+}
+
+// A tappable value that toggles its explanation, laid out as text.
+.gold-tip-btn {
+  display: inline;
+  text-align: inherit;
+  color: inherit;
+}
+
+// A key/value value that may wrap under a long label.
+.gold-val {
+  min-width: 0;
+  text-align: right;
+}
+
+.gold-pick {
+  &[aria-checked="true"],
+  &[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--accent-strong) 16%, var(--surface));
+  }
+
+  &:disabled {
+    opacity: 0.55;
+  }
+}
+
+.gold-stages {
+  justify-content: center;
+  margin-top: 24px;
+}
+
+.gold-commit {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gold-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/*
+ * Portfolio card
+ */
+
+.gold-badge {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--metal-fill);
+  color: var(--metal-contrast);
+  font-size: 20px;
+}

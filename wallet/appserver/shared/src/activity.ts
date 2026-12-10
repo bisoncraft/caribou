@@ -3,7 +3,7 @@ import app from './application'
 import { WalletTransaction } from './registry'
 import { TickerAsset, isVariantActive, networkID } from './assets'
 import { TxType, TxRowItem, variantForTx } from './tx'
-import { IntentsSwap, swapIsActive, relateTxToSwaps } from './intents'
+import { IntentsSwap, StateExpired, StateDepositFailed, swapIsActive, relateTxToSwaps } from './intents'
 
 // The Activity feed merges each active ticker's transaction history (served
 // per ticker, time-ordered, by /api/txhistoryticker) with the persisted
@@ -126,10 +126,12 @@ function activeTickers (): TickerAsset[] {
   return (app.tickerList ?? []).filter(ta => ta.variants.some(isVariantActive))
 }
 
-// fetchSources loads the first batch of every active ticker's history.
-export async function fetchSources (batch: number): Promise<Map<string, TxSource>> {
+// fetchSources loads the first batch of every active ticker's history, or of
+// the active tickers the filter keeps.
+export async function fetchSources (batch: number, filter?: (ta: TickerAsset) => boolean): Promise<Map<string, TxSource>> {
   const next = new Map<string, TxSource>()
-  await Promise.all(activeTickers().map(async ta => {
+  const tickers = filter ? activeTickers().filter(filter) : activeTickers()
+  await Promise.all(tickers.map(async ta => {
     const r = await postJSON('/api/txhistoryticker', { ticker: ta.ticker, n: batch, past: true })
     if (!r.ok) return
     next.set(ta.ticker, { ta, txs: r.txs ?? [], more: Boolean(r.moreAvailable) })
@@ -230,4 +232,43 @@ export function mergeSwaps (prev: IntentsSwap[], fetched: IntentsSwap[]): Intent
 // upsertSwap places an updated swap record (from an intentsswap note) first.
 export function upsertSwap (prev: IntentsSwap[], s: IntentsSwap): IntentsSwap[] {
   return [s, ...prev.filter(x => x.depositAddress !== s.depositAddress)]
+}
+
+// classFeed is the newest n entries of the feed that touch the assets the
+// predicate selects, for a view of one asset class. sources holds only the
+// selected tickers' histories, and swaps is the full swap list. A swap
+// touching a selected asset stands for its own legs, so a transaction that
+// is a leg of any swap is left out: a purchase reads as one swap and not as a
+// bare receive from the service's deposit address. Swaps still running come
+// first, as the Activity view pins them. Swaps in which nothing moved (an
+// expired quote, a failed deposit) are left out. Each source's batch must
+// hold at least n entries for the result to be complete; the watermark of
+// mergeFeed drops anything below the deepest complete point.
+export function classFeed (sources: Map<string, TxSource>, swaps: IntentsSwap[], selected: (assetID: number) => boolean, n: number): FeedEntry[] {
+  const touches = (s: IntentsSwap) => selected(s.originAssetID) || selected(s.destAssetID)
+  const active: FeedEntry[] = swaps.filter(s => swapIsActive(s) && touches(s)).map(s => ({ time: swapTime(s), swap: s }))
+  active.sort((a, b) => b.time - a.time)
+  const done = mergeFeed(sources, swaps, 'all', '').filter(e => {
+    if (e.swap) return touches(e.swap) && e.swap.state !== StateExpired && e.swap.state !== StateDepositFailed
+    return !e.tx?.swapRelation
+  })
+  return [...active, ...done].slice(0, n)
+}
+
+// MAX_CLASS_FEED_BATCHES bounds the batches loadClassFeed fetches after the
+// first, so a history made almost entirely of swap legs cannot keep it
+// fetching.
+const MAX_CLASS_FEED_BATCHES = 10
+
+// loadClassFeed loads the histories of the tickers the filter keeps, batch by
+// batch, until classFeed holds n entries or the histories run out. Swap legs
+// fold into their swaps, so one batch per ticker can leave fewer than n.
+// isCurrent is checked before each batch is applied, as in loadMoreSources.
+export async function loadClassFeed (filter: (ta: TickerAsset) => boolean, selected: (assetID: number) => boolean,
+  swaps: IntentsSwap[], n: number, batch: number, isCurrent: () => boolean): Promise<Map<string, TxSource>> {
+  const sources = await fetchSources(batch, filter)
+  for (let i = 0; i < MAX_CLASS_FEED_BATCHES && isCurrent() && anyMore(sources) && classFeed(sources, swaps, selected, n).length < n; i++) {
+    await loadMoreSources(sources, batch, isCurrent)
+  }
+  return sources
 }
