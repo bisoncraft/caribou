@@ -293,6 +293,8 @@ describe('drawing', () => {
     }
   }
 
+  // The sweep paints every rung at eleven ratios. It takes about 2 s on a
+  // workstation and over 5 s on CI runners, past vitest's default timeout.
   it('draws every rung at every ratio without a bad coordinate', () => {
     for (let i = 0; i < rungs.length; i++) {
       for (const ratio of [0, 0.002, 0.13, 0.87, 0.9995, 1, 1.1, 2.1, MAX_IMPRESSIONS, 13, 1e6]) {
@@ -300,7 +302,7 @@ describe('drawing', () => {
         if (ratio <= 1) paintAll({ mode: 'gild', rung: i, ratio })
       }
     }
-  })
+  }, 30_000)
 
   it('draws every solid kind on its tray', () => {
     for (const k of solidKinds) {
