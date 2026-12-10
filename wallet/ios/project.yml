@@ -72,6 +72,12 @@ targets:
       - framework: Frameworks/Mobile.xcframework
         embed: true
         codeSign: true
+      # Go's resolver calls res_9_nsearch and friends in libresolv on darwin.
+      # A Go-linked binary gets -lresolv from the Go linker, but gomobile's
+      # c-archive leaves those symbols for this link. The Zcash build needs
+      # them (grpc's DNS resolver), and linking it always keeps the project
+      # the same with or without CARIBOU_ZEC (see bind.sh).
+      - sdk: libresolv.tbd
 
   # Hermetic logic-test bundle for the pure session-lock policy. It compiles the
   # dependency-free LockTier.swift directly (rather than @testable-importing the
