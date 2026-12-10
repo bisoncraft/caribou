@@ -23,6 +23,10 @@ type Config struct {
 	// --webview process, so the window opens on the monitor the program was
 	// launched from rather than the primary one.
 	WebviewMonitor uint64 `long:"webview-monitor" description:"With --webview, the monitor to open the window on (Windows only; set by caribou-desktop itself)"`
+	// Devtools turns on the webview's developer tools, for troubleshooting
+	// with a user. They are off by default because anyone at the machine can
+	// use them to run script in the unlocked app.
+	Devtools bool `long:"devtools" description:"Enables the developer tools, including the JavaScript console, in the app window. Anyone at the machine can then run script in the unlocked app, so only turn this on while troubleshooting."`
 }
 
 func configure() (*Config, error) {

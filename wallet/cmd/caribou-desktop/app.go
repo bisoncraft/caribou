@@ -106,7 +106,7 @@ func mainCore() error {
 			}
 			url = strings.TrimSpace(line)
 		}
-		runWebview(url, uintptr(cfg.WebviewMonitor))
+		runWebview(url, uintptr(cfg.WebviewMonitor), cfg.Devtools)
 		return nil
 	}
 
@@ -230,21 +230,27 @@ func mainCore() error {
 	// Window-open requests carry the monitor to open on (0 for the default).
 	// No buffer: senders drop a request the window loop is not ready for.
 	openC := make(chan uintptr)
+	// devtoolsC carries the tray's requests for a window with the developer
+	// tools, the same way.
+	devtoolsC := make(chan uintptr)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		runServer(appCtx, syncDir, openC, killChan, cfg.Net)
 	}()
 
-	openWindow := func(monitor uintptr) {
+	openWindow := func(monitor uintptr, devtools bool) {
+		if devtools {
+			log.Warnf("Opening a window with the developer tools. Anyone at this machine can use them to run script in the unlocked app.")
+		}
 		wg.Add(1)
 		go func() {
-			runWebviewSubprocess(appCtx, webSrv.BootstrapURL(), monitor)
+			runWebviewSubprocess(appCtx, webSrv.BootstrapURL(), monitor, devtools)
 			wg.Done()
 		}()
 	}
 
-	openWindow(launchMon)
+	openWindow(launchMon, cfg.Devtools)
 
 	wg.Add(1)
 	go func() {
@@ -268,7 +274,9 @@ func mainCore() error {
 			case <-appCtx.Done():
 				break windowloop
 			case monitor := <-openC:
-				openWindow(monitor)
+				openWindow(monitor, cfg.Devtools)
+			case monitor := <-devtoolsC:
+				openWindow(monitor, true)
 			}
 		}
 	}()
@@ -295,7 +303,7 @@ func mainCore() error {
 	}()
 
 	systray.Run(func() {
-		systrayOnReady(appCtx, filepath.Dir(cfg.LogPath), openC, killChan, activeState)
+		systrayOnReady(appCtx, filepath.Dir(cfg.LogPath), openC, devtoolsC, killChan, activeState)
 	}, nil)
 
 	closeAllWindows()
@@ -360,13 +368,17 @@ func bindJSFunctions(w webview.WebView) {
 		return true
 	})
 
-	w.Bind("openUrl", func(url string) {
-		var err error
+	w.Bind("openUrl", func(rawURL string) {
+		u, err := externalURL(rawURL)
+		if err != nil {
+			log.Errorf("Not opening a link: %v", err)
+			return
+		}
 		switch runtime.GOOS {
 		case "linux":
-			err = exec.Command("xdg-open", url).Start()
+			err = exec.Command("xdg-open", u).Start()
 		case "windows":
-			err = exec.Command("rundll32", "url.dll", "FileProtocolHandler", url).Start()
+			err = exec.Command("rundll32", "url.dll", "FileProtocolHandler", u).Start()
 		}
 		if err != nil {
 			log.Errorf("unable to run URL handler: %s", err.Error())
@@ -378,8 +390,10 @@ func bindJSFunctions(w webview.WebView) {
 	})
 }
 
-func runWebview(url string, monitor uintptr) {
-	w := webview.New(true)
+func runWebview(url string, monitor uintptr, devtools bool) {
+	// The developer tools are off unless asked for: they let anyone at the
+	// machine run script in the unlocked app.
+	w := webview.New(devtools)
 	defer w.Destroy()
 	installEditMenu()
 	w.SetTitle(appTitle)
@@ -394,17 +408,23 @@ func runWebview(url string, monitor uintptr) {
 		width, height := limitedWindowWidthAndHeight(float64(C.display_width()), float64(C.display_height()))
 		w.SetSize(int(width), int(height), webview.HintNone)
 	}
-	w.Navigate(url)
+	w.Init(navigationGuard)
 	bindJSFunctions(w)
+	w.Navigate(url)
 	w.Run()
 }
 
-func runWebviewSubprocess(ctx context.Context, url string, monitor uintptr) {
+func runWebviewSubprocess(ctx context.Context, url string, monitor uintptr, devtools bool) {
 	// "-" reads the URL from stdin. It carries the capability token, which
 	// must not go in argv.
 	args := []string{"--webview", "-"}
 	if monitor != 0 {
 		args = append(args, "--webview-monitor", strconv.FormatUint(uint64(monitor), 10))
+	}
+	// The child reads the config file too, but not this process's command
+	// line, so a --devtools given there is passed on.
+	if devtools {
+		args = append(args, "--devtools")
 	}
 	cmd := exec.CommandContext(ctx, exePath, args...)
 	cmd.Stdin = strings.NewReader(url + "\n")
@@ -426,7 +446,7 @@ func runWebviewSubprocess(ctx context.Context, url string, monitor uintptr) {
 	}
 }
 
-func systrayOnReady(ctx context.Context, logDirectory string, openC chan<- uintptr,
+func systrayOnReady(ctx context.Context, logDirectory string, openC, devtoolsC chan<- uintptr,
 	killC chan<- os.Signal, activeState <-chan bool) {
 	systray.SetIcon(FavIcon)
 	systray.SetTitle("Caribou")
@@ -477,6 +497,24 @@ func systrayOnReady(ctx context.Context, logDirectory string, openC chan<- uintp
 			}
 		}()
 	}
+
+	// For troubleshooting with a user, who can't easily start the app with
+	// --devtools. It opens a new window, as the developer tools can only be
+	// turned on when a window is made, and nothing is saved: the next window
+	// opened with Open has them off again, unless the app was started with
+	// --devtools.
+	mDevtools := systray.AddMenuItem("Open with developer tools",
+		"Open a Caribou window with the developer tools, for troubleshooting.")
+	go func() {
+		for range mDevtools.ClickedCh {
+			select {
+			case devtoolsC <- cursorMonitor():
+				log.Debug("Received a developer tools window request from system tray")
+			default:
+				log.Infof("Ignored a developer tools window request from the system tray")
+			}
+		}
+	}()
 
 	systray.AddSeparator()
 
