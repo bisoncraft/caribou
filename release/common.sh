@@ -14,10 +14,12 @@
 #   out/<version>/<os>/       per-platform outputs and staging
 #   out/<version>/cli/        command-line archives (package-cli.sh)
 #   out/<version>/dist/       collected artifacts, SHA256SUMS (release.sh)
-#   out/.cache/               Go, npm, Electron and dotnet caches shared across runs
+#   out/.cache/               Go, npm and Electron caches shared across runs
+#   out/.gradle/              Gradle's home for one Android build, emptied at its start
 #
-# Credentials are read from release/.env/env.sh (see env.example) and the
-# directory is mounted read-only at /secrets in the container.
+# Credentials are read from release/.env/env.sh (see env.example). A stage
+# sees only the ones its script names (run_stage), and the files among them
+# read-only under /secrets.
 
 # Several variables here are consumed by the scripts that source this file.
 # shellcheck disable=SC2034
@@ -129,13 +131,20 @@ resolve_version() {
 	log "version ${VERSION} from ${REF} (${COMMIT:0:10})"
 }
 
-export_source() {
-	# The package scripts share out/<version>/src, so two of them building the
-	# same version at once would clobber each other. The lock is held by this
-	# shell for the rest of the run (release.sh runs the platforms in sequence).
+# lock_version: take the lock on out/<version>, held by this shell for the
+# rest of the run. Whatever writes to that directory, or reads artifacts out
+# of it to send them somewhere, holds it.
+lock_version() {
 	mkdir -p "$OUT_DIR"
 	exec 9>"${OUT_DIR}/.lock"
-	flock -n 9 || die "another build of ${VERSION} is running in ${OUT_DIR}"
+	flock -n 9 || die "another build or upload of ${VERSION} is running in ${OUT_DIR}"
+}
+
+export_source() {
+	# The package scripts share out/<version>/src, so two of them building the
+	# same version at once would clobber each other (release.sh runs the
+	# platforms in sequence).
+	lock_version
 	rm -rf "$SRC_DIR"
 	mkdir -p "$SRC_DIR"
 	if [[ "$DIRTY" == 1 ]]; then
@@ -156,6 +165,28 @@ export_source() {
 	printf '%s\n' "$COMMIT" >"${OUT_DIR}/COMMIT"
 }
 
+# check_xmr_lib <platform> <file> <sums>: find the prebuilt monero_c library
+# <platform>/<file> and verify it against the SHA256SUMS file <sums>. Sets
+# XMR_LIB_SRC to the library's path.
+check_xmr_lib() {
+	local platform="$1" file="$2" sums="$3"
+	XMR_LIB_SRC="${XMR_LIBS:-${REPO_ROOT}/wallet/asset/xmr/lib}/${platform}/${file}"
+	[[ -f "$XMR_LIB_SRC" ]] || die "XMR library not found: $XMR_LIB_SRC
+Build or fetch it (wallet/asset/xmr/lib/README.md) or pass --xmr-libs <dir>."
+	local want got
+	want="$(awk -v p="${platform}/${file}" '$2 == p { print $1 }' "$sums")"
+	got="$(sha256sum "$XMR_LIB_SRC" | cut -d' ' -f1)"
+	if [[ -z "$want" ]]; then
+		warn "SHA256SUMS at ${REF} has no entry for ${platform}/${file}; using it unverified"
+	elif [[ "$want" != "$got" ]]; then
+		die "${platform}/${file} does not match SHA256SUMS at ${REF}
+  want ${want}
+  got  ${got}"
+	else
+		log "XMR library ${platform}/${file} verified"
+	fi
+}
+
 # stage_xmr_libs <platform> <file>: copy the prebuilt monero_c library into the
 # export, verifying it against the SHA256SUMS committed at the ref being built.
 # That file is the trust anchor for the libraries (see wallet/asset/xmr/lib/
@@ -166,23 +197,8 @@ stage_xmr_libs() {
 		warn "building without XMR (--no-xmr)"
 		return 0
 	fi
-	local src="${XMR_LIBS:-${REPO_ROOT}/wallet/asset/xmr/lib}/${platform}/${file}"
-	[[ -f "$src" ]] || die "XMR library not found: $src
-Build or fetch it (wallet/asset/xmr/lib/README.md) or pass --xmr-libs <dir>."
-	local sums="${SRC_DIR}/wallet/asset/xmr/lib/SHA256SUMS"
-	local want got
-	want="$(awk -v p="${platform}/${file}" '$2 == p { print $1 }' "$sums")"
-	got="$(sha256sum "$src" | cut -d' ' -f1)"
-	if [[ -z "$want" ]]; then
-		warn "SHA256SUMS at ${REF} has no entry for ${platform}/${file}; using it unverified"
-	elif [[ "$want" != "$got" ]]; then
-		die "${platform}/${file} does not match SHA256SUMS at ${REF}
-  want ${want}
-  got  ${got}"
-	else
-		log "XMR library ${platform}/${file} verified"
-	fi
-	install -Dm644 "$src" "${SRC_DIR}/wallet/asset/xmr/lib/${platform}/${file}"
+	check_xmr_lib "$platform" "$file" "${SRC_DIR}/wallet/asset/xmr/lib/SHA256SUMS"
+	install -Dm644 "$XMR_LIB_SRC" "${SRC_DIR}/wallet/asset/xmr/lib/${platform}/${file}"
 }
 
 load_env() {
@@ -267,36 +283,169 @@ ensure_image() {
 	fi
 }
 
-# Variables forwarded into the container verbatim. Credentials are forwarded
-# only when set.
+# Variables forwarded into the container verbatim.
 CONTAINER_VARS=(VERSION VERSION_NUM VERSION_DEB PRERELEASE TAG REF COMMIT NO_SIGN NO_NOTARIZE NO_XMR BASE)
-SECRET_VARS=(APPLE_TEAM_ID APPLE_KEY_FILE APPLE_CERT_FILE APPLE_P12 APPLE_P12_PASSWORD ASC_KEY_JSON
-	AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET ACS_ENDPOINT ACS_ACCOUNT ACS_PROFILE
-	WINDOWS_PFX WINDOWS_PFX_PASSWORD)
 
 # run_stage <name> [args...]: re-invoke the calling script inside the builder
-# image. /release is the live scripts directory, /work is out/<version>,
-# /cache persists toolchain caches across runs, /secrets is release/.env.
+# image. /release is the live scripts directory, with release/.env hidden,
+# /work is out/<version>, and /cache persists toolchain caches across runs.
+#
+# A stage receives no credential unless its script names the ones it needs
+# before the call. These settings, like the others below, hold for the
+# script's later stages until they are changed:
+#   stage_credentials none
+#       no credential variable and no credential file. The default.
+#   stage_credentials only <VAR>... [-- <file>...]
+#       just the named variables, when set, and the named files: paths under
+#       release/.env, which appear at the same paths under /secrets. A file
+#       named twice is mounted once.
+#   signing_credentials <set>...
+#       stage_credentials only, with what the named signing sets need (see
+#       below).
+#   stage_private
+#       none of the shared caches, which earlier stages can write to.
+#   stage_offline
+#       no network.
+#   stage_workspace [<dir>[:ro]...]
+#       only the named directories of out/<version>, at /work/<dir>, instead
+#       of all of it at /work; read-only with :ro. Without arguments, all of
+#       it again.
+#   stage_mount <host dir> <path>
+#       also <host dir>, writable, at <path>. Without arguments, nothing
+#       extra.
+STAGE_SECRETS=none STAGE_PRIVATE=0 STAGE_OFFLINE=0
+STAGE_SECRET_VARS=() STAGE_SECRET_FILES=() STAGE_WORKSPACE=() STAGE_MOUNT=()
+stage_credentials() {
+	STAGE_SECRETS="$1"; shift
+	STAGE_SECRET_VARS=() STAGE_SECRET_FILES=()
+	while [[ $# -gt 0 && "$1" != -- ]]; do STAGE_SECRET_VARS+=("$1"); shift; done
+	[[ $# -gt 0 ]] && shift
+	STAGE_SECRET_FILES=("$@")
+}
+stage_private() { STAGE_PRIVATE=1; }
+stage_offline() { STAGE_OFFLINE=1; }
+stage_workspace() { STAGE_WORKSPACE=("$@"); }
+stage_mount() { STAGE_MOUNT=("$@"); }
+
+# signing_credentials <set>...: the credentials of the named signing sets, and
+# nothing else, with --no-sign none at all. The sets follow the choices the
+# signing helpers below make:
+#   windows  Azure Artifact Signing when ACS_ACCOUNT is set, otherwise the
+#            PKCS#12 keystore WINDOWS_PFX (sign_windows_file)
+#   apple    the Developer ID identity, a PKCS#12 file or a PEM pair
+#            (apple_key_args), and the App Store Connect API key unless
+#            --no-notarize (notarize_macos)
+signing_credentials() {
+	local -a vars=() files=()
+	local set key
+	if [[ "$NO_SIGN" == 1 ]]; then set --; fi
+	for set in "$@"; do
+		case "$set" in
+		windows)
+			if [[ -n "${ACS_ACCOUNT:-}" ]]; then
+				vars+=(AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET ACS_ENDPOINT ACS_ACCOUNT ACS_PROFILE)
+			elif [[ -n "${WINDOWS_PFX:-}" ]]; then
+				vars+=(WINDOWS_PFX WINDOWS_PFX_PASSWORD)
+				files+=("$WINDOWS_PFX")
+			fi
+			;;
+		apple)
+			vars+=(APPLE_TEAM_ID)
+			if [[ -n "${APPLE_P12:-}" ]]; then
+				vars+=(APPLE_P12 APPLE_P12_PASSWORD)
+				files+=("$APPLE_P12")
+			elif [[ -n "${APPLE_KEY_FILE:-}" && -n "${APPLE_CERT_FILE:-}" ]]; then
+				vars+=(APPLE_KEY_FILE APPLE_CERT_FILE)
+				files+=("$APPLE_KEY_FILE" "$APPLE_CERT_FILE")
+			fi
+			if [[ "$NO_NOTARIZE" != 1 ]]; then
+				key="${ASC_KEY_JSON:-apple/asc-key.json}"
+				[[ -f "${ENV_DIR}/${key}" ]] ||
+					die "App Store Connect API key ${key} not found under release/.env (see env.example), or pass --no-notarize"
+				vars+=(ASC_KEY_JSON)
+				files+=("$key")
+			fi
+			;;
+		*) die "unknown signing set: ${set}" ;;
+		esac
+	done
+	stage_credentials only "${vars[@]+"${vars[@]}"}" -- "${files[@]+"${files[@]}"}"
+}
+
 run_stage() {
 	local stage="$1"; shift
 	local cache="${RELEASE_DIR}/out/.cache"
-	mkdir -p "$cache"/{gomod,gocache,npm,electron,home} "$OUT_DIR"
+	mkdir -p "$cache"/{gomod,gocache,npm,electron} "$OUT_DIR"
 	local args=(run --rm --init
 		--user "$(id -u):$(id -g)"
 		-e CARIBOU_IN_CONTAINER=1
-		-e HOME=/cache/home -e XDG_CACHE_HOME=/cache/home -e DOTNET_CLI_HOME=/cache/home
-		-e GOMODCACHE=/cache/gomod -e GOCACHE=/cache/gocache
-		-e npm_config_cache=/cache/npm -e ELECTRON_CACHE=/cache/electron
 		-v "${RELEASE_DIR}:/release:ro"
-		-v "${OUT_DIR}:/work"
-		-v "${cache}:/cache"
 		-w /work/src)
-	[[ -d "$ENV_DIR" ]] && args+=(-v "${ENV_DIR}:/secrets:ro")
-	local v
+	local v dir
+	if [[ ${#STAGE_WORKSPACE[@]} -gt 0 ]]; then
+		for v in "${STAGE_WORKSPACE[@]}"; do
+			dir="${v%:ro}"
+			mkdir -p "${OUT_DIR}/${dir}"
+			if [[ "$v" == *:ro ]]; then
+				args+=(-v "${OUT_DIR}/${dir}:/work/${dir}:ro")
+			else
+				args+=(-v "${OUT_DIR}/${dir}:/work/${dir}")
+			fi
+		done
+	else
+		args+=(-v "${OUT_DIR}:/work")
+	fi
+	if [[ ${#STAGE_MOUNT[@]} -gt 0 ]]; then
+		mkdir -p "${STAGE_MOUNT[0]}"
+		args+=(-v "${STAGE_MOUNT[0]}:${STAGE_MOUNT[1]}")
+	fi
+	[[ "$STAGE_OFFLINE" == 1 ]] && args+=(--network none)
+	# Every stage gets a home directory of its own, gone when the stage ends.
+	# Tools read configuration from there (Go its go/env, npm its .npmrc, curl
+	# its .curlrc), and a home kept across runs would carry what one stage
+	# wrote there into every later stage. Only the toolchain caches persist,
+	# each mounted by itself.
+	args+=(--tmpfs /home/stage:mode=1777 -e HOME=/home/stage -e XDG_CACHE_HOME=/home/stage/.cache
+		-e XDG_CONFIG_HOME=/home/stage/.config)
+	if [[ "$STAGE_PRIVATE" != 1 ]]; then
+		for dir in gomod gocache npm electron; do args+=(-v "${cache}/${dir}:/cache/${dir}"); done
+		args+=(-e GOMODCACHE=/cache/gomod -e GOCACHE=/cache/gocache
+			-e npm_config_cache=/cache/npm -e ELECTRON_CACHE=/cache/electron)
+	fi
+	# release/.env sits inside the directory mounted at /release, so it is
+	# covered with an empty filesystem there.
+	[[ -d "$ENV_DIR" && ! -L "$ENV_DIR" ]] && args+=(--tmpfs /release/.env)
+	local -a secrets=() mounted=()
+	local f seen
+	case "$STAGE_SECRETS" in
+	none) ;;
+	only)
+		secrets=("${STAGE_SECRET_VARS[@]+"${STAGE_SECRET_VARS[@]}"}")
+		for v in "${STAGE_SECRET_FILES[@]+"${STAGE_SECRET_FILES[@]}"}"; do
+			seen=0
+			for f in "${mounted[@]+"${mounted[@]}"}"; do
+				if [[ "$f" == "$v" ]]; then seen=1; fi
+			done
+			if [[ "$seen" == 1 ]]; then continue; fi
+			[[ -f "${ENV_DIR}/${v}" ]] || die "${v} not found under release/.env"
+			args+=(-v "${ENV_DIR}/${v}:/secrets/${v}:ro")
+			mounted+=("$v")
+		done
+		;;
+	*) die "unknown STAGE_SECRETS: ${STAGE_SECRETS}" ;;
+	esac
 	for v in "${CONTAINER_VARS[@]}"; do args+=(-e "${v}=${!v:-}"); done
-	for v in "${SECRET_VARS[@]}"; do [[ -n "${!v:-}" ]] && args+=(-e "${v}=${!v}"); done
+	# A credential is passed by name alone: docker then takes the value from
+	# its own environment, which keeps it out of the docker command line.
+	local -a forward=()
+	for v in "${secrets[@]+"${secrets[@]}"}"; do
+		[[ -n "${!v:-}" ]] && { args+=(-e "$v"); forward+=("$v"); }
+	done
 	[[ -t 0 && -t 1 ]] && args+=(-t)
-	docker "${args[@]}" "$IMAGE" bash "/release/$(basename "$0")" --stage "$stage" "$@"
+	(
+		for v in "${forward[@]+"${forward[@]}"}"; do export "${v?}"; done
+		exec docker "${args[@]}" "$IMAGE" bash "/release/$(basename "$0")" --stage "$stage" "$@"
+	)
 }
 
 # ---------------------------------------------------------------------------

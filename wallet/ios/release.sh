@@ -5,6 +5,17 @@
 #   ./release.sh                 # archive + export to build/Caribou.ipa
 #   ./release.sh --upload        # ... and upload to App Store Connect
 #   ./release.sh --build 7       # override CFBundleVersion (see below)
+#   ./release.sh --version 1.2.0 # override CFBundleShortVersionString
+#   ./release.sh --upload-only   # validate and upload the .ipa a previous run
+#                                # exported, without rebuilding it. --build and
+#                                # --version then name the build expected in
+#                                # that .ipa, and a different one is refused.
+#   ./release.sh --check-upload  # resolve the upload credentials and stop
+#
+# release/package-ios.sh drives this script for a release: it exports the tag,
+# passes the version and build number, checks the signed .ipa, and only then
+# comes back with --upload-only. With its --upload, it runs --check-upload
+# before building.
 #
 # Prereqs, in order:
 #   1. ./bind.sh (or CARIBOU_XMR=1 ./bind.sh) — builds Frameworks/*.xcframework
@@ -55,6 +66,12 @@
 #     (-w with no value prompts, without echoing.) Then --upload just works,
 #     with only the non-secret APPLE_ID in the environment.
 #
+# A key with the Developer role can upload a build but cannot create the
+#     distribution certificate or the App Store provisioning profile, so
+#     provisioning with it fails. Set ASC_KEY_NO_PROVISIONING=1 to keep such a
+#     key for the upload and provision through the Apple ID signed into Xcode,
+#     as in (B).
+#
 # (B) and (C) cover the *upload* only. Provisioning then needs an Apple ID
 #     signed into Xcode (Xcode > Settings > Accounts), which is the same
 #     credential, entered once in the GUI.
@@ -77,11 +94,17 @@ archive="$builddir/Caribou.xcarchive"
 export_dir="$builddir/export"
 
 upload=0
+upload_only=0
+check_upload=0
 build_number=""
+marketing_version=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --upload)  upload=1; shift ;;
+        --upload-only) upload=1; upload_only=1; shift ;;
+        --check-upload) check_upload=1; shift ;;
         --build)   build_number="${2:?--build needs a number}"; shift 2 ;;
+        --version) marketing_version="${2:?--version needs a version}"; shift 2 ;;
         # Print the whole header comment block, not a fixed line range: the
         # range drifts every time CREDENTIALS grows, and --help is exactly what
         # the failure path at the bottom tells you to read.
@@ -90,76 +113,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-[[ -d "$here/Caribou.xcodeproj" ]] || {
-    echo "error: Caribou.xcodeproj missing. Run: xcodegen generate --spec project.xmr.yml" >&2; exit 1; }
-[[ -d "$here/Frameworks/Mobile.xcframework" ]] || {
-    echo "error: Frameworks/Mobile.xcframework missing. Run: ./bind.sh" >&2; exit 1; }
-# A project generated from project.xmr.yml embeds Monero.xcframework too. Check
-# it here rather than letting xcodebuild discover it several minutes into the
-# archive: it is the same pure configuration error, knowable up front.
-if grep -q 'Monero\.xcframework' "$here/Caribou.xcodeproj/project.pbxproj" 2>/dev/null; then
-    [[ -d "$here/Frameworks/Monero.xcframework" ]] || {
-        echo "error: the project embeds Frameworks/Monero.xcframework but it is missing." >&2
-        echo "       Run: CARIBOU_XMR=1 ./bind.sh" >&2; exit 1; }
-fi
-
-# -allowProvisioningUpdates has to authenticate to the developer portal to
-# register the App ID and mint the provisioning profile. It can do that from an
-# Apple ID signed into Xcode's GUI, or from an App Store Connect API key. Prefer
-# the key: it is the same credential the upload uses, it survives on a machine
-# with no Xcode GUI session, and it does not trip 2FA. If the key is absent, fall
-# through with no auth flags so a signed-in Xcode account still works.
-#
-# The ${auth[@]+"${auth[@]}"} expansion at the use sites is not decoration: under
-# `set -u`, bash 3.2 -- still /bin/bash on macOS -- treats a plain "${auth[@]}" on
-# an empty array as an unbound variable and aborts.
-auth=()
-if [[ -n "${ASC_KEY_ID:-}" && -n "${ASC_ISSUER_ID:-}" ]]; then
-    keyfile=""
-    for d in "$HOME/.appstoreconnect/private_keys" "$HOME/private_keys" \
-             "$HOME/.private_keys" "./private_keys"; do
-        [[ -f "$d/AuthKey_${ASC_KEY_ID}.p8" ]] && { keyfile="$d/AuthKey_${ASC_KEY_ID}.p8"; break; }
-    done
-    if [[ -n "$keyfile" ]]; then
-        echo "Provisioning with App Store Connect API key $ASC_KEY_ID"
-        auth=(-authenticationKeyPath "$keyfile"
-              -authenticationKeyID "$ASC_KEY_ID"
-              -authenticationKeyIssuerID "$ASC_ISSUER_ID")
-    else
-        echo "warning: ASC_KEY_ID is set but AuthKey_${ASC_KEY_ID}.p8 was not found." >&2
-        echo "         Looked in ~/.appstoreconnect/private_keys and ~/private_keys." >&2
-        echo "         Falling back to an Xcode-signed-in Apple ID for provisioning." >&2
-    fi
-fi
-
-# Pull the team id out of the resolved build settings rather than duplicating it
-# here, so it keeps living only in the git-ignored Local.xcconfig.
-team="$(xcodebuild -project Caribou.xcodeproj -target Caribou -configuration "$CONFIG" \
-        -showBuildSettings 2>/dev/null | awk -F' = ' '/ DEVELOPMENT_TEAM = /{print $2; exit}')"
-[[ -n "$team" ]] || {
-    echo "error: DEVELOPMENT_TEAM is empty. Create Caribou/Config/Local.xcconfig:" >&2
-    echo "         DEVELOPMENT_TEAM = YOURTEAMID" >&2; exit 1; }
-echo "Signing with team $team"
-
-# CFBundleVersion must strictly increase for every upload to a given
-# CFBundleShortVersionString; App Store Connect rejects a duplicate outright and
-# the build is burned (you cannot reuse the number even after deleting it). The
-# commit count needs no state committed to the repo, and it rises monotonically
-# along a single history — which holds as long as releases are cut from master.
-# It does NOT hold across branches: a release from a feature branch followed by
-# one from a master that squash-merged it yields a *lower* number the second
-# time, as does a rebase that drops or squashes commits. --validate-app runs
-# before --upload-app below and catches that, so the cost is a wasted archive
-# rather than a burned build number; --build N is the override.
-if [[ -z "$build_number" ]]; then
-    build_number="$(git -C "$here" rev-list --count HEAD 2>/dev/null || echo 1)"
-fi
-echo "Build number (CFBundleVersion): $build_number"
-
-# Resolve upload credentials BEFORE the archive: discovering there are none
-# after several minutes of building is a waste, and the failure is a pure
-# configuration error that is knowable up front.
-if [[ "$upload" == "1" ]]; then
+# resolve_upload_credentials: fill altool_auth with the credentials the upload
+# uses, or explain which ones are missing and exit.
+resolve_upload_credentials() {
     # Either credential works for the upload; see CREDENTIALS at the top.
     #
     # The Apple ID pair falls back to APPLE_ID / APPLE_PASSWORD. An app-specific
@@ -201,9 +157,8 @@ if [[ "$upload" == "1" ]]; then
         altool_auth=(-u "$apple_id" -p "@env:$apple_pw_var")
         # An Apple ID in more than one team is ambiguous to altool, and it errors out
         # rather than picking one. ASC_PROVIDER names the org. Deliberately NOT
-        # falling back to the desktop's APPLE_TEAM_ID: that is a team id, while
-        # altool wants a provider *shortname*, and the desktop signs under a
-        # different team anyway. Harmless to omit on a single-team Apple ID.
+        # falling back to APPLE_TEAM_ID: that is a team id, while altool wants
+        # a provider *shortname*. Harmless to omit on a single-team Apple ID.
         [[ -n "${ASC_PROVIDER:-}" ]] && altool_auth+=(--asc-provider "$ASC_PROVIDER")
     else
         echo "error: no upload credentials. Use one of:" >&2
@@ -219,7 +174,93 @@ if [[ "$upload" == "1" ]]; then
         echo "See CREDENTIALS at the top of this script." >&2
         exit 1
     fi
+}
+# --check-upload stops here, before anything that needs the project: a caller
+# that is about to build learns up front whether the upload can happen.
+if [[ "$check_upload" == "1" ]]; then
+    resolve_upload_credentials
+    echo "Upload credentials found."
+    exit 0
 fi
+
+[[ -d "$here/Caribou.xcodeproj" ]] || {
+    echo "error: Caribou.xcodeproj missing. Run: xcodegen generate --spec project.xmr.yml" >&2; exit 1; }
+[[ -d "$here/Frameworks/Mobile.xcframework" ]] || {
+    echo "error: Frameworks/Mobile.xcframework missing. Run: ./bind.sh" >&2; exit 1; }
+# A project generated from project.xmr.yml embeds Monero.xcframework too. Check
+# it here rather than letting xcodebuild discover it several minutes into the
+# archive: it is the same pure configuration error, knowable up front.
+if grep -q 'Monero\.xcframework' "$here/Caribou.xcodeproj/project.pbxproj" 2>/dev/null; then
+    [[ -d "$here/Frameworks/Monero.xcframework" ]] || {
+        echo "error: the project embeds Frameworks/Monero.xcframework but it is missing." >&2
+        echo "       Run: CARIBOU_XMR=1 ./bind.sh" >&2; exit 1; }
+fi
+
+# -allowProvisioningUpdates has to authenticate to the developer portal to
+# register the App ID and mint the provisioning profile. It can do that from an
+# Apple ID signed into Xcode's GUI, or from an App Store Connect API key. Prefer
+# the key: it is the same credential the upload uses, it survives on a machine
+# with no Xcode GUI session, and it does not trip 2FA. If the key is absent, fall
+# through with no auth flags so a signed-in Xcode account still works.
+#
+# The ${auth[@]+"${auth[@]}"} expansion at the use sites is not decoration: under
+# `set -u`, bash 3.2 -- still /bin/bash on macOS -- treats a plain "${auth[@]}" on
+# an empty array as an unbound variable and aborts.
+auth=()
+if [[ -n "${ASC_KEY_NO_PROVISIONING:-}" ]]; then
+    echo "Provisioning with the Apple ID signed into Xcode (ASC_KEY_NO_PROVISIONING is set)"
+elif [[ -n "${ASC_KEY_ID:-}" && -n "${ASC_ISSUER_ID:-}" ]]; then
+    keyfile=""
+    for d in "$HOME/.appstoreconnect/private_keys" "$HOME/private_keys" \
+             "$HOME/.private_keys" "./private_keys"; do
+        [[ -f "$d/AuthKey_${ASC_KEY_ID}.p8" ]] && { keyfile="$d/AuthKey_${ASC_KEY_ID}.p8"; break; }
+    done
+    if [[ -n "$keyfile" ]]; then
+        echo "Provisioning with App Store Connect API key $ASC_KEY_ID"
+        auth=(-authenticationKeyPath "$keyfile"
+              -authenticationKeyID "$ASC_KEY_ID"
+              -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+    else
+        echo "warning: ASC_KEY_ID is set but AuthKey_${ASC_KEY_ID}.p8 was not found." >&2
+        echo "         Looked in ~/.appstoreconnect/private_keys and ~/private_keys." >&2
+        echo "         Falling back to an Xcode-signed-in Apple ID for provisioning." >&2
+    fi
+fi
+
+# Pull the team id out of the resolved build settings rather than duplicating it
+# here, so it keeps living only in the git-ignored Local.xcconfig.
+team="$(xcodebuild -project Caribou.xcodeproj -target Caribou -configuration "$CONFIG" \
+        -showBuildSettings 2>/dev/null | awk -F' = ' '/ DEVELOPMENT_TEAM = /{print $2; exit}')"
+[[ -n "$team" ]] || {
+    echo "error: DEVELOPMENT_TEAM is empty. Create Caribou/Config/Local.xcconfig:" >&2
+    echo "         DEVELOPMENT_TEAM = YOURTEAMID" >&2; exit 1; }
+echo "Signing with team $team"
+
+# CFBundleVersion must strictly increase for every upload to a given
+# CFBundleShortVersionString; App Store Connect rejects a duplicate outright and
+# the build is burned (you cannot reuse the number even after deleting it). The
+# commit count needs no state committed to the repo, and it rises monotonically
+# along a single history — which holds as long as releases are cut from master.
+# It does NOT hold across branches: a release from a feature branch followed by
+# one from a master that squash-merged it yields a *lower* number the second
+# time, as does a rebase that drops or squashes commits. --validate-app runs
+# before --upload-app below and catches that, so the cost is a wasted archive
+# rather than a burned build number; --build N is the override.
+# With --upload-only nothing is built, so there is no number to choose: the
+# .ipa already carries one, and it is checked further down.
+if [[ "$upload_only" != "1" ]]; then
+    if [[ -z "$build_number" ]]; then
+        build_number="$(git -C "$here" rev-list --count HEAD 2>/dev/null || echo 1)"
+    fi
+    echo "Build number (CFBundleVersion): $build_number"
+fi
+
+# Resolve upload credentials BEFORE the archive: discovering there are none
+# after several minutes of building is a waste, and the failure is a pure
+# configuration error that is knowable up front.
+if [[ "$upload" == "1" ]]; then resolve_upload_credentials; fi
+
+if [[ "$upload_only" != "1" ]]; then
 
 rm -rf "$archive" "$export_dir"
 mkdir -p "$builddir"
@@ -248,7 +289,8 @@ xcodebuild archive \
     -destination "generic/platform=iOS" \
     -archivePath "$archive" \
     CODE_SIGNING_ALLOWED=NO \
-    CURRENT_PROJECT_VERSION="$build_number"
+    CURRENT_PROJECT_VERSION="$build_number" \
+    ${marketing_version:+MARKETING_VERSION="$marketing_version"}
 
 # Inject the team id into a copy of the export options so the committed plist
 # stays team-agnostic.
@@ -267,14 +309,41 @@ xcodebuild -exportArchive \
     -exportPath "$export_dir" \
     -allowProvisioningUpdates ${auth[@]+"${auth[@]}"}
 
+fi # upload_only
+
 ipa="$(find "$export_dir" -maxdepth 1 -name '*.ipa' -print -quit)"
-[[ -n "$ipa" ]] || { echo "error: no .ipa produced in $export_dir" >&2; exit 1; }
-echo "Exported $ipa"
+[[ -n "$ipa" ]] || { echo "error: no .ipa in $export_dir" >&2; exit 1; }
+[[ "$upload_only" == "1" ]] || echo "Exported $ipa"
 
 if [[ "$upload" != "1" ]]; then
     echo
     echo "Not uploading (pass --upload to send it to App Store Connect)."
     exit 0
+fi
+
+# --upload-only sends whatever .ipa an earlier run left behind, so say which
+# build that is, and stop if the caller named a different one. An upload
+# cannot be taken back and uses up its build number.
+if [[ "$upload_only" == "1" ]]; then
+    info="$(mktemp "${TMPDIR:-/tmp}/caribou-ipa-info.XXXXXX")"
+    unzip -p "$ipa" 'Payload/Caribou.app/Info.plist' > "$info" || {
+        rm -f "$info"; echo "error: cannot read Payload/Caribou.app/Info.plist in $ipa" >&2; exit 1; }
+    ipa_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$info" 2>/dev/null || true)"
+    ipa_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info" 2>/dev/null || true)"
+    rm -f "$info"
+    [[ -n "$ipa_build" && -n "$ipa_version" ]] || {
+        echo "error: $ipa has no CFBundleVersion or no CFBundleShortVersionString" >&2; exit 1; }
+    echo "$ipa holds version $ipa_version, build $ipa_build"
+    if [[ -n "$build_number" && "$build_number" != "$ipa_build" ]]; then
+        echo "error: --build $build_number was asked for, but the exported .ipa is build $ipa_build." >&2
+        echo "       Rebuild it, or pass the build number it has." >&2
+        exit 1
+    fi
+    if [[ -n "$marketing_version" && "$marketing_version" != "$ipa_version" ]]; then
+        echo "error: --version $marketing_version was asked for, but the exported .ipa is version $ipa_version." >&2
+        echo "       Rebuild it, or pass the version it has." >&2
+        exit 1
+    fi
 fi
 
 
