@@ -17,6 +17,8 @@ import Send from './components/Send'
 import Receive from './components/Receive'
 import Swap from './components/Swap'
 import SwapProgressScreen from './components/SwapProgress'
+import Gold from './components/Gold'
+import { BuyGold, SellGold } from './components/GoldTrade'
 
 // Disable form submissions (handled in components) at a global level.
 document.addEventListener('submit', e => e.preventDefault())
@@ -41,6 +43,9 @@ function renderLayer (l: Layer) {
   switch (l.kind) {
     case 'asset': return <AssetScreen key={l.ticker} ticker={l.ticker} />
     case 'network': return <NetworkScreen key={l.assetID} assetID={l.assetID} />
+    case 'gold': return <Gold />
+    case 'goldBuy': return <BuyGold />
+    case 'goldSell': return <SellGold />
     case 'receive': return <Receive ticker={l.ticker} assetID={l.assetID} />
     case 'send': return <Send ticker={l.ticker} assetID={l.assetID} />
     case 'swap': return <Swap ticker={l.ticker} />

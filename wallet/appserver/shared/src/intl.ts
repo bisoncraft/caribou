@@ -4,6 +4,9 @@ import { PageElement } from './registry'
 
 let translations: Record<string, string> = {}
 
+// pluralLocale is the locale whose plural rules tplural applies.
+let pluralLocale = 'en-US'
+
 // translate
 export default function t (slug: string): string {
   const s = translations[slug]
@@ -22,7 +25,45 @@ export function tdom (slug: string, args: Record<string, string>): PageElement {
   return textToDOM(tvar(slug, args))
 }
 
+/*
+ * tplural translates a string whose wording depends on a count. The slug is
+ * suffixed with the count's plural category in the active locale (_zero,
+ * _one, _two, _few, _many or _other) and falls back to the _other form when
+ * the locale's form is not translated. n is the count as displayed and
+ * fractionDigits the number of decimals it is displayed with, since plural
+ * rules can differ between "1" and "1.0".
+ */
+export function tplural (slug: string, n: number, args: Record<string, string> = {}, fractionDigits = 0): string {
+  const key = `${slug}_${pluralCategory(n, fractionDigits)}`
+  // The probe reads the map directly: t() returns the slug on a miss and
+  // records it as missing, which is wrong for a form that falls back.
+  const found = Object.prototype.hasOwnProperty.call(translations, key)
+  return stringTemplateParser(t(found ? key : `${slug}_other`), args)
+}
+
+const pluralRulesCache: Record<string, Intl.PluralRules> = {}
+
+/* pluralCategory is the plural category of n in the active locale. */
+export function pluralCategory (n: number, fractionDigits = 0): string {
+  const k = `${pluralLocale}-${fractionDigits}`
+  let rules = pluralRulesCache[k]
+  if (!rules) {
+    rules = new Intl.PluralRules(pluralLocale, { minimumFractionDigits: fractionDigits, maximumFractionDigits: fractionDigits })
+    pluralRulesCache[k] = rules
+  }
+  return rules.select(n)
+}
+
+function setPluralLocale (lang: string) {
+  try {
+    pluralLocale = Intl.PluralRules.supportedLocalesOf(lang)[0] ?? 'en-US'
+  } catch {
+    pluralLocale = 'en-US'
+  }
+}
+
 export async function loadLocale (lang: string, commitHash: string, skipCache: boolean) {
+  setPluralLocale(lang)
   if (!skipCache) {
     const specs = State.fetchLocal(State.localeSpecsKey)
     if (specs && specs.lang === lang && specs.commitHash === commitHash) {

@@ -1,10 +1,12 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { ReactElement, useLayoutEffect, useRef, useState } from 'react'
 import t from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
+import GoldGlyph from '@caribou/shared/components/GoldGlyph'
 import { applySidebarCollapsed, setSidebarCollapsed, storedSidebarCollapsed } from '../layout'
 
-const navButtons = [
+const navButtons: { page: string, icon: string, label: string, glyph?: ReactElement }[] = [
   { page: 'portfolio', icon: 'ico-portfolio', label: 'Portfolio' },
+  { page: 'gold', icon: 'd-inline-flex', label: 'Gold', glyph: <GoldGlyph className="d-block" /> },
   { page: 'activity', icon: 'ico-bell', label: 'Activity' },
   { page: 'networks', icon: 'ico-network', label: 'Networks' }
 ]
@@ -116,12 +118,12 @@ export default function Sidebar () {
           <span className={`ico-chevron-left fs14${collapsed ? ' mirror-x' : ''}`} />
         </button>
       </div>
-      {navButtons.map(({ page: btnPage, icon, label }) => (
+      {navButtons.map(({ page: btnPage, icon, label, glyph }) => (
         <button key={btnPage} className={sidebarButtonClass(page, btnPage)}
           ref={el => { btns.current[btnPage] = el }}
           title={collapsed ? t(label) : undefined}
           onClick={() => app.loadPage(btnPage)}>
-          <span className={`${icon} me-3`} />
+          <span className={`${icon} me-3`}>{glyph}</span>
           <span className="sidebar-label">{t(label)}</span>
         </button>
       ))}

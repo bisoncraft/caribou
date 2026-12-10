@@ -2,8 +2,10 @@
 // shared/scss/_themes.scss.
 //
 // Every text token must clear 4.5:1 against every surface token in its
-// theme, and --accent-contrast must clear 4.5:1 on the --accent-strong fill.
-// Decorative tokens (border-color, gold-soft, scrim-bg, shadow) are exempt.
+// theme, and each fill's contrast token must clear 4.5:1 on its fill
+// (--accent-contrast on --accent-strong, --metal-contrast on --metal-fill).
+// Decorative tokens (border-color, gold-soft, metal-fill, scrim-bg, shadow)
+// are exempt.
 //
 // The parser expects the literal layout of the $-themes map: one
 // `"theme-name": (` block per theme, one `"token": #hex,` entry per line.
@@ -17,8 +19,10 @@ const path = require('path')
 const SURFACE_TOKENS = ['body-bg', 'surface', 'surface-raised', 'form-input-bg']
 const TEXT_TOKENS = [
   'text-color', 'text-grey', 'text-error', 'text-danger', 'text-warning',
-  'accent', 'accent-hover', 'accent-green', 'gold',
+  'accent', 'accent-hover', 'accent-green', 'gold', 'metal',
 ]
+// Fill tokens and the text token set on each.
+const FILL_PAIRS = [['accent-strong', 'accent-contrast'], ['metal-fill', 'metal-contrast']]
 const AA = 4.5
 
 const src = fs.readFileSync(
@@ -64,7 +68,7 @@ function check(theme, fgName, fg, bgName, bg) {
 
 for (const [name, palette] of Object.entries(themes)) {
   console.log(`${name}:`)
-  for (const tokens of [SURFACE_TOKENS, TEXT_TOKENS, ['accent-strong', 'accent-contrast']]) {
+  for (const tokens of [SURFACE_TOKENS, TEXT_TOKENS, ...FILL_PAIRS]) {
     for (const t of tokens) {
       if (!palette[t]) {
         console.error(`  FAIL ${name}: token ${t} missing or not a 6-digit hex literal`)
@@ -79,9 +83,10 @@ for (const [name, palette] of Object.entries(themes)) {
       }
     }
   }
-  if (palette['accent-contrast'] && palette['accent-strong']) {
-    check(name, 'accent-contrast', palette['accent-contrast'],
-      'accent-strong', palette['accent-strong'])
+  for (const [fill, text] of FILL_PAIRS) {
+    if (palette[text] && palette[fill]) {
+      check(name, text, palette[text], fill, palette[fill])
+    }
   }
 }
 

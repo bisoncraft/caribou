@@ -113,6 +113,7 @@ var (
 
 	WalletInfo = asset.WalletInfo{
 		Name:             "Ripple",
+		AssetClass:       util.AssetClassCoins,
 		UnitInfo:         UnitInfo,
 		AvailableWallets: []*asset.WalletDefinition{rpcWalletDefinition},
 		Network: &asset.Network{

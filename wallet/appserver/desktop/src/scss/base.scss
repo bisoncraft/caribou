@@ -133,6 +133,7 @@ button {
   &.feature {
     background-color: var(--btn-feature-bg);
     border-color: var(--btn-feature-border-color);
+    color: var(--accent-contrast);
 
     &:hover {
       background-color: var(--btn-feature-hover-bg);
@@ -168,6 +169,7 @@ button {
 
 .accent-green { color: var(--accent-green); }
 .gold         { color: var(--gold); }
+.metal        { color: var(--metal); }
 .accent-text  { color: var(--accent); }
 
 // Styled tooltip primitive. Opt in by adding the .has-tip class; the

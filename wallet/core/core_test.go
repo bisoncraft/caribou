@@ -81,6 +81,7 @@ var (
 	tLogger     = util.StdOutLogger("TCORE", util.LevelInfo)
 	tWalletInfo = &asset.WalletInfo{
 		BlockchainClass: asset.BlockchainClassUTXO,
+		AssetClass:      util.AssetClassCoins,
 		UnitInfo: util.UnitInfo{
 			Conventional: util.Denomination{
 				ConversionFactor: 1e8,
@@ -882,8 +883,9 @@ drain:
 func TestSplitDBWalletsByTokenStatusOrderIndependent(t *testing.T) {
 	const tokenAssetID = 60001 // arbitrary; registered only for this test
 	asset.RegisterToken(tokenAssetID, &util.Token{
-		NetworkID: tACCTAsset.ID,
-		Name:      "Test Token",
+		NetworkID:  tACCTAsset.ID,
+		Name:       "Test Token",
+		AssetClass: util.AssetClassCash,
 	}, &asset.WalletDefinition{Type: "type"}, nil, true)
 
 	// Token wallet listed first, reproducing the case that broke initialize().
@@ -1710,12 +1712,14 @@ func TestAssetSeedAndPassSeedAssetIDOverride(t *testing.T) {
 	asset.Register(sourceAssetID, &tDriver{
 		winfo: &asset.WalletInfo{
 			BlockchainClass: asset.BlockchainClassAccount,
+			AssetClass:      util.AssetClassCoins,
 			UnitInfo:        util.UnitInfo{Conventional: util.Denomination{ConversionFactor: 1e8}},
 		},
 	}, true)
 	asset.Register(aliasAssetID, &tDriver{
 		winfo: &asset.WalletInfo{
 			BlockchainClass: asset.BlockchainClassEVM,
+			AssetClass:      util.AssetClassCoins,
 			SeedAssetID:     sourceAssetID,
 			UnitInfo:        util.UnitInfo{Conventional: util.Denomination{ConversionFactor: 1e9}},
 		},

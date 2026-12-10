@@ -109,6 +109,11 @@ type TCore struct {
 	unapproveBridgeCalls int
 	intentsExecuteErr    error
 	intentsExecuteCalls  int
+	intentsExecuteTarget uint64
+	intentsPreviewCalls  int
+	intentsSizedCalls    int
+	intentsSizedTarget   uint64
+	intentsSizedHint     uint64
 }
 
 func (c *TCore) Network() util.Network { return util.Mainnet }
@@ -361,9 +366,20 @@ func (c *TCore) UnapproveBridgeContract(assetID uint32, bridgeName string) (stri
 	c.unapproveBridgeCalls++
 	return "txid", c.unapproveBridgeErr
 }
-func (c *TCore) IntentsExecute(pw []byte, originAssetID, destAssetID uint32, atoms uint64, slippageBps int, exactOutput bool, minAtomsOut, maxAtomsIn uint64) (*core.IntentsSwap, error) {
+func (c *TCore) IntentsExecute(pw []byte, originAssetID, destAssetID uint32, atoms uint64, slippageBps int, exactOutput bool, minAtomsOut, maxAtomsIn, targetMinAtomsOut uint64) (*core.IntentsSwap, error) {
 	c.intentsExecuteCalls++
+	c.intentsExecuteTarget = targetMinAtomsOut
 	return &core.IntentsSwap{}, c.intentsExecuteErr
+}
+func (c *TCore) IntentsPreview(ctx context.Context, originAssetID, destAssetID uint32, atoms uint64, slippageBps int, exactOutput bool) (*core.IntentsPreview, error) {
+	c.intentsPreviewCalls++
+	return &core.IntentsPreview{}, nil
+}
+func (c *TCore) IntentsPreviewSized(ctx context.Context, originAssetID, destAssetID uint32, targetMinAtomsOut, hintAtomsIn uint64, slippageBps int) (*core.IntentsPreview, error) {
+	c.intentsSizedCalls++
+	c.intentsSizedTarget = targetMinAtomsOut
+	c.intentsSizedHint = hintAtomsIn
+	return &core.IntentsPreview{Sized: true}, nil
 }
 
 func (*TCore) TakeAction(assetID uint32, actionID string, actionB json.RawMessage) error { return nil }
@@ -1024,7 +1040,93 @@ func TestAPIBridgeRequiresPassword(t *testing.T) {
 		t.Fatalf("Core.IntentsExecute call count = %d, want 1", tCore.intentsExecuteCalls)
 	}
 
+	// A sized purchase's target reaches core.
+	intentsTarget := &struct {
+		OriginAssetID     *uint32          `json:"originAssetID"`
+		DestAssetID       *uint32          `json:"destAssetID"`
+		Value             uint64           `json:"value"`
+		MinAtomsOut       uint64           `json:"minAtomsOut"`
+		TargetMinAtomsOut uint64           `json:"targetMinAtomsOut"`
+		Pass              encode.PassBytes `json:"pass"`
+	}{OriginAssetID: &origin, DestAssetID: &dest, Value: 5, MinAtomsOut: 9, TargetMinAtomsOut: 10, Pass: encode.PassBytes("dummyAppPass")}
+	if !isOK(s.apiIntentsExecute, intentsTarget) {
+		t.Fatalf("not ok for a sized /intents/execute: %s", string(writer.b))
+	}
+	if tCore.intentsExecuteTarget != 10 {
+		t.Fatalf("Core.IntentsExecute target = %d, want 10", tCore.intentsExecuteTarget)
+	}
+
 	tCore.sendRequiresPW = false
+}
+
+// TestAPIIntentsPreviewSized checks that '/intents/preview' routes a
+// request with a target minimum output to the sized preview, refuses one
+// that also carries a value or exactOutput, and leaves a plain request on
+// the regular preview.
+func TestAPIIntentsPreviewSized(t *testing.T) {
+	writer := new(TWriter)
+	reader := new(TReader)
+	s, tCore, shutdown := newTServer(t, false)
+	defer shutdown()
+
+	post := func(body any) bool {
+		t.Helper()
+		writer.b = nil
+		reader.msg, _ = json.Marshal(body)
+		req, err := http.NewRequest("POST", "/", reader)
+		if err != nil {
+			t.Fatalf("error creating request: %v", err)
+		}
+		s.apiIntentsPreview(writer, req)
+		resp := &standardResponse{}
+		if err := json.Unmarshal(writer.b, resp); err != nil {
+			t.Fatalf("json unmarshal error: %v", err)
+		}
+		return resp.OK
+	}
+	type previewForm struct {
+		OriginAssetID     *uint32 `json:"originAssetID"`
+		DestAssetID       *uint32 `json:"destAssetID"`
+		Value             uint64  `json:"value,omitempty"`
+		ExactOutput       bool    `json:"exactOutput,omitempty"`
+		TargetMinAtomsOut uint64  `json:"targetMinAtomsOut,omitempty"`
+		HintAtomsIn       uint64  `json:"hintAtomsIn,omitempty"`
+	}
+	origin, dest := uint32(60), uint32(60001)
+
+	if !post(&previewForm{OriginAssetID: &origin, DestAssetID: &dest, Value: 7}) {
+		t.Fatalf("plain preview not ok: %s", string(writer.b))
+	}
+	if tCore.intentsPreviewCalls != 1 || tCore.intentsSizedCalls != 0 {
+		t.Fatalf("plain preview calls: regular %d, sized %d", tCore.intentsPreviewCalls, tCore.intentsSizedCalls)
+	}
+
+	if !post(&previewForm{OriginAssetID: &origin, DestAssetID: &dest, TargetMinAtomsOut: 29361}) {
+		t.Fatalf("sized preview not ok: %s", string(writer.b))
+	}
+	if tCore.intentsSizedCalls != 1 || tCore.intentsSizedTarget != 29361 || tCore.intentsPreviewCalls != 1 {
+		t.Fatalf("sized preview calls: regular %d, sized %d (target %d)", tCore.intentsPreviewCalls, tCore.intentsSizedCalls, tCore.intentsSizedTarget)
+	}
+
+	if !post(&previewForm{OriginAssetID: &origin, DestAssetID: &dest, TargetMinAtomsOut: 29361, HintAtomsIn: 36_000_000}) {
+		t.Fatalf("hinted sized preview not ok: %s", string(writer.b))
+	}
+	if tCore.intentsSizedCalls != 2 || tCore.intentsSizedHint != 36_000_000 {
+		t.Fatalf("hinted sized preview: calls %d, hint %d", tCore.intentsSizedCalls, tCore.intentsSizedHint)
+	}
+	if post(&previewForm{OriginAssetID: &origin, DestAssetID: &dest, Value: 7, HintAtomsIn: 36_000_000}) {
+		t.Fatal("a hint without a target was accepted")
+	}
+
+	if post(&previewForm{OriginAssetID: &origin, DestAssetID: &dest, Value: 7, TargetMinAtomsOut: 29361}) {
+		t.Fatal("a target with a value was accepted")
+	}
+	if post(&previewForm{OriginAssetID: &origin, DestAssetID: &dest, ExactOutput: true, TargetMinAtomsOut: 29361}) {
+		t.Fatal("a target with exactOutput was accepted")
+	}
+	if tCore.intentsSizedCalls != 2 || tCore.intentsPreviewCalls != 1 {
+		t.Fatalf("refused requests reached core: regular %d, sized %d", tCore.intentsPreviewCalls, tCore.intentsSizedCalls)
+	}
 }
 
 func TestAPISetSendRequirePassword(t *testing.T) {

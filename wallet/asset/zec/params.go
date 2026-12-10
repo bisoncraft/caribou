@@ -69,6 +69,7 @@ var (
 	// WalletInfo describes the Zcash wallet.
 	WalletInfo = asset.WalletInfo{
 		Name:             "Zcash",
+		AssetClass:       util.AssetClassCoins,
 		AvailableWallets: []*asset.WalletDefinition{walletDefinition},
 		UnitInfo:         UnitInfo,
 		BlockchainClass:  asset.BlockchainClassUTXO,

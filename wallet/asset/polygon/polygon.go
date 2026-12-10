@@ -70,6 +70,7 @@ var (
 
 	WalletInfo = asset.WalletInfo{
 		Name:             "Polygon",
+		AssetClass:       util.AssetClassCoins,
 		UnitInfo:         UnitInfo,
 		AvailableWallets: []*asset.WalletDefinition{rpcWalletDefinition},
 		BlockchainClass:  asset.BlockchainClassEVM,

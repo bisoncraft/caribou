@@ -54,6 +54,15 @@ var evmTokenSpecs = []*evmTokenSpec{{
 	sendScript:       "sendUSDC",
 	fallbackMicroUSD: 1_000_000,
 	walletSymbols:    map[string]string{"eth": "usdc.eth", "pol": "usdc.polygon"},
+}, {
+	// Tether Gold, one troy ounce of gold per token. PAXG is left out, as
+	// the 1Click catalog lists no PAXG.
+	symbol:           "XAUT",
+	decimals:         6, // the harness test contract's scale (see harness-ctl/sendXAUT)
+	contractFile:     "test_xaut_contract_address.txt",
+	sendScript:       "sendXAUT",
+	fallbackMicroUSD: 3_800_000_000,
+	walletSymbols:    map[string]string{"eth": "xaut.eth"},
 }}
 
 func newEVMDriver(slug, harnessDir, rpc, dextestDir string) (*evmDriver, error) {

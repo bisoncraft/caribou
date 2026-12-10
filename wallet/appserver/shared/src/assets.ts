@@ -1,4 +1,5 @@
 import {
+  AssetClass,
   UnitInfo,
   SupportedAsset,
   WalletInfo
@@ -53,6 +54,9 @@ export class AssetVariant {
 export class TickerAsset {
   ticker: string // normalized e.g. WETH -> ETH
   name: string
+  // assetClass is the class of the first variant. The backend gives every
+  // member of a ticker group the same class.
+  assetClass: AssetClass
   hasWallets: boolean
   variants: AssetVariant[]
   variantLookup: Record<number, AssetVariant>
@@ -62,6 +66,7 @@ export class TickerAsset {
   constructor (a: SupportedAsset) {
     this.ticker = normalizedTicker(a)
     this.name = a.name
+    this.assetClass = a.assetClass
     this.variants = []
     this.variantLookup = {}
     this.addVariant(a)
@@ -69,6 +74,9 @@ export class TickerAsset {
 
   addVariant (a: SupportedAsset) {
     const { wallet: w, token } = a
+    if (a.assetClass !== this.assetClass) {
+      console.error(`asset ${a.symbol} has class ${a.assetClass}, but its ticker group ${this.ticker} has class ${this.assetClass}`)
+    }
     this.hasTokens = this.hasTokens || Boolean(token)
     const v = new AssetVariant(a)
     this.hasWallets = this.hasWallets || Boolean(w) || Boolean(v.token?.networkMade)
@@ -256,4 +264,12 @@ export function networkBySymbol (symbol: string): NetworkSummary | undefined {
   const assets = app.user?.assets ?? {}
   const a = Object.values(assets).find(x => !x.token && x.symbol === symbol)
   return a ? summarizeNetwork(a, assets) : undefined
+}
+
+// ActivateLabels words an asset activation for a caller that names its
+// purpose: one line of description and the two buttons.
+export interface ActivateLabels {
+  note: string
+  cancel: string
+  confirm: string
 }

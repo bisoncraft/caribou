@@ -354,6 +354,9 @@ type WalletInfo struct {
 	UnitInfo util.UnitInfo `json:"unitinfo"`
 	// BlockchainClass is the type of the wallet's blockchain.
 	BlockchainClass BlockchainClass
+	// AssetClass is the asset's class. For a token wallet it is the token's
+	// class, not the network's.
+	AssetClass util.AssetClass `json:"assetclass"`
 	// MaxFeeRate is an absolute ceiling on caller-approved fee rates, in the
 	// asset's atomic unit per (virtual) byte. It is set far above any
 	// plausible fee market; a submitted rate beyond it indicates a client bug

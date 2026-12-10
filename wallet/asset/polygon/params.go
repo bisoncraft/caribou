@@ -49,8 +49,9 @@ var (
 	TokenUSDC = &dexeth.Token{
 		EVMFactor: new(int64),
 		Token: &util.Token{
-			NetworkID: PolygonBipID,
-			Name:      "USDC",
+			NetworkID:  PolygonBipID,
+			Name:       "USDC",
+			AssetClass: util.AssetClassCash,
 			UnitInfo: util.UnitInfo{
 				AtomicUnit: "µUSD",
 				Conventional: util.Denomination{
@@ -94,8 +95,9 @@ var (
 	TokenUSDT = &dexeth.Token{
 		EVMFactor: new(int64),
 		Token: &util.Token{
-			NetworkID: PolygonBipID,
-			Name:      "Tether",
+			NetworkID:  PolygonBipID,
+			Name:       "Tether",
+			AssetClass: util.AssetClassCash,
 			UnitInfo: util.UnitInfo{
 				AtomicUnit: "microUSD",
 				Conventional: util.Denomination{

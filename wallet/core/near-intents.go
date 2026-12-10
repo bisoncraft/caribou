@@ -1361,6 +1361,37 @@ type IntentsPreview struct {
 	AppFees      []intents.AppFee `json:"appFees"`
 	RefundFee    string           `json:"refundFee"`
 	WithdrawFee  string           `json:"withdrawFee"`
+	// Sized marks a preview from IntentsPreviewSized: core chose the
+	// payment, SizedAtomsIn, for a target minimum output. SizedAtomsIn is
+	// the exact-input amount, in origin wallet atoms, to execute with.
+	// SizingFailed reports that no quote within the sizing limit reached
+	// the target; the quote fields then describe the closest quote, whose
+	// MinAtomsOut is below the target.
+	Sized        bool   `json:"sized,omitempty"`
+	SizedAtomsIn uint64 `json:"sizedAtomsIn,omitempty"`
+	SizingFailed bool   `json:"sizingFailed,omitempty"`
+}
+
+// intentsLegs is a swap pair resolved against the catalog and the wallets.
+type intentsLegs struct {
+	originAssetID, destAssetID uint32
+	origin, dest               *intents.Token
+	originWallet, destWallet   *xcWallet
+}
+
+func (c *Core) intentsLegs(ctx context.Context, eng *intentsEngine, originAssetID, destAssetID uint32) (*intentsLegs, error) {
+	origin, dest, originWallet, destWallet, err := c.intentsPair(ctx, eng, originAssetID, destAssetID)
+	if err != nil {
+		return nil, err
+	}
+	return &intentsLegs{
+		originAssetID: originAssetID,
+		destAssetID:   destAssetID,
+		origin:        origin,
+		dest:          dest,
+		originWallet:  originWallet,
+		destWallet:    destWallet,
+	}, nil
 }
 
 // IntentsPreview obtains a dry quote for a prospective swap. atoms is the
@@ -1371,10 +1402,17 @@ func (c *Core) IntentsPreview(ctx context.Context, originAssetID, destAssetID ui
 	if err != nil {
 		return nil, err
 	}
-	origin, dest, originWallet, destWallet, err := c.intentsPair(ctx, eng, originAssetID, destAssetID)
+	legs, err := c.intentsLegs(ctx, eng, originAssetID, destAssetID)
 	if err != nil {
 		return nil, err
 	}
+	return c.intentsDryQuote(ctx, eng, legs, atoms, slippageBps, exactOutput)
+}
+
+// intentsDryQuote requests and converts one dry quote for a resolved pair.
+func (c *Core) intentsDryQuote(ctx context.Context, eng *intentsEngine, legs *intentsLegs, atoms uint64, slippageBps int, exactOutput bool) (*IntentsPreview, error) {
+	originAssetID, destAssetID := legs.originAssetID, legs.destAssetID
+	origin, dest, originWallet, destWallet := legs.origin, legs.dest, legs.originWallet, legs.destWallet
 	req, err := c.intentsQuoteRequest(true, exactOutput, origin, dest, originWallet, destWallet, atoms, slippageBps)
 	if err != nil {
 		return nil, err
@@ -1432,6 +1470,349 @@ func (c *Core) IntentsPreview(ctx context.Context, originAssetID, destAssetID ui
 	}, nil
 }
 
+const (
+	// intentsSizingMaxQuotes caps the dry quotes one sized preview
+	// requests.
+	intentsSizingMaxQuotes = 3
+	// intentsSizingHeadroomBps is added over the target at each rescale. It
+	// aims at the middle of the overshoot band, so a quote whose minimum
+	// output scales in proportion to the payment still lands at or above the
+	// target after the few basis points dry quotes drift between requests,
+	// and atom rounding.
+	intentsSizingHeadroomBps = 5
+	// intentsSizingOvershootBps is how far above the target a quote's
+	// minimum output may sit before sizing rescales the payment down,
+	// quotes permitting. A first estimate from stale fiat rates can
+	// overshoot, and the overshoot is paid for.
+	intentsSizingOvershootBps = 10
+)
+
+// ceilQuo returns ⌈num ÷ den⌉ for positive num and den.
+func ceilQuo(num, den *big.Int) *big.Int {
+	q, m := new(big.Int).QuoRem(num, den, new(big.Int))
+	if m.Sign() > 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	return q
+}
+
+// scaleIntentsPayment rescales a payment x whose quote guarantees minOut
+// so the next quote guarantees target, with intentsSizingHeadroomBps of
+// headroom: ⌈x × target × (10⁴ + headroom) ÷ (minOut × 10⁴)⌉, computed
+// exactly. ok is false for a zero minOut, a zero result, or a result that
+// overflows uint64.
+func scaleIntentsPayment(x, target, minOut uint64) (uint64, bool) {
+	if minOut == 0 || x == 0 || target == 0 {
+		return 0, false
+	}
+	num := new(big.Int).SetUint64(x)
+	num.Mul(num, new(big.Int).SetUint64(target))
+	num.Mul(num, big.NewInt(10_000+intentsSizingHeadroomBps))
+	den := new(big.Int).SetUint64(minOut)
+	den.Mul(den, big.NewInt(10_000))
+	v := ceilQuo(num, den)
+	if !v.IsUint64() || v.Sign() == 0 {
+		return 0, false
+	}
+	return v.Uint64(), true
+}
+
+// estimateIntentsPayment estimates the origin atoms that buy target
+// destination atoms at the given USD rates: ⌈target × destRate × 10^originExp
+// ÷ (originRate × 10^destExp)⌉, in exact rational arithmetic (a float64
+// rate converts to big.Rat without loss). ok is false for a missing or
+// non-finite rate or a result outside uint64.
+func estimateIntentsPayment(target uint64, destRate, originRate float64, destExp, originExp int) (uint64, bool) {
+	finite := func(r float64) bool { return r > 0 && !math.IsInf(r, 0) && !math.IsNaN(r) }
+	if target == 0 || !finite(destRate) || !finite(originRate) {
+		return 0, false
+	}
+	pow10 := func(n int) *big.Int { return new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(n)), nil) }
+	num := new(big.Rat).SetInt(new(big.Int).SetUint64(target))
+	num.Mul(num, new(big.Rat).SetFloat64(destRate))
+	num.Mul(num, new(big.Rat).SetInt(pow10(originExp)))
+	den := new(big.Rat).SetFloat64(originRate)
+	den.Mul(den, new(big.Rat).SetInt(pow10(destExp)))
+	r := num.Quo(num, den)
+	v := ceilQuo(r.Num(), r.Denom())
+	if !v.IsUint64() {
+		return 0, false
+	}
+	if v.Sign() == 0 {
+		return 1, true
+	}
+	return v.Uint64(), true
+}
+
+// secantIntentsPayment returns the payment where the line through two
+// quoted points (x1, m1) and (x2, m2) reaches the target with
+// intentsSizingHeadroomBps of headroom: ⌈x2 + (target × (10⁴ + headroom) ÷
+// 10⁴ − m2) × (x2 − x1) ÷ (m2 − m1)⌉, in exact rational arithmetic. For a
+// quote affine in the payment (proportional pricing less a fixed cost per
+// swap) it lands exactly on the aim, where a proportional rescale down
+// from an overshoot always lands short by the fixed cost's share. ok is
+// false for equal minimums, a slope that does not rise with the payment,
+// and a result that is not positive or overflows uint64.
+func secantIntentsPayment(x1, m1, x2, m2, target uint64) (uint64, bool) {
+	if m1 == m2 || x1 == x2 || (x2 > x1) != (m2 > m1) {
+		return 0, false
+	}
+	bi := func(v uint64) *big.Int { return new(big.Int).SetUint64(v) }
+	aim := new(big.Rat).SetFrac(new(big.Int).Mul(bi(target), big.NewInt(10_000+intentsSizingHeadroomBps)), big.NewInt(10_000))
+	step := new(big.Rat).Sub(aim, new(big.Rat).SetInt(bi(m2)))
+	step.Mul(step, new(big.Rat).SetFrac(new(big.Int).Sub(bi(x2), bi(x1)), new(big.Int).Sub(bi(m2), bi(m1))))
+	r := step.Add(step, new(big.Rat).SetInt(bi(x2)))
+	if r.Sign() <= 0 {
+		return 0, false
+	}
+	v := ceilQuo(r.Num(), r.Denom())
+	if !v.IsUint64() {
+		return 0, false
+	}
+	return v.Uint64(), true
+}
+
+// nextIntentsPayment chooses the payment to quote after a quote at x
+// guaranteed minOut. Without an earlier quote, or when the earlier quote's
+// payment x1 differs from x by less than 1%, it is the proportional rescale
+// p (scaleIntentsPayment): between two close points, a few basis points of
+// quote drift distort the slope too much to follow. Otherwise it is the
+// secant payment (secantIntentsPayment), clamped to step no further than
+// 2p − x, twice the proportional step. Under a fixed cost per swap the
+// exact secant step is shorter than the proportional step, so the clamp
+// never cuts the correct answer. A degenerate secant, or one stepping the
+// other way from p, falls back to p. ok is false when the proportional
+// rescale is unavailable.
+func nextIntentsPayment(havePrev bool, x1, m1, x, minOut, target uint64) (uint64, bool) {
+	p, ok := scaleIntentsPayment(x, target, minOut)
+	if !ok || !havePrev {
+		return p, ok
+	}
+	dx := max(x, x1) - min(x, x1)
+	if new(big.Int).Mul(new(big.Int).SetUint64(dx), big.NewInt(100)).Cmp(new(big.Int).SetUint64(x1)) < 0 {
+		return p, true
+	}
+	xs, ok := secantIntentsPayment(x1, m1, x, minOut, target)
+	if !ok || p == x || (xs > x) != (p > x) {
+		return p, true
+	}
+	// The far end of the clamp, 2p − x, at least 1.
+	far := new(big.Int).Mul(new(big.Int).SetUint64(p), big.NewInt(2))
+	far.Sub(far, new(big.Int).SetUint64(x))
+	if far.Sign() <= 0 {
+		far.SetInt64(1)
+	}
+	if !far.IsUint64() {
+		return p, true
+	}
+	if lim := far.Uint64(); (p > x && xs > lim) || (p < x && xs < lim) {
+		return lim, true
+	}
+	return xs, true
+}
+
+// withinIntentsOvershoot reports whether minOut, at or above target, sits
+// no more than intentsSizingOvershootBps above it.
+func withinIntentsOvershoot(minOut, target uint64) bool {
+	excess := new(big.Int).SetUint64(minOut - target)
+	excess.Mul(excess, big.NewInt(10_000))
+	limit := new(big.Int).SetUint64(target)
+	limit.Mul(limit, big.NewInt(intentsSizingOvershootBps))
+	return excess.Cmp(limit) <= 0
+}
+
+// sizeIntentsPayment searches for the cheapest exact-input payment whose
+// quote guarantees at least target, starting from the first payment start
+// (a hint or an estimate) and requesting at most maxQuotes quotes. Each
+// quote that falls short, or overshoots by more than
+// intentsSizingOvershootBps, is followed by the payment nextIntentsPayment
+// chooses: the first rescale is proportional, later ones follow the line
+// through the last two quotes. The search stops early on a quote within the
+// overshoot band, on a rescale that repeats a quoted payment, on a rescale
+// that could not undercut the cheapest sufficient payment found, and on a
+// quote error (an error on the first quote is returned).
+//
+// The result is the cheapest sufficient payment, with sized true, when its
+// guaranteed minimum is within the overshoot band, or when it came from a
+// rescale and no quote errored. For quotes affine in the payment
+// (proportional pricing less a fixed cost per swap) a rescaled payment's
+// overshoot is bounded by quote drift and the headroom: the third quote
+// solves the affine case exactly. Pricing far from affine, such as output
+// rising faster than the payment, is not bounded this way, and the check
+// screen shows the payment either way. A sufficient payment outside the
+// band is never returned as sized when a quote errored, or when it is the
+// first payment, whose overshoot is bounded by nothing (a hint from an
+// older price, a stale estimate). Those cases return the error if a quote
+// errored, else sized false with the quote of the highest guaranteed
+// minimum below the target (the first payment's own quote when none fell
+// short). With no sufficient payment, a quote error after the first quote
+// also returns sized false with that closest quote. A quote that does not
+// grow with the payment cannot loop past maxQuotes or displace a cheaper
+// sufficient round.
+func sizeIntentsPayment(start, target uint64, maxQuotes int, quote func(atomsIn uint64) (*IntentsPreview, error)) (preview *IntentsPreview, atomsIn uint64, sized bool, err error) {
+	if target == 0 || start == 0 || maxQuotes < 1 {
+		return nil, 0, false, errors.New("nothing to size")
+	}
+	type round struct {
+		atomsIn  uint64
+		preview  *IntentsPreview
+		rescaled bool
+	}
+	var best, closest *round
+	var quoteErr error
+	quoted := make(map[uint64]bool, maxQuotes)
+	var prevX, prevMin uint64
+	havePrev := false
+	x := start
+	for i := 0; i < maxQuotes; i++ {
+		p, err := quote(x)
+		if err != nil {
+			if best == nil && closest == nil {
+				return nil, 0, false, err
+			}
+			quoteErr = err
+			break
+		}
+		quoted[x] = true
+		if p.MinAtomsOut >= target {
+			if best == nil || x < best.atomsIn {
+				best = &round{x, p, i > 0}
+			}
+			if withinIntentsOvershoot(p.MinAtomsOut, target) {
+				break
+			}
+		} else if closest == nil || p.MinAtomsOut > closest.preview.MinAtomsOut {
+			closest = &round{x, p, i > 0}
+		}
+		next, ok := nextIntentsPayment(havePrev, prevX, prevMin, x, p.MinAtomsOut, target)
+		if !ok || quoted[next] || (best != nil && next >= best.atomsIn) {
+			break
+		}
+		prevX, prevMin, havePrev = x, p.MinAtomsOut, true
+		x = next
+	}
+	if best != nil {
+		switch {
+		case withinIntentsOvershoot(best.preview.MinAtomsOut, target):
+			return best.preview, best.atomsIn, true, nil
+		case quoteErr != nil:
+			return nil, 0, false, quoteErr
+		case best.rescaled:
+			return best.preview, best.atomsIn, true, nil
+		}
+		// An unbounded overshoot from the first payment.
+		if closest == nil {
+			closest = best
+		}
+	}
+	return closest.preview, closest.atomsIn, false, nil
+}
+
+// maxIntentsSizingHint bounds a payment hint. The hint arrives from the
+// client as a JSON number, exact only below 2⁵³; a larger one is no
+// payment the client sized, and sizing falls back to the estimate.
+const maxIntentsSizingHint = 1<<53 - 1
+
+// intentsSizingRate is the USD rate sizing estimates with: the wallet's
+// fiat rate, else the catalog's price for the token.
+func intentsSizingRate(fiatRates map[uint32]float64, assetID uint32, tok *intents.Token) float64 {
+	if r := fiatRates[assetID]; r > 0 {
+		return r
+	}
+	return tok.Price
+}
+
+// IntentsPreviewSized previews an exact-input purchase sized so its
+// guaranteed minimum output reaches targetMinAtomsOut destination atoms.
+// The first payment is hintAtomsIn when nonzero (a refresh passes the
+// payment it sized last for the same target and pair), else an estimate
+// at the wallet's fiat rates (the catalog's price for an asset without
+// one). It is then quoted and rescaled by sizeIntentsPayment, at most
+// intentsSizingMaxQuotes dry quotes, all at the same slippage tolerance.
+// The hint only chooses where the search starts: a hint sized for an older
+// price lands outside the overshoot band and is rescaled like an estimate,
+// so a bad hint can cost quotes but never lowers the target the result is
+// held to. A hint above maxIntentsSizingHint is ignored. The result is a
+// regular exact-input preview with Sized set and SizedAtomsIn the payment
+// to execute with; when no quote reaches the target, SizingFailed is set
+// instead of an error. Sizing overpays by design: the expected output sits
+// about a slippage tolerance above the target.
+func (c *Core) IntentsPreviewSized(ctx context.Context, originAssetID, destAssetID uint32, targetMinAtomsOut, hintAtomsIn uint64, slippageBps int) (*IntentsPreview, error) {
+	if targetMinAtomsOut == 0 {
+		return nil, errors.New("no target minimum output")
+	}
+	eng, err := c.intentsEngine()
+	if err != nil {
+		return nil, err
+	}
+	legs, err := c.intentsLegs(ctx, eng, originAssetID, destAssetID)
+	if err != nil {
+		return nil, err
+	}
+	start := hintAtomsIn
+	if start > maxIntentsSizingHint {
+		start = 0
+	}
+	if start == 0 {
+		originExp, err := walletDecimalExp(&legs.originWallet.Info().UnitInfo)
+		if err != nil {
+			return nil, err
+		}
+		destExp, err := walletDecimalExp(&legs.destWallet.Info().UnitInfo)
+		if err != nil {
+			return nil, err
+		}
+		fiatRates := c.fiatConversions()
+		var ok bool
+		start, ok = estimateIntentsPayment(targetMinAtomsOut,
+			intentsSizingRate(fiatRates, destAssetID, legs.dest),
+			intentsSizingRate(fiatRates, originAssetID, legs.origin),
+			destExp, originExp)
+		if !ok {
+			return nil, fmt.Errorf("no price for %s and %s to size the purchase", unbip(originAssetID), unbip(destAssetID))
+		}
+	}
+	quote := func(atomsIn uint64) (*IntentsPreview, error) {
+		return c.intentsDryQuote(ctx, eng, legs, atomsIn, slippageBps, false)
+	}
+	p, atomsIn, sized, err := sizeIntentsPayment(start, targetMinAtomsOut, intentsSizingMaxQuotes, quote)
+	if err != nil {
+		return nil, err
+	}
+	eng.log.Debugf("Sized %s → %s for a minimum of %d atoms: pay %d atoms (start %d, hinted = %t), guaranteed %d, sized = %t",
+		unbip(originAssetID), unbip(destAssetID), targetMinAtomsOut, atomsIn, start, start == hintAtomsIn, p.MinAtomsOut, sized)
+	out := *p
+	out.Sized = true
+	out.SizedAtomsIn = atomsIn
+	out.SizingFailed = !sized
+	return &out, nil
+}
+
+// intentsAcceptedFloor validates execute's accept bounds and returns the
+// floor checkQuoteBounds holds the committed quote's guaranteed minimum
+// output to. For exact-output it is the requested output itself, and a
+// previewed maximum input is required. For exact-input it is the larger of
+// the previewed minimum output, which is required, and the target of a
+// sized purchase (zero for an unsized one), so a sized purchase can never
+// execute against a guarantee below the target.
+func intentsAcceptedFloor(atoms uint64, exactOutput bool, minAtomsOut, maxAtomsIn, targetMinAtomsOut uint64) (uint64, error) {
+	if exactOutput {
+		if maxAtomsIn == 0 {
+			return 0, fmt.Errorf("no previewed maximum input supplied")
+		}
+		if targetMinAtomsOut != 0 {
+			return 0, fmt.Errorf("a target minimum output applies only to an exact-input swap")
+		}
+		// The service fixes the output at the requested amount; the floor
+		// check still applies against it.
+		return atoms, nil
+	}
+	if minAtomsOut == 0 {
+		return 0, fmt.Errorf("no previewed minimum output supplied")
+	}
+	return max(minAtomsOut, targetMinAtomsOut), nil
+}
+
 // checkQuoteBounds rejects a committed quote whose terms fall outside the
 // bounds the user authorized: the quote's guaranteed minimum output must
 // clear the accepted floor, and the input the quote prices (committedIn)
@@ -1474,7 +1855,12 @@ func checkQuoteBounds(minCommittedOut, minAtomsOut, committedIn, maxIn uint64, o
 //   - Exact-output: maxAtomsIn, the preview's AtomsIn. The committed
 //     quote's required deposit (its amountIn, which the wallet will fund)
 //     must not exceed it.
-func (c *Core) IntentsExecute(pw []byte, originAssetID, destAssetID uint32, atoms uint64, slippageBps int, exactOutput bool, minAtomsOut, maxAtomsIn uint64) (*IntentsSwap, error) {
+//
+// targetMinAtomsOut is the target of a sized purchase (IntentsPreviewSized),
+// executed as exact-input with atoms set to the preview's SizedAtomsIn,
+// and zero otherwise. The floor is then the larger of minAtomsOut and the
+// target (intentsAcceptedFloor).
+func (c *Core) IntentsExecute(pw []byte, originAssetID, destAssetID uint32, atoms uint64, slippageBps int, exactOutput bool, minAtomsOut, maxAtomsIn, targetMinAtomsOut uint64) (*IntentsSwap, error) {
 	eng, err := c.intentsEngine()
 	if err != nil {
 		return nil, err
@@ -1485,15 +1871,9 @@ func (c *Core) IntentsExecute(pw []byte, originAssetID, destAssetID uint32, atom
 		}
 		return nil, fmt.Errorf("cannot swap zero %s", unbip(originAssetID))
 	}
-	if exactOutput {
-		if maxAtomsIn == 0 {
-			return nil, fmt.Errorf("no previewed maximum input supplied")
-		}
-		// The service fixes the output at the requested amount; the floor
-		// check below still applies against it.
-		minAtomsOut = atoms
-	} else if minAtomsOut == 0 {
-		return nil, fmt.Errorf("no previewed minimum output supplied")
+	minAtomsOut, err = intentsAcceptedFloor(atoms, exactOutput, minAtomsOut, maxAtomsIn, targetMinAtomsOut)
+	if err != nil {
+		return nil, err
 	}
 	var crypter encrypt.Crypter
 	if len(pw) > 0 {

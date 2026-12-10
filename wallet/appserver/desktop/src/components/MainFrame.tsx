@@ -5,6 +5,7 @@ import Sidebar from './Sidebar'
 import Portfolio from './Portfolio'
 import Settings from './Settings'
 import Activity from './Activity'
+import Gold from './Gold'
 import Networks from './Networks'
 import Network from './Network'
 import Asset from './Asset'
@@ -27,6 +28,7 @@ export default function MainFrame ({ pd }: MainFrameParams) {
     switch (pd.pageRoot) {
       case 'portfolio': return <Portfolio />
       case 'settings': return <Settings />
+      case 'gold': return <Gold />
       case 'activity': return <Activity />
       case 'networks':
         return pd.pageParts[1]
