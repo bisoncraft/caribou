@@ -55,13 +55,16 @@
 #                      instead of wallet/asset/xmr/lib/
 #   --no-xmr           build without Monero support. Pipeline testing only:
 #                      such a build is never uploaded.
+#   --no-zec           build without Zcash support, skipping the Rust build
+#                      of zeclib. Pipeline testing only: such a build is
+#                      never uploaded.
 #   --upload           validate and upload the .ipa after the checks pass
 #   --upload-only      validate and upload the .ipa an earlier run of this
 #                      script built and checked for the same version and
 #                      build number, without building again
 #   --allow-toolchain-mismatch
-#                      warn instead of stopping when Xcode, XcodeGen, Go or
-#                      Node is not the pinned version
+#                      warn instead of stopping when Xcode, XcodeGen, Go,
+#                      Node or Rust is not the pinned version
 
 set -euo pipefail
 
@@ -83,7 +86,7 @@ warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; }
 
-TAG="" REF="" BUILD="" XMR_LIBS="" NO_XMR=0 UPLOAD=0 UPLOAD_ONLY=0 ALLOW_MISMATCH=0
+TAG="" REF="" BUILD="" XMR_LIBS="" NO_XMR=0 NO_ZEC=0 UPLOAD=0 UPLOAD_ONLY=0 ALLOW_MISMATCH=0
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 	-h | --help) usage; exit 0 ;;
@@ -91,6 +94,7 @@ while [[ $# -gt 0 ]]; do
 	--build) BUILD="${2:?--build needs a number}"; shift 2 ;;
 	--xmr-libs) XMR_LIBS="$(cd "${2:?--xmr-libs needs a directory}" && pwd)"; shift 2 ;;
 	--no-xmr) NO_XMR=1; shift ;;
+	--no-zec) NO_ZEC=1; shift ;;
 	--upload) UPLOAD=1; shift ;;
 	--upload-only) UPLOAD=1; UPLOAD_ONLY=1; shift ;;
 	--allow-toolchain-mismatch) ALLOW_MISMATCH=1; shift ;;
@@ -100,6 +104,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$TAG" || -n "$REF" ]] || die "a release tag (vX.Y.Z) or --ref <commit> is required"
 [[ "$NO_XMR" == 1 && "$UPLOAD" == 1 ]] && die "a --no-xmr build is for pipeline testing and is never uploaded"
+[[ "$NO_ZEC" == 1 && "$UPLOAD" == 1 ]] && die "a --no-zec build is for pipeline testing and is never uploaded"
 [[ "$(uname)" == "Darwin" ]] || die "this script runs on macOS only; the iOS toolchain is part of Xcode"
 
 # ---------------------------------------------------------------------------
@@ -189,6 +194,18 @@ have="$(go env GOVERSION)"; have="${have#go}"
 want="$(pin NODE_VERSION)"
 have="$(node --version)"; have="${have#v}"
 [[ "${have%%.*}" == "${want%%.*}" ]] || mismatch "Node is ${have}, the release is pinned to ${want}"
+# Rust compiles zeclib, the Zcash backend, for the three iOS targets
+# (wallet/ios/bind.sh). Its version is the builder image's, exactly.
+if [[ "$NO_ZEC" != 1 ]]; then
+	command -v rustc >/dev/null || die "rustc not found on PATH (Zcash support needs Rust; see wallet/ios/bind.sh)"
+	want="$(pin RUST_VERSION)"
+	have="$(rustc --version | awk '{ print $2 }')"
+	[[ "$have" == "$want" ]] || mismatch "Rust is ${have}, the release is pinned to ${want}"
+	have="$(rustup target list --installed 2>/dev/null || true)"
+	for t in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
+		grep -qx "$t" <<<"$have" || die "the Rust target $t is not installed (rustup target add $t)"
+	done
+fi
 
 # ---------------------------------------------------------------------------
 # Upload credentials, with --upload, resolved by the ref's own
@@ -246,14 +263,15 @@ log "building mobile web UI"
 (cd "${SRC}/wallet/appserver" && npm ci --no-audit --no-fund && npm run build --workspace=mobile)
 
 log "binding the Go core"
-xmr=""
+xmr="" zec=""
+[[ "$NO_ZEC" != 1 ]] && zec=1
 spec="project.yml"
 if [[ "$NO_XMR" != 1 ]]; then
 	xmr=1
 	spec="project.xmr.yml"
 fi
 (cd "${SRC}/wallet/ios" &&
-	CARIBOU_SKIP_WEB_BUILD=1 CARIBOU_XMR="$xmr" CARIBOU_GO_LDFLAGS="-X ${GO_VERSION_SYMBOL}=${VERSION}" ./bind.sh)
+	CARIBOU_SKIP_WEB_BUILD=1 CARIBOU_XMR="$xmr" CARIBOU_ZEC="$zec" CARIBOU_GO_LDFLAGS="-X ${GO_VERSION_SYMBOL}=${VERSION}" ./bind.sh)
 
 # The team id reaches Xcode through the git-ignored Local.xcconfig, which an
 # export never contains.

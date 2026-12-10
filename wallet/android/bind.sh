@@ -8,6 +8,10 @@
 #
 # Environment:
 #   CARIBOU_XMR=1             include Monero (see below)
+#   CARIBOU_ZEC=1             include Zcash: builds zeclib's static library
+#                             for the ABI first, which needs Rust with the
+#                             ABI's target (rustup target add
+#                             aarch64-linux-android or x86_64-linux-android)
 #   CARIBOU_ANDROID_ABI       arm64-v8a (the default: phones, and what ships)
 #                             or x86_64, for the emulator on an Intel or AMD
 #                             host. The emulator's ARM translation cannot run
@@ -61,6 +65,9 @@ trap 'rm -rf "$tooldir"' EXIT
 go build -o "$tooldir/" golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
 PATH="$tooldir:$PATH"
 
+# The lowest Android API level the library supports.
+androidapi=24
+
 # The ABI decides the gomobile target, the directory the XMR library comes
 # from, and the NDK triple its libc++ is found under.
 abi="${CARIBOU_ANDROID_ABI:-arm64-v8a}"
@@ -112,13 +119,31 @@ if [[ "${CARIBOU_XMR:-}" == "1" ]]; then
     echo "XMR enabled: staged $(basename "$xmrlib") into jniLibs/$abi/" >&2
 fi
 
+# Zcash is opt-in too. zeclib is linked statically into the Go library, so
+# nothing is staged in jniLibs: its static library is compiled for the ABI
+# with the NDK's clang (for the bundled SQLite and libsecp256k1, which are C)
+# at the API level the bind targets, and cgo links it at bind time.
+if [[ "${CARIBOU_ZEC:-}" == "1" ]]; then
+    tags="$tags zec"
+    ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+    ndkbin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+    if [[ ! -x "$ndkbin/${triple}${androidapi}-clang" ]]; then
+        echo "error: CARIBOU_ZEC=1 needs the NDK's ${triple}${androidapi}-clang;" >&2
+        echo "set ANDROID_NDK_HOME to an NDK for a linux-x86_64 host." >&2
+        exit 1
+    fi
+    TARGET_CC="$ndkbin/${triple}${androidapi}-clang" TARGET_AR="$ndkbin/llvm-ar" \
+        "$repo_root/wallet/asset/zec/zeclib/build.sh" --target "$target"
+    echo "ZEC enabled: built zeclib for $target" >&2
+fi
+
 # -Wl,-z,max-page-size=16384 makes the produced .so use 16 KB-aligned LOAD
 # segments, required by Android 15+ (16 KB pages) and Google Play for API 35+.
 # NDK r28 and later link that way by default; the flag stays so that an older
 # local NDK, whose lld defaults to 4 KB, still produces a compliant library.
 gomobile bind \
     -target="$target" \
-    -androidapi 24 \
+    -androidapi "$androidapi" \
     -trimpath \
     -tags "$tags" \
     -ldflags="${CARIBOU_GO_LDFLAGS:+$CARIBOU_GO_LDFLAGS }-extldflags=-Wl,-z,max-page-size=16384" \

@@ -276,4 +276,38 @@ RUN curl -fsSL "https://github.com/google/bundletool/releases/download/${BUNDLET
     && printf '#!/bin/sh\nexec /opt/android-jdk/bin/java --sun-misc-unsafe-memory-access=allow -jar /usr/local/lib/bundletool.jar "$@"\n' >/usr/local/bin/bundletool \
     && chmod 755 /usr/local/bin/bundletool
 
+# Rust for zeclib, the Zcash backend (wallet/asset/zec/zeclib), whose static
+# library each release build compiles for its target from the exported
+# commit. The standalone installers are used instead of rustup so that the
+# compiler and every target's standard library are pinned by checksum like
+# everything else here. The C half of the build (the bundled SQLite and
+# libsecp256k1) uses the cross compilers above: MinGW, aarch64-linux-gnu,
+# osxcross and the NDK. The version is at least rust-version in
+# zeclib/rust/Cargo.toml.
+ARG RUST_VERSION=1.90.0
+ARG RUST_SHA256=bff8974f2d3ee6c0e6ac926b533f65bbdd3697d2c2b925bdae5f45b9eed10a67
+ARG RUST_STD_SHA256S="\
+aarch64-unknown-linux-gnu=4952abb7d9d3ed7cea4f7ea44dcb23dc67631fae4ac44a5f059b90a4b5e9223f \
+x86_64-pc-windows-gnu=d82b3240908390cef1ddb88d2d922fa6d5e8abb6e6ef1d47948ec503ba694bf5 \
+x86_64-apple-darwin=dd731e6f9f30cb9b2928b92b084d2f12a3abf06a481ecbd8c3553c3e6f742139 \
+aarch64-apple-darwin=c36777aec17d617f85f94b7cb87bdd4270eeca30ef38c6f686809d163c881609 \
+aarch64-linux-android=7ee2ca40b11788e6350d1d29cd966e9c7418716a08178b104a5329d43c8fa464"
+RUN set -eu; \
+    # install_rust <name> <sha256> [components]: fetch, verify and install \
+    # one standalone Rust tarball into /usr/local. \
+    install_rust() { \
+        curl -fsSL "https://static.rust-lang.org/dist/$1.tar.xz" -o "/tmp/$1.tar.xz"; \
+        echo "$2  /tmp/$1.tar.xz" | sha256sum -c -; \
+        tar -C /tmp -xJf "/tmp/$1.tar.xz"; \
+        "/tmp/$1/install.sh" --prefix=/usr/local --disable-ldconfig ${3:+--components=$3} >/dev/null; \
+        rm -rf "/tmp/$1" "/tmp/$1.tar.xz"; \
+    }; \
+    install_rust "rust-${RUST_VERSION}-x86_64-unknown-linux-gnu" "${RUST_SHA256}" \
+        rustc,cargo,rust-std-x86_64-unknown-linux-gnu; \
+    for pair in ${RUST_STD_SHA256S}; do \
+        install_rust "rust-std-${RUST_VERSION}-${pair%%=*}" "${pair#*=}"; \
+    done; \
+    rustc --version; cargo --version; \
+    ls /usr/local/lib/rustlib
+
 WORKDIR /work

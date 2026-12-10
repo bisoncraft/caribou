@@ -63,6 +63,7 @@ rerun with --build-image."
 		local adir="${out}/${arch}" res="${out}/${arch}/mac"
 		mkdir -p "$res"
 		local cc; case "$arch" in amd64) cc=o64-clang ;; arm64) cc=oa64-clang ;; esac
+		build_zeclib darwin "$arch"
 
 		log "building caribou for darwin/${arch}"
 		# The XMR dylib's install name is @executable_path/..., so the loader

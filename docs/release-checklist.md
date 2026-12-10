@@ -283,7 +283,10 @@ Repeat for every tag, release candidates included, on `release-vX.Y`.
 - [ ] iOS, on a Mac with the pinned Xcode and XcodeGen
       (`release/package-ios.sh` names them), signed into Xcode with an Apple
       ID that holds the Admin or Account Holder role on the team. The two
-      iOS XMR libraries come from `wallet/asset/xmr/fetch-libs.sh`.
+      iOS XMR libraries come from `wallet/asset/xmr/fetch-libs.sh`. Zcash
+      needs Rust at the version `release/Dockerfile` pins (`RUST_VERSION`)
+      with the targets `aarch64-apple-ios`, `aarch64-apple-ios-sim` and
+      `x86_64-apple-ios`.
       `release/package-ios.sh vX.Y.Z` builds, signs and checks
       `release/out/X.Y.Z/ios/Caribou-X.Y.Z-<build>.ipa`. Nothing from it goes
       into the GitHub release.

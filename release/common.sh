@@ -62,11 +62,14 @@ common_usage() {
   --build-image      rebuild the ${IMAGE} docker image first
   --no-xmr           build without Monero support. Pipeline testing only:
                      every release carries the xmr tag
+  --no-zec           build without Zcash support, skipping the Rust build
+                     of zeclib. Pipeline testing only: every release
+                     carries the zec tag
 USAGE
 }
 
 parse_common_args() {
-	TAG="" REF="" DIRTY=0 NO_SIGN=0 NO_NOTARIZE=0 NO_XMR=0 XMR_LIBS="" BUILD_IMAGE=0
+	TAG="" REF="" DIRTY=0 NO_SIGN=0 NO_NOTARIZE=0 NO_XMR=0 NO_ZEC=0 XMR_LIBS="" BUILD_IMAGE=0
 	EXTRA_ARGS=()
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
@@ -77,6 +80,7 @@ parse_common_args() {
 		--no-sign) NO_SIGN=1; shift ;;
 		--no-notarize) NO_NOTARIZE=1; shift ;;
 		--no-xmr) NO_XMR=1; shift ;;
+		--no-zec) NO_ZEC=1; shift ;;
 		--build-image) BUILD_IMAGE=1; shift ;;
 		v[0-9]*)
 			# The first tag-shaped argument is the tag. A later one is a value
@@ -284,7 +288,8 @@ ensure_image() {
 }
 
 # Variables forwarded into the container verbatim.
-CONTAINER_VARS=(VERSION VERSION_NUM VERSION_DEB PRERELEASE TAG REF COMMIT NO_SIGN NO_NOTARIZE NO_XMR BASE)
+CONTAINER_VARS=(VERSION VERSION_NUM VERSION_DEB PRERELEASE TAG REF COMMIT NO_SIGN NO_NOTARIZE NO_XMR NO_ZEC BASE
+	CARGO_BUILD_JOBS)
 
 # run_stage <name> [args...]: re-invoke the calling script inside the builder
 # image. /release is the live scripts directory, with release/.env hidden,
@@ -375,7 +380,7 @@ signing_credentials() {
 run_stage() {
 	local stage="$1"; shift
 	local cache="${RELEASE_DIR}/out/.cache"
-	mkdir -p "$cache"/{gomod,gocache,npm,electron} "$OUT_DIR"
+	mkdir -p "$cache"/{gomod,gocache,npm,electron,cargo,zeclib} "$OUT_DIR"
 	local args=(run --rm --init
 		--user "$(id -u):$(id -g)"
 		-e CARIBOU_IN_CONTAINER=1
@@ -408,9 +413,10 @@ run_stage() {
 	args+=(--tmpfs /home/stage:mode=1777 -e HOME=/home/stage -e XDG_CACHE_HOME=/home/stage/.cache
 		-e XDG_CONFIG_HOME=/home/stage/.config)
 	if [[ "$STAGE_PRIVATE" != 1 ]]; then
-		for dir in gomod gocache npm electron; do args+=(-v "${cache}/${dir}:/cache/${dir}"); done
+		for dir in gomod gocache npm electron cargo zeclib; do args+=(-v "${cache}/${dir}:/cache/${dir}"); done
 		args+=(-e GOMODCACHE=/cache/gomod -e GOCACHE=/cache/gocache
-			-e npm_config_cache=/cache/npm -e ELECTRON_CACHE=/cache/electron)
+			-e npm_config_cache=/cache/npm -e ELECTRON_CACHE=/cache/electron
+			-e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/zeclib)
 	fi
 	# release/.env sits inside the directory mounted at /release, so it is
 	# covered with an empty filesystem there.
@@ -453,14 +459,63 @@ run_stage() {
 
 go_ldflags() { printf -- '-s -w -buildid= -X %s=%s %s' "$GO_VERSION_SYMBOL" "$VERSION" "${1:-}"; }
 # go_tags [tag...] fills GO_TAGS with the build tags for this build: the
-# given ones, plus xmr unless --no-xmr.
+# given ones, plus xmr unless --no-xmr and zec unless --no-zec.
 go_tags() {
 	local tags=("$@")
 	[[ "$NO_XMR" == 1 ]] || tags+=(xmr)
+	[[ "$NO_ZEC" == 1 ]] || tags+=(zec)
 	GO_TAGS=()
 	if [[ ${#tags[@]} -gt 0 ]]; then GO_TAGS=(-tags "$(IFS=,; echo "${tags[*]}")"); fi
 }
 with_xmr() { [[ "$NO_XMR" != 1 ]]; }
+with_zec() { [[ "$NO_ZEC" != 1 ]]; }
+
+# build_zeclib <goos> <goarch>: compile zeclib's static library for one
+# desktop target from the export and stage it where
+# wallet/asset/zec/zeclib/internal/ffi links it from (zeclib/build.sh
+# --target). It runs before every Go build that carries the zec tag; the
+# Android bind builds its own (wallet/android/bind.sh). The bundled SQLite and libsecp256k1 are C, so the
+# cc crate gets the target's compiler and archiver: the same cross compilers
+# the Go build uses. The cargo registry and the target directory are shared
+# caches (CARGO_HOME, CARGO_TARGET_DIR from run_stage); cargo rebuilds what
+# the export changed. CARGO_BUILD_JOBS on the host bounds the parallelism, and
+# with it the memory a build takes.
+build_zeclib() {
+	with_zec || return 0
+	local goos="$1" goarch="$2"
+	local -a env=()
+	case "${goos}/${goarch}" in
+	linux/amd64) env=(TARGET_CC=gcc TARGET_AR=ar) ;;
+	linux/arm64) env=(TARGET_CC=aarch64-linux-gnu-gcc TARGET_AR=aarch64-linux-gnu-ar) ;;
+	windows/amd64) env=(TARGET_CC=x86_64-w64-mingw32-gcc TARGET_AR=x86_64-w64-mingw32-ar) ;;
+	darwin/amd64 | darwin/arm64)
+		[[ -e /opt/osxcross/.no-sdk ]] && die "the builder image has no macOS toolchain (see release/README.md)"
+		local cc=o64-clang
+		[[ "$goarch" == arm64 ]] && cc=oa64-clang
+		# osxcross's wrappers know the SDK; SDKROOT tells the cc crate where
+		# it is, which it otherwise asks xcrun, absent here.
+		local sdk
+		sdk="$(ls -d /opt/osxcross/SDK/MacOSX*.sdk | head -1)"
+		env=(PATH="/opt/osxcross/bin:$PATH" TARGET_CC="$cc" TARGET_AR=llvm-ar SDKROOT="$sdk"
+			MACOSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET")
+		;;
+	*) die "no zeclib build for ${goos}/${goarch}" ;;
+	esac
+	[[ -n "${CARGO_BUILD_JOBS:-}" ]] || unset CARGO_BUILD_JOBS
+	log "building zeclib for ${goos}/${goarch}"
+	env "${env[@]}" wallet/asset/zec/zeclib/build.sh --target "${goos}/${goarch}"
+}
+
+# mingw_link <command>...: run a Go build for Windows without the linker
+# warnings zeclib's library causes. rustc marks the library's symbols with
+# -exclude-symbols directives, which keep them off a DLL's automatic export
+# list. The MinGW linker in the image (binutils 2.38) predates the directive,
+# ignores it and warns once per symbol: nearly 20,000 lines on every link.
+# Ignoring it is harmless here, since the release links executables, which
+# export nothing. Only those exact lines are dropped.
+mingw_link() {
+	"$@" 2> >(grep -v -e '^Warning: \.drectve `-exclude-symbols:' -e '^Warning: corrupt \.drectve at end of def file' >&2)
+}
 
 build_ui() {
 	log "building web UI"

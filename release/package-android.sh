@@ -230,9 +230,11 @@ stage_build() {
 	(cd wallet/appserver && npm ci --no-audit --no-fund && npm run build --workspace=mobile)
 
 	log "binding the Go library for android/${ANDROID_ABI}"
-	local xmr=""
+	local xmr="" zec=""
 	with_xmr && xmr=1
-	CARIBOU_SKIP_WEB_BUILD=1 CARIBOU_XMR="$xmr" CARIBOU_GO_LDFLAGS="$(go_ldflags)" wallet/android/bind.sh
+	with_zec && zec=1
+	CARIBOU_SKIP_WEB_BUILD=1 CARIBOU_XMR="$xmr" CARIBOU_ZEC="$zec" CARIBOU_GO_LDFLAGS="$(go_ldflags)" \
+		wallet/android/bind.sh
 
 	log "building the ${ANDROID_FLAVOR} release APK and bundle, versionCode ${BUILD_NUMBER}"
 	local task="${ANDROID_FLAVOR^}Release"

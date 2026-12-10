@@ -49,6 +49,7 @@ stage_build() {
 
 	build_ui
 	go_tags
+	build_zeclib linux "$DEB_ARCH"
 
 	log "building ${APP} for linux/${DEB_ARCH}"
 	CGO_ENABLED=1 GOOS=linux GOARCH="$DEB_ARCH" \

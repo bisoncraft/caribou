@@ -61,6 +61,7 @@ while [[ $# -gt 0 ]]; do
 	shift
 done
 [[ "$publish" == 1 && "$NO_XMR" == 1 ]] && die "a --no-xmr build is for pipeline testing and never goes on a GitHub release"
+[[ "$publish" == 1 && "$NO_ZEC" == 1 ]] && die "a --no-zec build is for pipeline testing and never goes on a GitHub release"
 resolve_version
 load_env
 
@@ -75,6 +76,7 @@ fwd=()
 [[ "$NO_SIGN" == 1 ]] && fwd+=(--no-sign)
 [[ "$NO_NOTARIZE" == 1 ]] && fwd+=(--no-notarize)
 [[ "$NO_XMR" == 1 ]] && fwd+=(--no-xmr)
+[[ "$NO_ZEC" == 1 ]] && fwd+=(--no-zec)
 
 android=()
 [[ -n "$android_build" ]] && android=(--build "$android_build")
