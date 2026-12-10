@@ -64,6 +64,7 @@ var (
 
 	WalletInfo = asset.WalletInfo{
 		Name:             "BNB Smart Chain",
+		AssetClass:       util.AssetClassCoins,
 		UnitInfo:         UnitInfo,
 		AvailableWallets: []*asset.WalletDefinition{rpcWalletDefinition},
 		BlockchainClass:  asset.BlockchainClassEVM,

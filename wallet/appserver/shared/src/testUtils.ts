@@ -63,7 +63,8 @@ export function makeAsset (id: number, symbol: string, overrides: Partial<Suppor
     id,
     symbol,
     name: symbol,
-    unitInfo: makeUnitInfo(symbol)
+    unitInfo: makeUnitInfo(symbol),
+    assetClass: 'Coins'
   }
   return { ...base, ...overrides } as unknown as SupportedAsset
 }

@@ -67,6 +67,7 @@ var (
 
 	WalletInfo = asset.WalletInfo{
 		Name:             "Hyperliquid",
+		AssetClass:       util.AssetClassCoins,
 		UnitInfo:         UnitInfo,
 		AvailableWallets: []*asset.WalletDefinition{walletDefinition},
 		BlockchainClass:  asset.BlockchainClassAccount,

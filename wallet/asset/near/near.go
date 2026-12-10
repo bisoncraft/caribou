@@ -77,6 +77,7 @@ var (
 
 	WalletInfo = asset.WalletInfo{
 		Name:             "NEAR Protocol",
+		AssetClass:       util.AssetClassCoins,
 		UnitInfo:         UnitInfo,
 		AvailableWallets: []*asset.WalletDefinition{rpcWalletDefinition},
 		Network: &asset.Network{

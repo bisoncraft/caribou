@@ -1102,6 +1102,7 @@ func (c *Core) assetMap() map[uint32]*SupportedAsset {
 			Name:        asset.Info.Name,
 			UnitInfo:    asset.Info.UnitInfo,
 			TickerGroup: normalizeTickerUnit(asset.Info.UnitInfo.Conventional.Unit),
+			AssetClass:  asset.Info.AssetClass,
 		}
 		for tokenID, token := range asset.Tokens {
 			wallet = nil
@@ -1117,6 +1118,7 @@ func (c *Core) assetMap() map[uint32]*SupportedAsset {
 				Name:        token.Name,
 				UnitInfo:    token.UnitInfo,
 				TickerGroup: normalizeTickerUnit(token.UnitInfo.Conventional.Unit),
+				AssetClass:  token.AssetClass,
 			}
 		}
 	}

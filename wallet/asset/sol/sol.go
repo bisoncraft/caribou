@@ -88,6 +88,7 @@ var (
 
 	WalletInfo = asset.WalletInfo{
 		Name:             "Solana",
+		AssetClass:       util.AssetClassCoins,
 		UnitInfo:         UnitInfo,
 		AvailableWallets: []*asset.WalletDefinition{rpcWalletDefinition},
 		BlockchainClass:  asset.BlockchainClassAccount,

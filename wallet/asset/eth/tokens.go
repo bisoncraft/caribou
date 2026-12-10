@@ -85,8 +85,9 @@ var Tokens = map[uint32]*Token{
 	usdcTokenID: {
 		EVMFactor: new(int64),
 		Token: &util.Token{
-			NetworkID: EthBipID,
-			Name:      "USDC",
+			NetworkID:  EthBipID,
+			Name:       "USDC",
+			AssetClass: util.AssetClassCash,
 			UnitInfo: util.UnitInfo{
 				AtomicUnit: "µUSD",
 				Conventional: util.Denomination{
@@ -133,8 +134,9 @@ var Tokens = map[uint32]*Token{
 	usdtTokenID: {
 		EVMFactor: new(int64),
 		Token: &util.Token{
-			NetworkID: EthBipID,
-			Name:      "Tether",
+			NetworkID:  EthBipID,
+			Name:       "Tether",
+			AssetClass: util.AssetClassCash,
 			UnitInfo: util.UnitInfo{
 				AtomicUnit: "microUSD",
 				Conventional: util.Denomination{
@@ -180,8 +182,9 @@ var Tokens = map[uint32]*Token{
 	},
 	linkTokenID: {
 		Token: &util.Token{
-			NetworkID: EthBipID,
-			Name:      "LINK",
+			NetworkID:  EthBipID,
+			Name:       "LINK",
+			AssetClass: util.AssetClassCoins,
 			UnitInfo: util.UnitInfo{
 				AtomicUnit: "nLINK",
 				Conventional: util.Denomination{
@@ -227,8 +230,9 @@ var Tokens = map[uint32]*Token{
 	// standard ERC-20 semantics) could drift.
 	paxgTokenID: {
 		Token: &util.Token{
-			NetworkID: EthBipID,
-			Name:      "PAX Gold",
+			NetworkID:  EthBipID,
+			Name:       "PAX Gold",
+			AssetClass: util.AssetClassGold,
 			UnitInfo: util.UnitInfo{
 				AtomicUnit: "nPAXG",
 				Conventional: util.Denomination{
@@ -269,8 +273,9 @@ var Tokens = map[uint32]*Token{
 	xautTokenID: {
 		EVMFactor: new(int64),
 		Token: &util.Token{
-			NetworkID: EthBipID,
-			Name:      "Tether Gold",
+			NetworkID:  EthBipID,
+			Name:       "Tether Gold",
+			AssetClass: util.AssetClassGold,
 			UnitInfo: util.UnitInfo{
 				AtomicUnit: "µXAUT",
 				Conventional: util.Denomination{

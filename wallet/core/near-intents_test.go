@@ -1411,9 +1411,10 @@ func TestIntentsTokenResolution(t *testing.T) {
 
 	asset.Register(polID, &tDriver{decodedCoinID: "pol-coin", winfo: tWalletInfo}, true)
 	asset.RegisterToken(usdcPolygonID, &util.Token{
-		NetworkID: polID,
-		Name:      "USDC",
-		UnitInfo:  util.UnitInfo{Conventional: util.Denomination{Unit: "USDC", ConversionFactor: 1e6}},
+		NetworkID:  polID,
+		Name:       "USDC",
+		AssetClass: util.AssetClassCash,
+		UnitInfo:   util.UnitInfo{Conventional: util.Denomination{Unit: "USDC", ConversionFactor: 1e6}},
 	}, &asset.WalletDefinition{}, map[util.Network]string{util.Simnet: contract}, true)
 	asset.SetNetwork(util.Simnet)
 

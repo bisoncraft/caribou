@@ -211,8 +211,9 @@ var (
 
 	// WalletInfo defines some general information about a Ethereum wallet.
 	WalletInfo = asset.WalletInfo{
-		Name:     "Ethereum",
-		UnitInfo: UnitInfo,
+		Name:       "Ethereum",
+		AssetClass: util.AssetClassCoins,
+		UnitInfo:   UnitInfo,
 		AvailableWallets: []*asset.WalletDefinition{
 			// {
 			// 	Type:        walletTypeGeth,
@@ -1617,6 +1618,7 @@ func (w *ETHWallet) OpenTokenWallet(tokenCfg *asset.TokenConfig) (asset.Wallet, 
 			Name:            token.Name,
 			UnitInfo:        token.UnitInfo,
 			BlockchainClass: asset.BlockchainClassEVM,
+			AssetClass:      token.AssetClass,
 			Network:         w.wi.Network,
 		},
 		tokenAddr:         netToken.Address,

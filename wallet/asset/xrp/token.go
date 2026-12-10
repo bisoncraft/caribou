@@ -38,9 +38,10 @@ func registerToken(tokenID uint32, desc string, allowedNets ...util.Network) {
 		netAddrs[net] = issuer
 	}
 	asset.RegisterToken(tokenID, &util.Token{
-		NetworkID: BipID,
-		Name:      token.Name,
-		UnitInfo:  token.UnitInfo,
+		NetworkID:  BipID,
+		Name:       token.Name,
+		AssetClass: token.AssetClass,
+		UnitInfo:   token.UnitInfo,
 	}, &asset.WalletDefinition{
 		Type:        walletTypeToken,
 		Tab:         "XRP token",
@@ -91,6 +92,7 @@ func (w *xrpWallet) OpenTokenWallet(cfg *asset.TokenConfig) (asset.Wallet, error
 			Name:            token.Name,
 			UnitInfo:        token.UnitInfo,
 			BlockchainClass: asset.BlockchainClassAccount,
+			AssetClass:      token.AssetClass,
 			Network:         w.Info().Network,
 		},
 	}, nil

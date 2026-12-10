@@ -138,6 +138,10 @@ type SupportedAsset struct {
 	// wrapped natives folded onto their base asset (WETH->ETH). It is the key
 	// for ticker-scoped transaction history.
 	TickerGroup string `json:"tickerGroup"`
+	// AssetClass is the asset's class, from Info for a base chain asset and
+	// from Token for a token. Every member of a ticker group has the same
+	// class.
+	AssetClass util.AssetClass `json:"assetClass"`
 }
 
 // MiniOrder is minimal information about an order in a market's order book.
