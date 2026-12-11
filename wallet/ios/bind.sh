@@ -10,6 +10,9 @@
 #
 # Environment:
 #   CARIBOU_XMR=1             include Monero (see below)
+#   CARIBOU_ZEC=1             include Zcash (see below); needs Rust with the
+#                             targets aarch64-apple-ios, aarch64-apple-ios-sim
+#                             and x86_64-apple-ios (rustup target add ...)
 #   CARIBOU_SKIP_WEB_BUILD=1  do not rebuild the web bundle first
 #   CARIBOU_GO_LDFLAGS        extra Go linker flags; the release scripts use it
 #                             to stamp the version
@@ -62,8 +65,11 @@ cd "$repo_root"
 # dylibs into Monero.xcframework so the Xcode project (project.xmr.yml) can embed
 # and sign it. See wallet/asset/xmr/cxmr/cgo_ios.go.
 tags="mobile"
+if [[ "${CARIBOU_ZEC:-}" == "1" ]]; then
+    tags="$tags zec"
+fi
 if [[ "${CARIBOU_XMR:-}" == "1" ]]; then
-    tags="mobile xmr"
+    tags="$tags xmr"
     xmrlibdir="$repo_root/wallet/asset/xmr/lib"
     dev="$xmrlibdir/ios-arm64/libmonero_wallet2_api_c.dylib"
     sim="$xmrlibdir/ios-arm64-simulator/libmonero_wallet2_api_c.dylib"
@@ -170,6 +176,47 @@ gomobile bind \
     ${CARIBOU_GO_LDFLAGS:+-ldflags="$CARIBOU_GO_LDFLAGS"} \
     -o "$out" \
     ./wallet/mobile
+
+# Zcash is opt-in as well. zeclib's static library has to reach the app link
+# like the monero library, for the same reason (the c-archive leaves its
+# symbols undefined), and cgo cannot select it anyway: the device and the
+# arm64 simulator builds have the same GOOS and GOARCH. Being static, it is
+# merged into the archive of each slice of Mobile.xcframework instead of being
+# shipped as a framework of its own, so the Xcode project is the same with or
+# without it. The libraries are built for the iOS version project.yml targets.
+if [[ "${CARIBOU_ZEC:-}" == "1" ]]; then
+    zeclib="$repo_root/wallet/asset/zec/zeclib"
+    iosmin="$(awk '/deploymentTarget:/ { f = 1 } f && /iOS:/ { gsub(/"/, "", $2); print $2; exit }' "$here/project.yml")"
+    [[ -n "$iosmin" ]] || { echo "error: no iOS deploymentTarget in project.yml" >&2; exit 1; }
+    for t in ios/arm64 iossimulator/arm64 iossimulator/amd64; do
+        IPHONEOS_DEPLOYMENT_TARGET="$iosmin" "$zeclib/build.sh" --target "$t"
+    done
+    merged=0
+    while IFS= read -r -d '' bin; do
+        # The slice directory names the platform: ios-arm64 or
+        # ios-arm64_x86_64-simulator.
+        plat=ios
+        [[ "$bin" == *-simulator/* ]] && plat=iossimulator
+        work="$(mktemp -d)"
+        thin=()
+        for arch in $(lipo -archs "$bin"); do
+            case "$arch" in
+            arm64) goarch=arm64 ;;
+            x86_64) goarch=amd64 ;;
+            *) echo "error: unexpected architecture $arch in $bin" >&2; exit 1 ;;
+            esac
+            lib="$zeclib/lib/${plat}-${goarch}/libzeclib.a"
+            lipo "$bin" -thin "$arch" -output "$work/go-$arch.a"
+            libtool -static -o "$work/$arch.a" "$work/go-$arch.a" "$lib"
+            thin+=("$work/$arch.a")
+        done
+        lipo -create "${thin[@]}" -output "$bin"
+        rm -rf "$work"
+        merged=$((merged + 1))
+    done < <(find "$out" -path '*/Mobile.framework/Mobile' -type f -print0)
+    [[ "$merged" -gt 0 ]] || { echo "error: no Mobile.framework binary found in $out" >&2; exit 1; }
+    echo "ZEC enabled: merged zeclib into $merged Mobile.xcframework slices." >&2
+fi
 
 echo "Wrote $out"
 if [[ "${CARIBOU_XMR:-}" == "1" ]]; then

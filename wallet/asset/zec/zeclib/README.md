@@ -476,7 +476,8 @@ therefore builds without a Rust toolchain.
 
 Requirements:
 
-- Rust 1.89 or newer.
+- Rust 1.89 or newer. Release builds use the version pinned in
+  `release/Dockerfile`.
 - [uniffi-bindgen-go](https://github.com/NordSecurity/uniffi-bindgen-go) at
   the version that matches the `uniffi` crate in `rust/Cargo.toml`:
 
@@ -499,8 +500,33 @@ not. `./build.sh --check` also exits with an error if the bindings on disk
 were out of date. `CARGO_BUILD_JOBS` limits build parallelism. The first build
 compiles about 300 crates.
 
-Only Linux is supported so far. Another platform needs its link flags in
-`internal/ffi/link.go` and its shared-library name in `build.sh`.
+The bindings are generated on Linux only: the host build reads them from the
+crate's shared library, whose name `build.sh` knows for Linux alone. Other
+platforms take the static library alone, which `./build.sh --target
+GOOS/GOARCH` builds and stages without touching the bindings. It covers
+linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64,
+android/arm64 and android/amd64, and gomobile's ios/arm64,
+iossimulator/arm64 and iossimulator/amd64. It needs the target's Rust
+standard library and a C compiler for the target, for the bundled SQLite and
+libsecp256k1, named by `TARGET_CC` and `TARGET_AR` when cross compiling:
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+TARGET_CC=aarch64-linux-gnu-gcc TARGET_AR=aarch64-linux-gnu-ar \
+  ./build.sh --target linux/arm64
+CC=aarch64-linux-gnu-gcc CGO_ENABLED=1 GOOS=linux GOARCH=arm64 \
+  go build -tags zec ./...
+```
+
+Each platform's link flags are in `internal/ffi/link.go`: the static library
+and the system libraries rustc lists for it (`--target` prints them). iOS is
+the exception. gomobile binds iOS as a static archive that leaves the
+library's symbols undefined, and the device and simulator builds share a GOOS
+and GOARCH, so `wallet/ios/bind.sh` merges the library into each slice of
+the framework it builds. `wallet/android/bind.sh` builds the Android library
+itself. Release builds compile the library for every target from the commit
+being released (`release/common.sh`, `build_zeclib`), with the Rust
+toolchain that `release/Dockerfile` pins.
 
 The librustzcash crates are pinned to exact versions in `rust/Cargo.toml`
 because they are released as a matched set. The `uniffi` crate and

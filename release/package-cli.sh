@@ -87,10 +87,11 @@ build_target() {
 	esac
 	# The system tray build is Windows only.
 	if [[ "$os" == windows ]]; then go_tags systray; else go_tags; fi
+	build_zeclib "$os" "$arch"
 
 	mkdir -p "$dir"
 	log "building ${exe} for ${os}/${arch}"
-	env "${env[@]}" go build -trimpath "${GO_TAGS[@]}" -ldflags "$(go_ldflags "$ldextra")" \
+	mingw_link env "${env[@]}" go build -trimpath "${GO_TAGS[@]}" -ldflags "$(go_ldflags "$ldextra")" \
 		-o "${dir}/${exe}" "./wallet/cmd/${CLI_APP}"
 	with_xmr && cp "wallet/asset/xmr/lib/${os}-${arch}/${lib}" "$dir/"
 

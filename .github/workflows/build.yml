@@ -116,6 +116,70 @@ jobs:
         with:
           path: ~/.cache/go-build
           key: go-build-${{ runner.os }}-go${{ matrix.go }}-${{ github.sha }}
+  zeclib:
+    # The Zcash backend: its Rust crate, the Go bindings generated from it and
+    # the Go packages that link it, none of which the Go job builds (they
+    # need the zec tag and the static library). Release builds compile the
+    # library the same way (release/common.sh, build_zeclib).
+    name: Zcash backend
+    runs-on: ubuntu-latest
+    env:
+      # The toolchain release/Dockerfile pins (RUST_VERSION).
+      RUST_VERSION: 1.90.0
+      # Tied to the uniffi version in zeclib/rust/Cargo.toml; zeclib/build.sh
+      # checks it (BINDGEN_VERSION).
+      BINDGEN_TAG: v0.7.1+v0.31.0
+    steps:
+      - name: Check out source
+        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 #v6.0.0
+
+      - name: Set up Go
+        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c #v6.1.0
+        with:
+          go-version: '1.26'
+          cache: false
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 #v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/bin/uniffi-bindgen-go
+            wallet/asset/zec/zeclib/rust/target
+          key: zeclib-${{ runner.os }}-rust${{ env.RUST_VERSION }}-${{ env.BINDGEN_TAG }}-${{ hashFiles('wallet/asset/zec/zeclib/rust/Cargo.lock') }}
+          restore-keys: |
+            zeclib-${{ runner.os }}-rust${{ env.RUST_VERSION }}-${{ env.BINDGEN_TAG }}-
+
+      - name: Install uniffi-bindgen-go
+        run: |
+          command -v uniffi-bindgen-go >/dev/null ||
+            cargo install uniffi-bindgen-go --locked \
+              --git https://github.com/NordSecurity/uniffi-bindgen-go --tag "$BINDGEN_TAG"
+
+      # Fails when the committed bindings differ from what the crate
+      # generates.
+      - name: Build and check bindings
+        run: wallet/asset/zec/zeclib/build.sh --check
+
+      - name: Rust tests
+        run: cargo test --release --locked --manifest-path wallet/asset/zec/zeclib/rust/Cargo.toml
+
+      - name: Go tests
+        run: |
+          go vet -tags zec ./wallet/asset/zec/...
+          go test -tags zec ./wallet/asset/zec/...
+          go test -c -o /dev/null -tags 'zec harness' ./wallet/asset/zec/zeclib ./wallet/asset/zec
+          mkdir -p wallet/appserver/desktop/dist
+          touch wallet/appserver/desktop/dist/placeholder
+          go build -o /dev/null -tags zec ./wallet/cmd/caribou
+
   build-js:
     name: Build JS
     runs-on: ubuntu-latest

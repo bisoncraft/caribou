@@ -21,6 +21,15 @@ Every release build carries the `xmr` tag. The prebuilt
 (or `--xmr-libs <dir>`) and verified against the `SHA256SUMS` committed at
 the tag being built before they are linked.
 
+Every release build also carries the `zec` tag. Zcash's backend, zeclib, is
+a Rust library linked statically, and nothing prebuilt is involved: each
+build compiles it for its target from the exported commit
+(`wallet/asset/zec/zeclib/build.sh --target`), with the Rust toolchain the
+builder image pins, before the Go build. It takes about a minute per target
+once the dependencies are in the cargo cache. `CARGO_BUILD_JOBS` in the
+environment bounds the compiler processes, and with them the memory, a
+build takes.
+
 ## How a build runs
 
 1. The tag is resolved to a commit and every version form is derived from it
@@ -70,7 +79,8 @@ the Linux binary's glibc and WebKitGTK floor at Ubuntu 22.04 / Debian 12. It
 holds Go, Node, MinGW, an aarch64 Linux cross compiler, NSIS, rcodesign,
 jsign, osslsigncode, genisoimage and libdmg-hfsplus, an osxcross toolchain
 when a macOS SDK is available, and the Android toolchain: a JDK, the SDK
-platform, build tools and platform-tools, the NDK and bundletool.
+platform, build tools and platform-tools, the NDK and bundletool, and Rust
+with the standard libraries of every target zeclib is built for.
 Every download is pinned by checksum in the Dockerfile.
 
 The image builds automatically on first use as `caribou-builder:<base>`.
@@ -126,7 +136,8 @@ comments there say where each value comes from. In short:
 
 `--no-sign` builds without any signing; `--no-notarize` signs but skips the
 notary service. `--no-xmr` exists for pipeline testing without the Monero
-libraries and must never be used for a release.
+libraries and must never be used for a release; `--no-zec`, which skips the
+Rust build, is the same for Zcash.
 
 ## Per-platform notes
 
@@ -205,7 +216,7 @@ and are not built.
 
 **Android.** `package-android.sh` builds the mobile web bundle, binds the Go
 core with gomobile (`wallet/android/bind.sh`, at the gomobile version pinned
-in `go.mod`), and runs the Gradle build in `wallet/android` for the mainnet
+in `go.mod`, after building zeclib for arm64 with the NDK's clang), and runs the Gradle build in `wallet/android` for the mainnet
 flavor. Gradle is the version the committed wrapper names, checked against
 `distributionSha256Sum`, and every plugin and library it resolves is checked
 against `wallet/android/gradle/verification-metadata.xml`. Two artifacts come
@@ -287,9 +298,12 @@ release.
 the builder image: compiling the Swift shell and its asset catalog, signing
 for the App Store and uploading need Xcode. It exports the tag like the other
 scripts, checks Xcode and XcodeGen against the versions pinned at its top and
-Go and Node against the ones pinned in `release/Dockerfile`, verifies the two
-iOS XMR libraries against `SHA256SUMS`, and then runs `wallet/ios/bind.sh`,
-XcodeGen and `wallet/ios/release.sh` in the export. The result is
+Go, Node and Rust against the ones pinned in `release/Dockerfile`, verifies
+the two iOS XMR libraries against `SHA256SUMS`, and then runs
+`wallet/ios/bind.sh`, which also builds zeclib for the device and the two
+simulator architectures (Rust targets `aarch64-apple-ios`,
+`aarch64-apple-ios-sim` and `x86_64-apple-ios`) and merges it into the Go
+framework, then XcodeGen and `wallet/ios/release.sh` in the export. The result is
 `out/<version>/ios/Caribou-<version>-<build>.ipa` and a zip of its debug
 symbols. Before anything is uploaded, the script checks the signature of the
 app and both embedded frameworks, that the signer is a distribution
