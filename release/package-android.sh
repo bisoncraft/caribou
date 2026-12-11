@@ -232,7 +232,10 @@ stage_build() {
 	log "binding the Go library for android/${ANDROID_ABI}"
 	local xmr="" zec=""
 	with_xmr && xmr=1
-	with_zec && zec=1
+	if with_zec; then
+		need_rust
+		zec=1
+	fi
 	CARIBOU_SKIP_WEB_BUILD=1 CARIBOU_XMR="$xmr" CARIBOU_ZEC="$zec" CARIBOU_GO_LDFLAGS="$(go_ldflags)" \
 		wallet/android/bind.sh
 

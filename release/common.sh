@@ -470,6 +470,15 @@ go_tags() {
 with_xmr() { [[ "$NO_XMR" != 1 ]]; }
 with_zec() { [[ "$NO_ZEC" != 1 ]]; }
 
+# need_rust: inside the container, stop with the remedy when the image
+# predates the Rust layer. select_image rebuilds the image only when it is
+# missing or --build-image is passed, so an image built before Rust was
+# added to release/Dockerfile otherwise fails deep in the build.
+need_rust() {
+	command -v cargo >/dev/null ||
+		die "the builder image has no Rust toolchain: rebuild it with --build-image"
+}
+
 # build_zeclib <goos> <goarch>: compile zeclib's static library for one
 # desktop target from the export and stage it where
 # wallet/asset/zec/zeclib/internal/ffi links it from (zeclib/build.sh
@@ -484,6 +493,7 @@ build_zeclib() {
 	with_zec || return 0
 	local goos="$1" goarch="$2"
 	local -a env=()
+	need_rust
 	case "${goos}/${goarch}" in
 	linux/amd64) env=(TARGET_CC=gcc TARGET_AR=ar) ;;
 	linux/arm64) env=(TARGET_CC=aarch64-linux-gnu-gcc TARGET_AR=aarch64-linux-gnu-ar) ;;
@@ -494,9 +504,8 @@ build_zeclib() {
 		[[ "$goarch" == arm64 ]] && cc=oa64-clang
 		# osxcross's wrappers know the SDK; SDKROOT tells the cc crate where
 		# it is, which it otherwise asks xcrun, absent here.
-		local sdk
-		sdk="$(ls -d /opt/osxcross/SDK/MacOSX*.sdk | head -1)"
-		env=(PATH="/opt/osxcross/bin:$PATH" TARGET_CC="$cc" TARGET_AR=llvm-ar SDKROOT="$sdk"
+		local -a sdks=(/opt/osxcross/SDK/MacOSX*.sdk)
+		env=(PATH="/opt/osxcross/bin:$PATH" TARGET_CC="$cc" TARGET_AR=llvm-ar SDKROOT="${sdks[0]}"
 			MACOSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET")
 		;;
 	*) die "no zeclib build for ${goos}/${goarch}" ;;
