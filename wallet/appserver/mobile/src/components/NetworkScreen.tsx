@@ -4,12 +4,14 @@ import app from '@caribou/shared/application'
 import Doc from '@caribou/shared/doc'
 import { postJSON } from '@caribou/shared/http'
 import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
-import { FeeState, UnitInfo } from '@caribou/shared/registry'
+import { FeeState, UnitInfo, WalletRestoration } from '@caribou/shared/registry'
+import { isRestorer, useRestorationInfo } from '@caribou/shared/restore'
 import { networkSummary, normalizedTicker } from '@caribou/shared/assets'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import NetworkedTokenLogo from '@caribou/shared/components/NetworkedTokenLogo'
 import { useNav } from '../nav'
-import { Icon, NavHeader, Spinner } from './ui'
+import { Icon, NavHeader, PasswordField, Sheet, Spinner } from './ui'
+import { SeedWords } from './InitWizard'
 
 // FeeRows shows the network fee rate and the cost of a standard send. Fee
 // state is computed on demand (it is not part of WalletState), so it is
@@ -47,11 +49,64 @@ function FeeRows ({ assetID, ui, ticker }: { assetID: number, ui: UnitInfo, tick
   )
 }
 
+// RestorationEntry shows how to restore the wallet in one piece of external
+// software: its name, the seed, and the instructions. A phrase shows as the
+// numbered word grid, any other seed (a private key) as one block.
+function RestorationEntry ({ r }: { r: WalletRestoration }) {
+  const words = r.seed.trim().split(/\s+/)
+  return (
+    <div className='mt20'>
+      <h3 className='t1'>{r.target}</h3>
+      <div className='flbl mt8'>{r.seedName}</div>
+      {words.length > 1
+        ? <SeedWords words={words} />
+        : <p className='mono break-all mt8'>{r.seed}</p>}
+      <p className='t2 mt8'>{r.instructions}</p>
+    </div>
+  )
+}
+
+// RestoreSheet is the password-gated "restore in another wallet" sheet for a
+// wallet that describes how to restore itself in other software. The seed is
+// held only while the sheet is open.
+function RestoreSheet ({ assetID, ticker, onClose }: { assetID: number, ticker: string, onClose: () => void }) {
+  const { pw, setPW, err, submitting, info, reveal } = useRestorationInfo(assetID)
+  return (
+    <Sheet
+      title={t('Restore in another wallet')}
+      onClose={onClose}
+      tall={info !== null}
+      foot={info
+        ? <button type='button' className='btn secondary' onClick={onClose}>{t('Done')}</button>
+        : (
+          <button type='button' className='btn' disabled={pw === '' || submitting} onClick={() => reveal()}>
+            {submitting ? <><Spinner />{t('Loading...')}</> : t('Show restore details')}
+          </button>
+          )}
+    >
+      <div className='callout caution strong'>
+        <Icon name='key' />
+        <span>{tvar('Shows the recovery phrase of this {{ ticker }} wallet and how to open it in other wallet software. Anyone who sees the phrase can take your {{ ticker }}.', { ticker })}</span>
+      </div>
+      {info
+        ? info.map(r => <RestorationEntry key={r.target} r={r} />)
+        : (
+          <form onSubmit={e => { e.preventDefault(); reveal() }} className='mt20'>
+            <label className='flbl'>{t('App password')}</label>
+            <PasswordField value={pw} onChange={setPW} label={t('App password')} disabled={submitting} autoFocus />
+            {err && <div className='err-box mt12' aria-live='polite'>{err}</div>}
+          </form>
+          )}
+    </Sheet>
+  )
+}
+
 // NetworkScreen is the detail view for one settlement network: the native
 // asset's balance, the tokens that settle on it, sync status, and fees.
 export default function NetworkScreen ({ assetID }: { assetID: number }) {
   const nav = useNav()
   const redraw = useForceUpdate()
+  const [restoring, setRestoring] = useState(false)
   useCoreSubscriptions({
     onBalance: redraw,
     onRate: redraw,
@@ -146,11 +201,26 @@ export default function NetworkScreen ({ assetID }: { assetID: number }) {
                 </div>
                 <h2 className='lbl sec'>{t('Fees')}</h2>
                 <FeeRows assetID={assetID} ui={ui} ticker={n.ticker} />
+                {isRestorer(assetID) && (
+                  <>
+                    <h2 className='lbl sec'>{t('Backup')}</h2>
+                    <div className='list'>
+                      <button type='button' className='row tappable' onClick={() => setRestoring(true)}>
+                        <span className='av'><Icon name='key' /></span>
+                        <div className='grow'>
+                          <div className='t1'>{t('Restore in another wallet')}</div>
+                          <div className='t2'>{tvar('The recovery phrase and steps for other {{ ticker }} wallets', { ticker: n.ticker })}</div>
+                        </div>
+                      </button>
+                    </div>
+                  </>
+                )}
               </>
               )
             : <div className='empty'><Icon name='network' className='empty-ico' /><div className='mt12'>{t('This network is not activated.')}</div></div>}
         </div>
       </div>
+      {restoring && <RestoreSheet assetID={assetID} ticker={n.ticker} onClose={() => setRestoring(false)} />}
     </div>
   )
 }

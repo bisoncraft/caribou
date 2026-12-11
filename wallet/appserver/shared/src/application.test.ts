@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import app from './application'
-import { BalanceNote, Balance, CoreNote, TipChangeNote, WalletConfigNote, WalletNote } from './registry'
+import { BalanceNote, Balance, BalanceWarningNote, CoreNote, TipChangeNote, WalletConfigNote, WalletNote } from './registry'
 import { makeAsset, makeUnitInfo, makeUser, makeWallet, resetApp } from './testUtils'
 import ws from './ws'
 
@@ -87,6 +87,22 @@ describe('Application.notify / updateUser', () => {
     const note: WalletNote = { ...baseNote('walletnote'), payload }
     app.notify(note)
     expect(app.user.assets[42].wallet.syncStatus.blocks).toBe(12345)
+  })
+
+  it('sets and clears a balance warning from balanceWarning notes', () => {
+    const warning = { code: 'transparentStale', detail: 'server timeout' }
+    const set: BalanceWarningNote = { route: 'balanceWarning', assetID: 42, payload: warning }
+    app.notify({ ...baseNote('walletnote'), payload: set } as WalletNote)
+    expect(app.user.assets[42].wallet.balanceWarning).toEqual(warning)
+
+    const clear: BalanceWarningNote = { route: 'balanceWarning', assetID: 42, payload: null }
+    app.notify({ ...baseNote('walletnote'), payload: clear } as WalletNote)
+    expect(app.user.assets[42].wallet.balanceWarning).toBeUndefined()
+  })
+
+  it('ignores a balanceWarning note for an asset not in the cache instead of throwing', () => {
+    const payload: BalanceWarningNote = { route: 'balanceWarning', assetID: 999, payload: { code: 'x', detail: '' } }
+    expect(() => app.updateUser({ ...baseNote('walletnote'), payload } as WalletNote)).not.toThrow()
   })
 
   it('wallet() returns undefined instead of throwing for an unknown assetID', () => {

@@ -6,6 +6,8 @@ import { postJSON } from '@caribou/shared/http'
 import { useFlash } from '@caribou/shared/hooks'
 import { TickerAsset, AssetVariant, networkAsset, isVariantActive, compareByFiatValue } from '@caribou/shared/assets'
 import { trustlineGate, minDepositNote, useReceiveUpdates } from '@caribou/shared/trustline'
+import { useReceiveOptions, receiveOptionLabel, receiveOptionNote } from '@caribou/shared/receivers'
+import { ReceiverKind } from '@caribou/shared/registry'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import QRCode from '@caribou/shared/components/QRCode'
 import Spinner from './Spinner'
@@ -30,6 +32,9 @@ function networkTicker (v: AssetVariant): string {
 }
 
 const noSubmit = (e: FormEvent) => e.preventDefault()
+
+// longAddress is the length above which an address gets the larger QR tile.
+const longAddress = 100
 
 interface ReceiveProps {
   // Optional preselected ticker (e.g. when launched from a portfolio row's
@@ -80,6 +85,13 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
   // Wallet state lives on app.user and changes under us (trust-line notes,
   // balances); re-render when the selected variant's does.
   useReceiveUpdates(variant)
+  // The forms of the deposit address to choose between (a unified address
+  // and its transparent receiver), empty for a wallet that offers no choice.
+  const options = useReceiveOptions(variant?.assetID ?? null, address)
+  const [kind, setKind] = useState<ReceiverKind>('shielded')
+  useEffect(() => { setKind('shielded') }, [address])
+  // shown is the address displayed, copied and encoded in the QR code.
+  const shown = options.find(o => o.kind === kind)?.address ?? address
 
   const close = () => app.setForm({ form: '', data: {} })
 
@@ -100,14 +112,14 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
     }
     measure()
     if (document.fonts) document.fonts.ready.then(measure)
-  }, [address])
+  }, [shown])
 
   // displayAddress fills the measured budget: the whole address when it
   // fits, otherwise middle-truncated to exactly the capacity.
   const displayAddress = () => {
-    if (charBudget === null) return Doc.shortenAddress(address, 10)
-    if (address.length <= charBudget) return address
-    return Doc.shortenAddress(address, Math.max(4, Math.floor((charBudget - 1) / 2)))
+    if (charBudget === null) return Doc.shortenAddress(shown, 10)
+    if (shown.length <= charBudget) return shown
+    return Doc.shortenAddress(shown, Math.max(4, Math.floor((charBudget - 1) / 2)))
   }
 
   // fetchAddress asks the variant's own wallet for its deposit address. For a
@@ -166,8 +178,8 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
   }
 
   const copy = async () => {
-    if (!address) return
-    await navigator.clipboard.writeText(address)
+    if (!shown) return
+    await navigator.clipboard.writeText(shown)
     flashCopied()
   }
 
@@ -353,7 +365,23 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
         ? <TrustlineGate variant={variant} state={gate} />
         : (
           <>
-            <div className="mx-3 mb-2 py-1 px-2 d-flex align-items-center form-input-bg br5" title={address || undefined}>
+            {options.length > 0 && (
+              <div className="receive-kind d-flex p-1 mx-3 mb-2" role="radiogroup" aria-label={t('Address type')}>
+                {options.map(o => (
+                  <button
+                    key={o.kind}
+                    type="button"
+                    role="radio"
+                    aria-checked={o.kind === kind}
+                    className={`flex-grow-1 fs13 py-1 border-0 ${o.kind === kind ? 'active' : 'grey'}`}
+                    onClick={() => { setKind(o.kind); clearCopied() }}
+                  >
+                    {receiveOptionLabel(o.kind)}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="mx-3 mb-2 py-1 px-2 d-flex align-items-center form-input-bg br5" title={shown || undefined}>
               {/* Clicking the address is a copy action (selection is disabled, so
                   select-to-copy is not an alternative here); the labeled copy
                   button remains the accessible control. */}
@@ -374,6 +402,9 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
               )}
             </div>
             <div className={`flex-center errcolor px-3 pb-2 ${err ? '' : 'd-none'}`}>{err}</div>
+            {options.length > 0 && (
+              <div className="px-3 pb-2 fs13 grey text-center">{receiveOptionNote(kind, ta.name)}</div>
+            )}
             {minDeposit > 0 && (
               <div className="px-3 pb-2 fs13 gold text-center">
                 {tvar('This account is not on the ledger yet. The first deposit must be at least {{ amount }} {{ ticker }}; the network rejects smaller amounts.',
@@ -389,9 +420,9 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
             </div>
             {showQR && (
               <div className="flex-center px-3 pb-2">
-                <div className="qr-tile flex-center">
-                  {address
-                    ? <QRCode data={address} size={132} />
+                <div className={`qr-tile flex-center ${shown.length > longAddress ? 'qr-tile-lg' : ''}`}>
+                  {shown
+                    ? <QRCode data={shown} size={shown.length > longAddress ? 200 : 132} />
                     : loading && <Spinner size={24} />}
                 </div>
               </div>

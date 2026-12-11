@@ -16,7 +16,8 @@ import {
   WalletSyncNote,
   RateNote,
   TipChangeNote,
-  TrustlineNote
+  TrustlineNote,
+  BalanceWarningNote
 } from './registry'
 import { TickerAsset, normalizedTicker } from './assets'
 import Doc from './doc'
@@ -451,6 +452,14 @@ export class Application {
             const note = n.payload as TrustlineNote
             const w = user.assets[note.assetID]?.wallet
             if (w) w.trustline = note.payload
+            break
+          }
+          case 'balanceWarning': {
+            const note = n.payload as BalanceWarningNote
+            const w = user.assets[note.assetID]?.wallet
+            if (!w) break
+            if (note.payload) w.balanceWarning = note.payload
+            else delete w.balanceWarning
             break
           }
         }

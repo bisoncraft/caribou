@@ -1,14 +1,16 @@
-import { ReactNode, useEffect, useState } from 'react'
+import { FormEvent, ReactNode, useEffect, useState } from 'react'
 import t, { tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import Doc from '@caribou/shared/doc'
 import { postJSON } from '@caribou/shared/http'
-import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
-import { WalletState, UnitInfo, FeeState } from '@caribou/shared/registry'
+import { useForceUpdate, useCoreSubscriptions, useFlash } from '@caribou/shared/hooks'
+import { WalletState, UnitInfo, FeeState, WalletRestoration } from '@caribou/shared/registry'
+import { isRestorer, useRestorationInfo } from '@caribou/shared/restore'
 import { networkBySymbol, normalizedTicker, NetworkAssetRef } from '@caribou/shared/assets'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import NetworkedTokenLogo from '@caribou/shared/components/NetworkedTokenLogo'
 import Spinner from './Spinner'
+import PasswordInput from './PasswordInput'
 
 interface NetworkParams {
   symbol: string
@@ -89,6 +91,79 @@ function FeeSection ({ assetID, ui, ticker, rate }: { assetID: number, ui: UnitI
       <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('FEES')}</div>
       <Stat label={t('Network fee rate')} value={rateValue} />
       <Stat label={t('Cost of a standard send')} value={sendValue} />
+    </div>
+  )
+}
+
+// RestorationEntry shows how to restore the wallet in one piece of external
+// software: its name, the seed with a copy button, and the instructions.
+function RestorationEntry ({ r }: { r: WalletRestoration }) {
+  const [copied, flashCopied] = useFlash(2500)
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(r.seed)
+      flashCopied()
+    } catch {
+      // clipboard API unavailable — silently ignore
+    }
+  }
+  return (
+    <div className="py-3 border-bottom">
+      <div className="fs14 demi mb-2">{r.target}</div>
+      <div className="d-flex justify-content-between align-items-center fs12 grey mb-1">
+        <span>{r.seedName}</span>
+        <button type="button" className="small subtle hoverbg" onClick={copy}>{copied ? t('Copied!') : t('Copy')}</button>
+      </div>
+      <div className="p-2 fs14 form-input-bg mono br5 mb-2 break-all seed-phrase">{r.seed}</div>
+      <div className="fs13 grey">{r.instructions}</div>
+    </div>
+  )
+}
+
+// RestoreSection is the password-gated "restore in another wallet" section
+// for a wallet that describes how to restore itself in other software. The
+// seed is held only while shown; Hide clears it.
+function RestoreSection ({ assetID, ticker }: { assetID: number, ticker: string }) {
+  const [open, setOpen] = useState(false)
+  const { pw, setPW, err, submitting, info, reveal, clear } = useRestorationInfo(assetID)
+
+  const toggle = () => {
+    clear()
+    setOpen(!open)
+  }
+
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault()
+    reveal()
+  }
+
+  return (
+    <div className="network-section">
+      <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('RESTORE IN ANOTHER WALLET')}</div>
+      <div className="d-flex align-items-center py-2">
+        <div className="flex-grow-1 fs13 grey me-3">
+          {tvar('Shows the recovery phrase of this {{ ticker }} wallet and how to open it in other wallet software. Anyone who sees the phrase can take your {{ ticker }}.', { ticker })}
+        </div>
+        <button type="button" onClick={toggle}>
+          {open ? (info ? t('Hide') : t('Cancel')) : t('Show')}
+        </button>
+      </div>
+      {open && !info && (
+        <form className="pb-2" onSubmit={onSubmit}>
+          <div className="mb-2">
+            <PasswordInput value={pw} onChange={(e) => setPW(e.target.value)} disabled={submitting} autoFocus />
+          </div>
+          <div aria-live="polite">
+            {err && <div className="errcolor fs13 pb-2">{err}</div>}
+          </div>
+          <button type="submit" className="feature w-100" disabled={pw === '' || submitting}>
+            {submitting
+              ? <span className="d-inline-flex align-items-center justify-content-center"><Spinner className="me-2" />{t('Loading...')}</span>
+              : t('Show restore details')}
+          </button>
+        </form>
+      )}
+      {open && info && info.map(r => <RestorationEntry key={r.target} r={r} />)}
     </div>
   )
 }
@@ -201,6 +276,7 @@ export default function Network ({ symbol }: NetworkParams) {
             <>
               <StatusSection wallet={wallet} />
               <FeeSection assetID={assetID} ui={ui} ticker={n.ticker} rate={app.idRate(assetID) ?? 0} />
+              {isRestorer(assetID) && <RestoreSection key={assetID} assetID={assetID} ticker={n.ticker} />}
             </>
             )
           : <div className="grey py-4">{t('This network is not activated.')}</div>}

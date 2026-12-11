@@ -126,8 +126,7 @@ var EnUS = map[string]*intl.Translation{
 	"The {{ token }} trust line on {{ network }} is being established.":                       {T: "The {{ token }} trust line on {{ network }} is being established."},
 
 	// Portfolio — BALANCE column breakdown.
-	"{{ amount }} locked":   {T: "{{ amount }} locked"},
-	"{{ amount }} immature": {T: "{{ amount }} immature"},
+	"{{ amount }} locked": {T: "{{ amount }} locked"},
 
 	// Receive — trust-line gate (XRPL issued currencies) and minimum first deposit.
 	"Establish trust line":            {T: "Establish trust line"},
@@ -143,4 +142,34 @@ var EnUS = map[string]*intl.Translation{
 	"Application log": {T: "Application log"},
 	"export_log_desc": {T: "Save a log file to attach when reporting a problem. It records wallet activity, not keys or seeds."},
 	"Export":          {T: "Export"},
+
+	// Address receivers (a unified address's shielded and transparent forms)
+	"Address type": {T: "Address type"},
+	"Shielded":     {T: "Shielded"},
+	"Transparent":  {T: "Transparent"},
+	"Payments to this address are private. Most {{ name }} wallets can pay it.":                                                                      {T: "Payments to this address are private. Most {{ name }} wallets can pay it."},
+	"Use this address only for a sender that cannot pay your shielded address, such as some exchanges. Payments to it are public on the blockchain.": {T: "Use this address only for a sender that cannot pay your shielded address, such as some exchanges. Payments to it are public on the blockchain."},
+	"This is a transparent address. The amount and this address will be public on the blockchain.":                                                   {T: "This is a transparent address. The amount and this address will be public on the blockchain."},
+	"This address has expired. Ask the recipient for a new one.":                                                                                     {T: "This address has expired. Ask the recipient for a new one."},
+	"This wallet cannot pay this address.":                                                                                                           {T: "This wallet cannot pay this address."},
+	"Received at":                                                                                                                                    {T: "Received at"},
+	"Your shielded address":                                                                                                                          {T: "Your shielded address"},
+	"Your transparent address":                                                                                                                       {T: "Your transparent address"},
+	"Memo":                                                                                                                                           {T: "Memo"},
+	"Unknown":                                                                                                                                        {T: "Unknown"},
+
+	// Balance warnings
+	"Pending":              {T: "Pending"},
+	"{{ amount }} pending": {T: "{{ amount }} pending"},
+	"Your {{ ticker }} balance may be out of date. The server is not answering for your transparent addresses, so a recent payment to one may not show yet.": {T: "Your {{ ticker }} balance may be out of date. The server is not answering for your transparent addresses, so a recent payment to one may not show yet."},
+	"Some {{ ticker }} sent to your transparent address is missing from your balance. It will show once the server provides it.":                             {T: "Some {{ ticker }} sent to your transparent address is missing from your balance. It will show once the server provides it."},
+	"Your {{ ticker }} balance may be missing some funds.": {T: "Your {{ ticker }} balance may be missing some funds."},
+
+	// Restore in another wallet
+	"RESTORE IN ANOTHER WALLET": {T: "RESTORE IN ANOTHER WALLET"},
+	"Restore in another wallet": {T: "Restore in another wallet"},
+	"Show restore details":      {T: "Show restore details"},
+	"Shows the recovery phrase of this {{ ticker }} wallet and how to open it in other wallet software. Anyone who sees the phrase can take your {{ ticker }}.": {T: "Shows the recovery phrase of this {{ ticker }} wallet and how to open it in other wallet software. Anyone who sees the phrase can take your {{ ticker }}."},
+	"The recovery phrase and steps for other {{ ticker }} wallets": {T: "The recovery phrase and steps for other {{ ticker }} wallets"},
+	"Could not get the restore details.":                           {T: "Could not get the restore details."},
 }

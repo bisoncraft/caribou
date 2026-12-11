@@ -4,6 +4,7 @@ import app from '@caribou/shared/application'
 import { postJSON } from '@caribou/shared/http'
 import { AssetVariant, networkID, networkAsset, isVariantActive } from '@caribou/shared/assets'
 import { useSendForm } from '@caribou/shared/useSendForm'
+import { transparentRecipientNote } from '@caribou/shared/receivers'
 import Doc from '@caribou/shared/doc'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import Spinner from './Spinner'
@@ -42,7 +43,7 @@ export default function Send ({ ticker }: SendProps) {
   const {
     ta, setTa, variant, setVariant,
     address, setAddress, amount, subtract, setSubtract, destTag,
-    addrValid, txFee, feeKnown, feeErr, estimating, pw, setPW, sending, err, setErr, netErr, setNetErr,
+    addrValid, addrReason, transparentRecipient, txFee, feeKnown, feeErr, estimating, pw, setPW, sending, err, setErr, netErr, setNetErr,
     requirePW, cFactor, isWithdrawer, available, feeUI, value,
     nativeFee, totalDebit, overBalance, canSubmit, supportsDestTag,
     runValidation, amountChanged, destTagChanged, pickAsset, pickVariant, setMax, submit
@@ -288,6 +289,10 @@ export default function Send ({ ticker }: SendProps) {
               onBlur={() => { if (addrValid) setEditingAddr(false) }}
             />
             )}
+        {addrValid === false && addrReason && <div className="errcolor fs12 pt-1">{addrReason}</div>}
+        {addrValid === true && transparentRecipient && (
+          <div className="warncolor fs12 pt-1">{transparentRecipientNote()}</div>
+        )}
       </div>
 
       {supportsDestTag && (

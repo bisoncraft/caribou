@@ -5,6 +5,7 @@ import { postJSON } from './http'
 import { TickerAsset, AssetVariant, networkID, networkAsset, isVariantActive } from './assets'
 import { traitWithdrawer, traitDestinationTagger } from './registry'
 import Doc from './doc'
+import { addressExpired, fetchAddressReceivers, isReceiverLister, preferredKind } from './receivers'
 
 // singleNetworkVariant returns the sole variant when an asset settles on exactly
 // one network and that network is already active — letting the caller skip the
@@ -50,6 +51,12 @@ export function useSendForm ({ ticker, onSent }: UseSendFormOptions) {
   const [subtract, setSubtract] = useState(false)
   const [destTag, setDestTag] = useState('')
   const [addrValid, setAddrValid] = useState<boolean | null>(null)
+  // addrReason says why a refused address cannot be paid, for a wallet that
+  // lists the receivers of an address; '' otherwise.
+  const [addrReason, setAddrReason] = useState('')
+  // transparentRecipient is set when a valid address of a receiver-lister
+  // wallet would be paid at a transparent receiver, making the payment public.
+  const [transparentRecipient, setTransparentRecipient] = useState(false)
   const [txFee, setTxFee] = useState(0)
   const [feeKnown, setFeeKnown] = useState(false)
   const [feeErr, setFeeErr] = useState('')
@@ -94,17 +101,37 @@ export function useSendForm ({ ticker, onSent }: UseSendFormOptions) {
   const runValidation = useCallback(async (addr: string) => {
     if (!variant) return
     const trimmed = addr.trim()
-    if (trimmed === '') { setAddrValid(null); return }
     const id = ++validateRef.current
+    setAddrReason(''); setTransparentRecipient(false)
+    if (trimmed === '') { setAddrValid(null); return }
     setAddrValid(null)
     const r = await postJSON('/api/validateaddress', { addr: trimmed, assetID: variant.assetID })
     if (id !== validateRef.current) return
-    setAddrValid(Boolean(r.ok))
+    const valid = Boolean(r.ok)
+    setAddrValid(valid)
+    if (!isReceiverLister(variant.assetID)) return
+    // The wallet's receivers tell where a valid address is paid and why a
+    // refused one is refused.
+    const rr = await fetchAddressReceivers(variant.assetID, trimmed)
+    if (id !== validateRef.current) return
+    if (valid) {
+      setTransparentRecipient(rr.receivers !== undefined && preferredKind(rr.receivers) === 'transparent')
+      return
+    }
+    if (rr.err) { setAddrReason(rr.err); return }
+    const tip = app.wallet(variant.assetID)?.syncStatus?.blocks ?? 0
+    setAddrReason(rr.receivers && addressExpired(rr.receivers, tip, Date.now() / 1000)
+      ? t('This address has expired. Ask the recipient for a new one.')
+      : t('This wallet cannot pay this address.'))
   }, [variant])
 
   // Live address validation, debounced.
   useEffect(() => {
     if (!variant) return
+    // Invalidate an in-flight validation: its answer belongs to an address
+    // that is no longer in the field.
+    validateRef.current++
+    setAddrReason(''); setTransparentRecipient(false)
     if (address.trim() === '') { setAddrValid(null); return }
     setAddrValid(null)
     const h = setTimeout(() => { runValidation(address) }, 350)
@@ -143,7 +170,8 @@ export function useSendForm ({ ticker, onSent }: UseSendFormOptions) {
   const selectVariant = useCallback((v: AssetVariant) => {
     setVariant(v)
     setAddress(''); setAmount(''); setSubtract(false); setDestTag('')
-    setAddrValid(null); setTxFee(0); setFeeKnown(false); setPW(''); setErr('')
+    setAddrValid(null); setAddrReason(''); setTransparentRecipient(false)
+    setTxFee(0); setFeeKnown(false); setPW(''); setErr('')
   }, [])
 
   const pickAsset = (chosen: TickerAsset) => {
@@ -254,7 +282,7 @@ export function useSendForm ({ ticker, onSent }: UseSendFormOptions) {
     // state
     ta, setTa, variant, setVariant,
     address, setAddress, amount, subtract, setSubtract, destTag,
-    addrValid, txFee, feeKnown, feeErr, estimating,
+    addrValid, addrReason, transparentRecipient, txFee, feeKnown, feeErr, estimating,
     pw, setPW, sending, err, setErr, netErr, setNetErr,
     // derived
     requirePW, cFactor, isToken, isWithdrawer, available, feeUI, value,

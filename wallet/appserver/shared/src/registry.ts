@@ -73,6 +73,11 @@ export interface SyncStatus {
   txs: number | undefined
 }
 
+// traitRestorer marks wallets that describe how to restore themselves in
+// other wallet software (/api/restorewalletinfo). Mirrors the asset.WalletTrait
+// bit in Go; test against WalletState.traits.
+export const traitRestorer = 1 << 8
+
 // traitWithdrawer marks wallets that subtract the network fee from the sent
 // amount (e.g. account-based chains). Mirrors the asset.WalletTrait bit in Go;
 // test against WalletState.traits.
@@ -92,6 +97,47 @@ export const traitMasternodeOwner = 1 << 23
 // transparent receivers. Mirrors the asset.WalletTrait bit in Go; test against
 // WalletState.traits.
 export const traitReceiverLister = 1 << 24
+
+// ReceiverKind mirrors asset.ReceiverKind.
+export type ReceiverKind = 'shielded' | 'transparent'
+
+// AddressReceiver mirrors asset.AddressReceiver: one receiver of an address,
+// encoded as an address a sender can pay on its own.
+export interface AddressReceiver {
+  kind: ReceiverKind
+  // pool is the display name of the receiver's pool, from the wallet.
+  pool: string
+  address: string
+  // preferred marks the receiver a payment from this wallet would go to.
+  preferred: boolean
+}
+
+// AddressReceivers mirrors asset.AddressReceivers, the answer of
+// /api/addressreceivers. The expiry is reported, not checked.
+export interface AddressReceivers {
+  receivers: AddressReceiver[]
+  expiryHeight?: number
+  // expiryTime is in Unix seconds.
+  expiryTime?: number
+}
+
+// WalletRestoration mirrors asset.WalletRestoration: how to restore a wallet
+// in one piece of external software.
+export interface WalletRestoration {
+  target: string
+  seed: string
+  seedName: string
+  instructions: string
+}
+
+// BalanceWarning mirrors asset.BalanceWarning: the balance a connected, synced
+// wallet reports can be missing funds. The code is the wallet package's and
+// keys the text shown; detail is the wallet's own English account of the
+// cause.
+export interface BalanceWarning {
+  code: string
+  detail: string
+}
 
 export interface WalletState {
   symbol: string
@@ -115,6 +161,9 @@ export interface WalletState {
   // minDeposit is the smallest first deposit that creates the account on the
   // ledger (the XRPL base reserve); absent for networks without one.
   minDeposit?: number
+  // balanceWarning is present while the wallet's balance can be missing
+  // funds. Changes arrive as a "balanceWarning" wallet note.
+  balanceWarning?: BalanceWarning
 }
 
 export interface NetworkInfo {
@@ -256,6 +305,13 @@ export interface TransactionNote extends BaseWalletNote {
 // token wallet emits when its trust-line state changes.
 export interface TrustlineNote extends BaseWalletNote {
   payload: TrustlineState
+}
+
+// BalanceWarningNote is the "balanceWarning" custom wallet note a
+// BalanceWarner wallet emits when its warning begins, changes or ends. A null
+// payload ends the warning.
+export interface BalanceWarningNote extends BaseWalletNote {
+  payload: BalanceWarning | null
 }
 
 export interface ActionRequiredNote extends BaseWalletNote {

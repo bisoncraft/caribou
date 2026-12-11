@@ -8,6 +8,7 @@ import { TickerAsset, AssetVariant, compareByFiatValue, networkAsset, networkID,
 import { TxType } from '@caribou/shared/tx'
 import { fetchSwaps } from '@caribou/shared/intents'
 import { useSendForm } from '@caribou/shared/useSendForm'
+import { transparentRecipientNote } from '@caribou/shared/receivers'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import { useNav } from '../nav'
 import { readClipboard } from '../bridge'
@@ -223,7 +224,10 @@ export default function Send ({ ticker, assetID }: SendProps) {
                 <button type='button' className='chip tile' onClick={paste}><PasteIcon />{t('Paste')}</button>
               </div>
             </div>
-            {f.addrValid === false && <div className='field-err'>{t('This is not a valid address for this network.')}</div>}
+            {f.addrValid === false && <div className='field-err'>{f.addrReason || t('This is not a valid address for this network.')}</div>}
+            {f.addrValid === true && f.transparentRecipient && (
+              <div className='callout caution strong mt12'><Icon name='info' /><span>{transparentRecipientNote()}</span></div>
+            )}
 
             {f.supportsDestTag && (
               <>
@@ -359,6 +363,9 @@ export default function Send ({ ticker, assetID }: SendProps) {
             <div className='review-amt'>{amountLabel}</div>
             {amountFiat && <div className='grey fs15 mt4'>{amountFiat}</div>}
           </div>
+          {f.transparentRecipient && (
+            <div className='callout caution strong mb12'><Icon name='info' /><span>{transparentRecipientNote()}</span></div>
+          )}
           <div className='list'>
             <div className='kv'><span>{t('To')}</span><span className='mono addr-full'>{f.address}</span></div>
             {f.supportsDestTag && f.destTag !== '' && <div className='kv'><span>{t('Destination tag')}</span><span className='mono'>{f.destTag}</span></div>}
