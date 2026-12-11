@@ -9,10 +9,11 @@ import { AssetVariant, networkAsset, networkID } from '@caribou/shared/assets'
 import { TxRowItem, variantForTx } from '@caribou/shared/tx'
 import { IntentsSwap, fetchIntentsAssets, fetchSwaps, relateTxToSwaps } from '@caribou/shared/intents'
 import { mergeSwaps, upsertSwap } from '@caribou/shared/activity'
+import { balanceWarningText } from '@caribou/shared/balancewarning'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import NetworkedTokenLogo from '@caribou/shared/components/NetworkedTokenLogo'
 import { useNav } from '../nav'
-import { NavHeader, Spinner } from './ui'
+import { Icon, NavHeader, Spinner } from './ui'
 import { AssetActions, syncProgress } from './Portfolio'
 import { TxRow, TxDetailSheet } from './TxRow'
 
@@ -179,13 +180,27 @@ export default function AssetScreen ({ ticker }: { ticker: string }) {
             )
           })}
 
+          {ta.variants.map(v => {
+            const bw = app.user?.assets[v.assetID]?.wallet?.balanceWarning
+            if (!bw) return null
+            return (
+              <div key={v.assetID} className='callout caution strong mt20'>
+                <Icon name='info' />
+                <div className='grow'>
+                  <div>{balanceWarningText(bw, v.ticker)}</div>
+                  {bw.detail && <div className='t2'>{bw.detail}</div>}
+                </div>
+              </div>
+            )
+          })}
+
           {hasUnavailable && (
             <>
               <h2 className='lbl sec'>{t('Balance')}</h2>
               <div className='list'>
                 <div className='kv'><span>{t('Available')}</span><span className='mono'>{Doc.formatConventionalValue(ta.avail, ta.precision)} {ta.ticker}</span></div>
                 {ta.locked > 0 && <div className='kv'><span>{t('Locked')}</span><span className='mono'>{Doc.formatConventionalValue(ta.locked, ta.precision)} {ta.ticker}</span></div>}
-                {ta.immature > 0 && <div className='kv'><span>{t('Immature')}</span><span className='mono'>{Doc.formatConventionalValue(ta.immature, ta.precision)} {ta.ticker}</span></div>}
+                {ta.immature > 0 && <div className='kv'><span>{t('Pending')}</span><span className='mono'>{Doc.formatConventionalValue(ta.immature, ta.precision)} {ta.ticker}</span></div>}
               </div>
             </>
           )}

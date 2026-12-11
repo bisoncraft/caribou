@@ -591,6 +591,32 @@ body.sidebar-collapsed .sidebar-label {
   filter: grayscale(40%);
 }
 
+// Larger tile for a long address (a Zcash unified address is about 200
+// characters), whose code has more modules than the standard tile resolves.
+.qr-tile.qr-tile-lg {
+  width: 224px;
+  height: 224px;
+}
+
+// Two-way choice between the forms of a deposit address in the Receive
+// modal: shielded and transparent.
+.receive-kind {
+  border-radius: 6px;
+  background-color: var(--form-input-bg);
+
+  > button.active {
+    background-color: var(--btn-select-or-hover-bg);
+  }
+}
+
+// A transaction's memo: the sender's own line breaks are kept, and a long
+// unbroken run wraps rather than widening the row.
+.tx-memo {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
 // Notice strip on the asset view, e.g. a token whose trust line is missing.
 .asset-notice {
   border: 1px solid var(--border-color);

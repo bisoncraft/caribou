@@ -4,7 +4,8 @@ import app from '@caribou/shared/application'
 import Doc from '@caribou/shared/doc'
 import { useFlash } from '@caribou/shared/hooks'
 import { WalletTransaction } from '@caribou/shared/registry'
-import { txTypeLabel, txAmountSign, txShowsAmount, txIsIncoming } from '@caribou/shared/tx'
+import { txTypeLabel, txAmountSign, txShowsAmount, txIsIncoming, txMemo, txFeeUnknown } from '@caribou/shared/tx'
+import { useRecipientLabel } from '@caribou/shared/receivers'
 import { explorerTxURL } from '@caribou/shared/coinexplorers'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import { SwapRelation, fetchSwaps, relateTxToSwaps, swapRelationLabel } from '@caribou/shared/intents'
@@ -40,6 +41,14 @@ export default function TxDetail ({ assetID, tx }: TxDetailParams) {
     })
     return () => { stale = true }
   }, [tx])
+
+  // For a receive in a wallet that lists receivers, the recipient is the
+  // receiver that was paid, not the deposit address handed out; it is named
+  // by its pool instead.
+  const incoming = txIsIncoming(tx.type)
+  const receivedAt = useRecipientLabel(assetID, tx.recipient, incoming)
+  const memo = txMemo(tx)
+  const feeUnknown = txFeeUnknown(tx)
 
   const close = () => app.setForm({ form: '', data: {} })
   const openSwap = () => {
@@ -104,12 +113,25 @@ export default function TxDetail ({ assetID, tx }: TxDetailParams) {
         <Row label={t('Network')}>{networkName}</Row>
         <Row label={t('Status')}>{status}</Row>
         <Row label={t('Network fee')}>
-          <span className="mono">{Doc.formatCoinValue(tx.fees, feeUI)} {feeTicker}</span>
-          {feeUsd && <div className="grey fs12">{feeUsd}</div>}
+          {feeUnknown
+            ? <span className="grey">{t('Unknown')}</span>
+            : (
+              <>
+                <span className="mono">{Doc.formatCoinValue(tx.fees, feeUI)} {feeTicker}</span>
+                {feeUsd && <div className="grey fs12">{feeUsd}</div>}
+              </>
+              )}
         </Row>
-        {tx.recipient && (
-          <Row label={t('Recipient')}>
-            <span className="mono fs12 break-all">{tx.recipient}</span>
+        {receivedAt
+          ? <Row label={t('Received at')}>{receivedAt}</Row>
+          : tx.recipient && (
+            <Row label={t('Recipient')}>
+              <span className="mono fs12 break-all">{tx.recipient}</span>
+            </Row>
+          )}
+        {memo && (
+          <Row label={t('Memo')}>
+            <span className="fs13 tx-memo">{memo}</span>
           </Row>
         )}
         <Row label={t('Date')}>{dateStr}</Row>

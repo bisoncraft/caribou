@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { postJSON } from '@caribou/shared/http'
 import app from '@caribou/shared/application'
-import { ApprovalStatus, TrustlineState } from '@caribou/shared/registry'
+import { ApprovalStatus, TrustlineState, traitReceiverLister } from '@caribou/shared/registry'
 import { makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import Receive from './Receive'
 
@@ -104,5 +104,37 @@ describe('mobile Receive trust-line gate', () => {
     expect(screen.queryByText('Establish trust line')).toBeNull()
     // A funded account carries no minimum-deposit note.
     expect(screen.queryByText(/first deposit must be at least/)).toBeNull()
+  })
+})
+
+describe('mobile Receive address forms', () => {
+  const zecID = 133
+  const ua = 'u1' + 'q'.repeat(200)
+  const tAddr = 't1transparentreceiver'
+
+  it('switches the shown address between the unified address and its transparent receiver', async () => {
+    app.user = makeUser([makeAsset(zecID, 'ZEC', { name: 'Zcash', wallet: makeWallet(zecID, { traits: traitReceiverLister }) })])
+    app.prepareTickerAssets()
+    vi.mocked(postJSON).mockImplementation(async (path: string) => {
+      switch (path) {
+        case '/api/depositaddress': return { ok: true, address: ua }
+        case '/api/addressreceivers':
+          return {
+            ok: true,
+            receivers: [
+              { kind: 'shielded', pool: 'Ironwood', address: 'u1orchard', preferred: true },
+              { kind: 'transparent', pool: 'Transparent', address: tAddr, preferred: false }
+            ]
+          }
+      }
+      return { ok: false }
+    })
+    render(<Receive ticker='ZEC' />)
+
+    await screen.findByRole('radio', { name: 'Shielded' })
+    expect(screen.getByText(ua)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('radio', { name: 'Transparent' }))
+    expect(screen.getByText(tAddr)).toBeInTheDocument()
+    expect(screen.queryByText(ua)).toBeNull()
   })
 })

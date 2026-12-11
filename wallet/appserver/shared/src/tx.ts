@@ -89,6 +89,18 @@ export function txIsIncoming (txType: number): boolean {
   return incomingTypes.has(txType)
 }
 
+// txMemo is the text memo a wallet recorded for the transaction (a Zcash
+// shielded output's memo), '' when there is none.
+export function txMemo (tx: WalletTransaction): string {
+  return tx.additionalData?.memo ?? ''
+}
+
+// txFeeUnknown reports whether the wallet could not tell the transaction's
+// fee, in which case tx.fees is 0 and is not the fee paid.
+export function txFeeUnknown (tx: WalletTransaction): boolean {
+  return tx.additionalData?.feeUnknown === 'true'
+}
+
 // txShowsAmount reports whether a transfer amount is meaningful for the type.
 export function txShowsAmount (txType: number): boolean {
   return !noAmountTypes.has(txType)

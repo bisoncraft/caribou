@@ -12,6 +12,7 @@ import Spinner from './Spinner'
 import TxRow from './TxRow'
 import { TxRowItem, variantForTx } from '@caribou/shared/tx'
 import { IntentsSwap, fetchIntentsAssets, fetchSwaps, relateTxToSwaps } from '@caribou/shared/intents'
+import { balanceWarningText } from '@caribou/shared/balancewarning'
 
 interface AssetParams {
   ticker: string
@@ -154,7 +155,7 @@ export default function Asset ({ ticker }: AssetParams) {
           if (n.payload.route === 'transaction') {
             redraw()
             fetchTxnsRef.current?.()
-          } else if (n.payload.route === 'trustline') {
+          } else if (n.payload.route === 'trustline' || n.payload.route === 'balanceWarning') {
             redraw()
           }
           break
@@ -310,6 +311,17 @@ export default function Asset ({ ticker }: AssetParams) {
           )
         })}
 
+        {ta.variants.map(v => {
+          const bw = app.user?.assets[v.assetID]?.wallet?.balanceWarning
+          if (!bw) return null
+          return (
+            <div key={v.assetID} className="asset-notice fs13 px-3 py-2 mb-3">
+              <div>{balanceWarningText(bw, v.ticker)}</div>
+              {bw.detail && <div className="grey fs12 mt-1">{bw.detail}</div>}
+            </div>
+          )
+        })}
+
         {hasUnavailable && (
           <div className="network-section">
             <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('BALANCE')}</div>
@@ -325,7 +337,7 @@ export default function Asset ({ ticker }: AssetParams) {
               )}
               {ta.immature > 0 && (
                 <div className="network-stat d-flex justify-content-between align-items-center fs14 border-bottom">
-                  <span className="grey fs13">{t('Immature')}</span>
+                  <span className="grey fs13">{t('Pending')}</span>
                   <span className="mono">{Doc.formatConventionalValue(ta.immature, ta.precision)} {ta.ticker}</span>
                 </div>
               )}

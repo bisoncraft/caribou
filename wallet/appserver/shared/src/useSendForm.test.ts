@@ -3,7 +3,8 @@ import { act, renderHook } from '@testing-library/react'
 import { ChangeEvent } from 'react'
 import app from './application'
 import { postJSON } from './http'
-import { makeAsset, makeUnitInfo, makeUser, makeWallet, resetApp } from './testUtils'
+import { makeAsset, makeSyncStatus, makeUnitInfo, makeUser, makeWallet, resetApp } from './testUtils'
+import { traitReceiverLister } from './registry'
 import { useSendForm } from './useSendForm'
 
 vi.mock('./http', () => ({ postJSON: vi.fn() }))
@@ -62,5 +63,88 @@ describe('useSendForm submit', () => {
 
     await act(async () => { release({ ok: true }) })
     expect(onSent).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('useSendForm address receivers', () => {
+  const zecID = 133
+
+  beforeEach(() => {
+    app.user = makeUser([
+      makeAsset(zecID, 'zec', {
+        unitInfo: makeUnitInfo('ZEC'),
+        wallet: makeWallet(zecID, {
+          traits: traitReceiverLister,
+          syncStatus: makeSyncStatus({ blocks: 200 }),
+          balance: { available: 5e7, immature: 0, locked: 0, stamp: '', other: {} }
+        })
+      })
+    ])
+    app.prepareTickerAssets()
+  })
+
+  async function enterAddress (result: { current: ReturnType<typeof useSendForm> }, addr: string) {
+    act(() => result.current.setAddress(addr))
+    await act(async () => { vi.advanceTimersByTime(350) })
+  }
+
+  it('shows the wallet reason for a refused address', async () => {
+    vi.mocked(postJSON).mockImplementation(async (path: string) => {
+      switch (path) {
+        case '/api/validateaddress': return { ok: false }
+        case '/api/addressreceivers': return { ok: false, msg: 'not an address this wallet pays: a TEX address' }
+      }
+      return { ok: false }
+    })
+    const { result } = renderHook(() => useSendForm({ ticker: 'ZEC', onSent: vi.fn() }))
+    await enterAddress(result, 'tex1abc')
+    expect(result.current.addrValid).toBe(false)
+    expect(result.current.addrReason).toBe('Not an address this wallet pays: a TEX address')
+    expect(result.current.transparentRecipient).toBe(false)
+  })
+
+  it('says an address with receivers past its expiry has expired', async () => {
+    vi.mocked(postJSON).mockImplementation(async (path: string) => {
+      switch (path) {
+        case '/api/validateaddress': return { ok: false }
+        case '/api/addressreceivers':
+          return { ok: true, receivers: [{ kind: 'shielded', pool: 'Ironwood', address: 'u1o', preferred: true }], expiryHeight: 150 }
+      }
+      return { ok: false }
+    })
+    const { result } = renderHook(() => useSendForm({ ticker: 'ZEC', onSent: vi.fn() }))
+    await enterAddress(result, 'u1expiring')
+    expect(result.current.addrReason).toBe('This address has expired. Ask the recipient for a new one.')
+  })
+
+  it('flags a valid address paid at a transparent receiver, and clears the flag when the address changes', async () => {
+    vi.mocked(postJSON).mockImplementation(async (path: string, body: any) => {
+      switch (path) {
+        case '/api/validateaddress': return { ok: true }
+        case '/api/addressreceivers':
+          return body.addr === 't1abc'
+            ? { ok: true, receivers: [{ kind: 'transparent', pool: 'Transparent', address: 't1abc', preferred: true }] }
+            : { ok: true, receivers: [{ kind: 'shielded', pool: 'Ironwood', address: 'u1o', preferred: true }] }
+      }
+      return { ok: false }
+    })
+    const { result } = renderHook(() => useSendForm({ ticker: 'ZEC', onSent: vi.fn() }))
+    await enterAddress(result, 't1abc')
+    expect(result.current.addrValid).toBe(true)
+    expect(result.current.transparentRecipient).toBe(true)
+    expect(result.current.addrReason).toBe('')
+
+    await enterAddress(result, 'u1shielded')
+    expect(result.current.transparentRecipient).toBe(false)
+  })
+
+  it('does not ask a wallet that does not list receivers', async () => {
+    app.user!.assets[zecID].wallet.traits = 0
+    vi.mocked(postJSON).mockResolvedValue({ ok: false })
+    const { result } = renderHook(() => useSendForm({ ticker: 'ZEC', onSent: vi.fn() }))
+    await enterAddress(result, 'whatever')
+    expect(result.current.addrValid).toBe(false)
+    expect(result.current.addrReason).toBe('')
+    expect(vi.mocked(postJSON).mock.calls.some(([path]) => path === '/api/addressreceivers')).toBe(false)
   })
 })

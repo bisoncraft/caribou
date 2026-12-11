@@ -35,7 +35,7 @@ function StatusDot ({ asset }: { asset: TickerAsset }) {
 
 export default function AssetRow ({ asset, fiatRate, portfolioPct }: AssetRowProps) {
   // BALANCE shows the total the VALUE column prices, so the two agree; the
-  // part that is not spendable (a network reserve, an immature coinbase) is
+  // part that is not spendable (a network reserve, funds still confirming) is
   // broken out beneath it rather than silently subtracted.
   const usdValue = asset.total * fiatRate
   const totalFmt = Doc.formatConventionalValue(asset.total, asset.precision)
@@ -69,7 +69,7 @@ export default function AssetRow ({ asset, fiatRate, portfolioPct }: AssetRowPro
           <div className="grey fs11 mono">{tvar('{{ amount }} locked', { amount: lockedFmt })}</div>
         )}
         {immatureFmt && (
-          <div className="grey fs11 mono">{tvar('{{ amount }} immature', { amount: immatureFmt })}</div>
+          <div className="grey fs11 mono">{tvar('{{ amount }} pending', { amount: immatureFmt })}</div>
         )}
       </td>
       <td className="asset-row-num">

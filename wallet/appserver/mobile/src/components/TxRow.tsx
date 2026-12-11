@@ -5,8 +5,9 @@ import Doc from '@caribou/shared/doc'
 import { useFlash } from '@caribou/shared/hooks'
 import { WalletTransaction } from '@caribou/shared/registry'
 import {
-  TxRowItem, txTitle, txIcon, txStatus, txIsIncoming, txShowsAmount, txAmountSign
+  TxRowItem, txTitle, txIcon, txStatus, txIsIncoming, txShowsAmount, txAmountSign, txMemo, txFeeUnknown
 } from '@caribou/shared/tx'
+import { useRecipientLabel } from '@caribou/shared/receivers'
 import { explorerTxURL } from '@caribou/shared/coinexplorers'
 import {
   IntentsSwap, SwapRelation, StateSuccess, StateRefunded, StateExpired, StateDepositFailed,
@@ -207,9 +208,14 @@ export function TxDetailSheet ({ assetID, tx, onClose }: { assetID: number, tx: 
   const rate = app.idRate(assetID) ?? 0
   const feeRate = app.idRate(feeAssetID) ?? 0
   const shows = txShowsAmount(tx.type) && !tx.rejected
+  const memo = txMemo(tx)
+  const feeUnknown = txFeeUnknown(tx)
   // An incoming transaction pays no fee from this wallet, and its recipient
   // is this wallet's own address, so neither row applies.
   const incoming = txIsIncoming(tx.type)
+  // A wallet that lists receivers names the pool a receive paid (shielded or
+  // transparent), which tells whether the payment was private.
+  const receivedAt = useRecipientLabel(assetID, tx.recipient, incoming)
   const amountUsd = rate > 0 ? Doc.usdString(tx.amount, ui.conventional.conversionFactor, rate) : ''
   const feeUsd = feeRate > 0 ? Doc.usdString(tx.fees, feeUI.conventional.conversionFactor, feeRate) : ''
   const explorer = explorerTxURL(assetID, tx.id)
@@ -268,16 +274,27 @@ export function TxDetailSheet ({ assetID, tx, onClose }: { assetID: number, tx: 
         {(tx.fees > 0 || !incoming) && (
           <div className='kv'>
             <span>{t('Network fee')}</span>
-            <span className='mono'>
-              {Doc.formatCoinValue(tx.fees, feeUI)} {feeUI.conventional.unit}
-              {feeUsd && <><br /><span className='grey'>{feeUsd}</span></>}
-            </span>
+            {feeUnknown
+              ? <span className='grey'>{t('Unknown')}</span>
+              : (
+                <span className='mono'>
+                  {Doc.formatCoinValue(tx.fees, feeUI)} {feeUI.conventional.unit}
+                  {feeUsd && <><br /><span className='grey'>{feeUsd}</span></>}
+                </span>
+                )}
           </div>
         )}
+        {receivedAt && <div className='kv'><span>{t('Received at')}</span><span>{receivedAt}</span></div>}
         {tx.recipient && !incoming && (
           <div className='kv stack'>
             <span>{t('Recipient')}</span>
             <span className='mono fs14 break-all'>{tx.recipient}</span>
+          </div>
+        )}
+        {memo && (
+          <div className='kv stack'>
+            <span>{t('Memo')}</span>
+            <span className='tx-memo'>{memo}</span>
           </div>
         )}
         {swapRelation && (

@@ -538,6 +538,54 @@ body[data-theme="light"] .mark {
   line-height: 1.5;
   word-break: break-all;
   min-height: 27px;
+
+  // A long address (a Zcash unified address is about 200 characters) at the
+  // standard size would run to ten lines.
+  &.long {
+    font-size: 14px;
+  }
+}
+
+// A transaction's memo: the sender's own line breaks are kept, and a long
+// unbroken run wraps rather than widening the row.
+.tx-memo {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+// Two-way choice between the forms of a deposit address: shielded and
+// transparent.
+.recv-kind {
+  display: flex;
+  width: 100%;
+  max-width: 320px;
+  margin-top: 20px;
+  padding: 3px;
+  border-radius: 12px;
+  background: var(--surface);
+
+  > button {
+    flex: 1;
+    height: 34px;
+    border-radius: 9px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-grey);
+
+    &.active {
+      background: var(--tile);
+      color: var(--text-color);
+    }
+  }
+}
+
+.recv-kind-note {
+  max-width: 320px;
+  margin-top: 8px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-grey);
 }
 
 .gate {

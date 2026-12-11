@@ -6,12 +6,17 @@ import { postJSON } from '@caribou/shared/http'
 import { useFlash } from '@caribou/shared/hooks'
 import { TickerAsset, AssetVariant, compareByFiatValue, networkAsset, isVariantActive } from '@caribou/shared/assets'
 import { trustlineGate, minDepositNote, networkTickerAsset, useReceiveUpdates } from '@caribou/shared/trustline'
+import { useReceiveOptions, receiveOptionLabel, receiveOptionNote } from '@caribou/shared/receivers'
+import { ReceiverKind } from '@caribou/shared/registry'
 import QRCode from '@caribou/shared/components/QRCode'
 import { useNav } from '../nav'
 import { canShareText, copyText, shareText } from '../bridge'
 import { Icon, NavHeader, ShareIcon, Spinner, Toast } from './ui'
 import { AssetChip, AssetList, NetworkList, PickerSheet } from './Pickers'
 import TrustlineGate from './TrustlineGate'
+
+// longAddress is the length above which the address is set in smaller type.
+const longAddress = 100
 
 interface ReceiveProps {
   ticker?: string
@@ -54,6 +59,13 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
   // Wallet state lives on app.user and changes under the view (trust-line
   // notes, balances); re-render when the selected variant's does.
   useReceiveUpdates(variant)
+  // The forms of the deposit address to choose between (a unified address
+  // and its transparent receiver), empty for a wallet that offers no choice.
+  const options = useReceiveOptions(variant?.assetID ?? null, address)
+  const [kind, setKind] = useState<ReceiverKind>('shielded')
+  useEffect(() => { setKind('shielded') }, [address])
+  // shown is the address displayed, copied, shared and encoded in the QR code.
+  const shown = options.find(o => o.kind === kind)?.address ?? address
 
   const fetchAddress = async (v: AssetVariant) => {
     const id = ++reqRef.current
@@ -105,13 +117,13 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
   }
 
   const copy = async () => {
-    if (address && await copyText(address)) flashCopied()
+    if (shown && await copyText(shown)) flashCopied()
   }
 
   // A share backend that rejects falls back to copying, so the button never
   // silently does nothing.
   const share = async () => {
-    if (address && await shareText(address) === 'failed') copy()
+    if (shown && await shareText(shown) === 'failed') copy()
   }
 
   const receivable = (app.tickerList ?? []).filter(item => activeVariants(item).length > 0).sort(compareByFiatValue)
@@ -164,15 +176,32 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
       body = (
         <div className='body recv'>
           {header}
+          {options.length > 0 && (
+            <div className='recv-kind' role='radiogroup' aria-label={t('Address type')}>
+              {options.map(o => (
+                <button
+                  key={o.kind}
+                  type='button'
+                  role='radio'
+                  aria-checked={o.kind === kind}
+                  className={o.kind === kind ? 'active' : ''}
+                  onClick={() => setKind(o.kind)}
+                >
+                  {receiveOptionLabel(o.kind)}
+                </button>
+              ))}
+            </div>
+          )}
           <div className='qr-tile'>
-            {address
-              ? <QRCode data={address} size={200} />
+            {shown
+              ? <QRCode data={shown} size={200} />
               : err
                 ? <button type='button' className='qr-retry' onClick={() => fetchAddress(variant)}><Icon name='arrowright' />{t('Retry')}</button>
                 : <Spinner large />}
           </div>
           <div className='lbl mt24'>{tvar('Your {{ name }} address', { name: ta.name })}</div>
-          <p className='recv-addr mono'>{loading ? t('Loading...') : address}</p>
+          <p className={`recv-addr mono${shown.length > longAddress ? ' long' : ''}`}>{loading ? t('Loading...') : shown}</p>
+          {options.length > 0 && <div className='recv-kind-note'>{receiveOptionNote(kind, ta.name)}</div>}
           {err && <div className='err-box mt12'>{err}</div>}
           <div className='btn-row mt24'>
             <button className='btn' type='button' onClick={copy} disabled={!address}>
