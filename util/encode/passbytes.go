@@ -49,9 +49,13 @@ func (pb *PassBytes) UnmarshalJSON(rawBytes []byte) error {
 	return nil
 }
 
-// Clear zeroes the slice.
-func (pb PassBytes) Clear() {
-	ClearBytes(pb)
+// Clear zeroes the slice. It has a pointer receiver so that a deferred Clear
+// zeroes what pb holds when it runs, not what it held at the defer statement:
+// a form decoded after "defer form.Pass.Clear()" is zeroed with it.
+func (pb *PassBytes) Clear() {
+	if pb != nil {
+		ClearBytes(*pb)
+	}
 }
 
 func isUTF8Encoded(data []byte) bool {

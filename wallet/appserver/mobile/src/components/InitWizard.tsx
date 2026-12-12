@@ -1,6 +1,7 @@
 import { useMemo, useState, FormEvent } from 'react'
 import t, { tvar } from '@caribou/shared/intl'
 import { postJSON } from '@caribou/shared/http'
+import { passwordTooShort, passwordMinLengthArgs } from '@caribou/shared/password'
 import { normalizeSeed, seedWordCount } from '@caribou/shared/seed'
 import LocaleSelector from './LocaleSelector'
 import { CheckRow, Icon, PasswordField, Segments } from './ui'
@@ -134,7 +135,8 @@ function PasswordForm ({ seed, restoring, onRegistered, goBack }: PasswordFormPr
 
   const matches = pw !== '' && pw === pw2
   const mismatch = pw2 !== '' && !pw.startsWith(pw2) && pw !== pw2
-  const canSubmit = pw.trim() !== '' && matches && !submitting
+  const tooShort = pw !== '' && passwordTooShort(pw)
+  const canSubmit = pw.trim() !== '' && !tooShort && matches && !submitting
 
   return (
     <form className='frame' onSubmit={onSubmit}>
@@ -152,6 +154,7 @@ function PasswordForm ({ seed, restoring, onRegistered, goBack }: PasswordFormPr
           disabled={submitting}
           autoFocus
         />
+        {tooShort && <div className='field-err'>{tvar('password_min_length', passwordMinLengthArgs)}</div>}
         <label className='flbl mt16' htmlFor='pw2'>{t('Confirm password')}</label>
         <PasswordField
           id='pw2'

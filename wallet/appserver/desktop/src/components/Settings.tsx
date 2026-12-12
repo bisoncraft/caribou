@@ -1,11 +1,12 @@
 import { useState, FormEvent, ReactNode } from 'react'
-import t from '@caribou/shared/intl'
+import t, { tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import PasswordInput from './PasswordInput'
 import Spinner from './Spinner'
 import Toggle from './Toggle'
 import LocaleSelector from './LocaleSelector'
 import { postJSON } from '@caribou/shared/http'
+import { passwordTooShort, passwordMinLengthArgs } from '@caribou/shared/password'
 import { useFlash } from '@caribou/shared/hooks'
 import { Theme, themes, storedTheme, setTheme } from '@caribou/shared/theme'
 
@@ -149,7 +150,8 @@ function PasswordRow () {
     setOpen(!open)
   }
 
-  const canSubmit = !submitting && currentPW !== '' && newPW !== '' && confirmPW !== ''
+  const tooShort = newPW !== '' && passwordTooShort(newPW)
+  const canSubmit = !submitting && currentPW !== '' && newPW !== '' && !tooShort && confirmPW !== ''
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault()
@@ -190,6 +192,7 @@ function PasswordRow () {
             placeholder={t('new password')}
             disabled={submitting}
           />
+          {tooShort && <div className="errcolor fs13 pt-1">{tvar('password_min_length', passwordMinLengthArgs)}</div>}
         </div>
         <div className="mb-2">
           <PasswordInput

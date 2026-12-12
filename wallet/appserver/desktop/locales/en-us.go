@@ -103,6 +103,7 @@ var EnUS = map[string]*intl.Translation{
 	"new password":                {T: "new password"},
 	"new password again":          {T: "new password again"},
 	"Passwords do not match.":     {T: "Passwords do not match."},
+	"password_min_length":         {T: "At least {{ n }} characters."},
 	"Failed to change password.":  {T: "Failed to change password."},
 	"Change password":             {T: "Change password"},
 	"Password changed.":           {T: "Password changed."},

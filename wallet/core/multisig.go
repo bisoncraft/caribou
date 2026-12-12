@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/bisoncraft/caribou/util/encode"
 	"github.com/bisoncraft/caribou/util/keygen"
 	"github.com/bisoncraft/caribou/wallet/asset"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
@@ -148,10 +149,13 @@ func deriveMultisigKey(multisigXPriv *hdkeychain.ExtendedKey, assetID, multisigI
 	if err != nil {
 		return nil, fmt.Errorf("GenDeepChild error: %w", err)
 	}
+	defer extKey.Zero()
 	privB, err := extKey.SerializedPrivKey()
 	if err != nil {
 		return nil, fmt.Errorf("SerializedPrivKey error: %w", err)
 	}
+	defer encode.ClearBytes(privB)
+	// PrivKeyFromBytes copies privB, so the key outlives the zeroing.
 	priv := secp256k1.PrivKeyFromBytes(privB)
 	return priv, nil
 }

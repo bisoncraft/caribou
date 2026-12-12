@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bisoncraft/caribou/util"
 	"github.com/bisoncraft/caribou/util/config"
@@ -1998,9 +1999,8 @@ func (c *Core) WalletSettings(assetID uint32) (map[string]string, error) {
 // ChangeAppPass updates the application password to the provided new password
 // after validating the current password.
 func (c *Core) ChangeAppPass(appPW, newAppPW []byte) error {
-	// Validate current password.
-	if len(newAppPW) == 0 {
-		return fmt.Errorf("application password cannot be empty")
+	if err := checkNewAppPassword(newAppPW); err != nil {
+		return err
 	}
 	creds := c.creds()
 	if creds == nil {
@@ -2018,6 +2018,33 @@ func (c *Core) ChangeAppPass(appPW, newAppPW []byte) error {
 	}
 
 	return c.changeAppPass(newAppPW, innerKey, creds)
+}
+
+// MinAppPasswordLength is the fewest characters a new app password can have.
+// A shorter password set before this limit still works.
+const MinAppPasswordLength = 8
+
+// checkNewAppPassword returns an error if pw is too short to be set as the app
+// password.
+func checkNewAppPassword(pw []byte) error {
+	if n := utf8.RuneCount(pw); n < MinAppPasswordLength {
+		return fmt.Errorf("the app password must have at least %d characters, not %d", MinAppPasswordLength, n)
+	}
+	return nil
+}
+
+// requirePassword checks the app password for an action that moves funds and
+// returns the key it unlocks. An empty password is refused: no caller is
+// allowed to skip the check because a wallet happens to be unlocked.
+func (c *Core) requirePassword(pw []byte) (encrypt.Crypter, error) {
+	if len(pw) == 0 {
+		return nil, errors.New("the app password is required")
+	}
+	crypter, err := c.encryptionKey(pw)
+	if err != nil {
+		return nil, fmt.Errorf("password error: %w", err)
+	}
+	return crypter, nil
 }
 
 // changeAppPass is a shared method to reset or change user password.
@@ -2053,8 +2080,8 @@ func (c *Core) ResetAppPass(newPass []byte, seedStr string) (err error) {
 		return fmt.Errorf("cannot reset password before client is initialized")
 	}
 
-	if len(newPass) == 0 {
-		return fmt.Errorf("application password cannot be empty")
+	if err := checkNewAppPassword(newPass); err != nil {
+		return err
 	}
 
 	seed, _, err := decodeSeedString(seedStr)
@@ -2589,6 +2616,7 @@ func (c *Core) ExportSeed(pw []byte) (seedStr string, err error) {
 	if err != nil {
 		return "", fmt.Errorf("app seed decryption error: %w", err)
 	}
+	defer encode.ClearBytes(seed)
 
 	seedStr, err = mnemonic.GenerateMnemonic(seed, creds.Birthday)
 	if err != nil {
@@ -2606,12 +2634,14 @@ func decodeSeedString(seedStr string) (seed []byte, bday time.Time, err error) {
 // credentials are not stored to the database. A restoration seed can be
 // provided, otherwise should be nil.
 func (c *Core) generateCredentials(pw []byte, optionalSeed *string) (encrypt.Crypter, *db.PrimaryCredentials, string, error) {
-	if len(pw) == 0 {
-		return nil, nil, "", fmt.Errorf("empty password not allowed")
+	if err := checkNewAppPassword(pw); err != nil {
+		return nil, nil, "", err
 	}
 
 	var seed []byte
-	defer encode.ClearBytes(seed)
+	// A closure, so it zeroes the seed assigned below rather than the nil
+	// slice seed holds here.
+	defer func() { encode.ClearBytes(seed) }()
 	var bday time.Time
 	var mnemonicSeed string
 	if optionalSeed == nil {
@@ -3370,18 +3400,11 @@ func (c *Core) validateSendFeeRate(w *xcWallet, address string, value, feeRate u
 // destTag, when non-nil, is an XRPL-style destination tag to include with the
 // send. It is a pointer because 0 is a valid tag, distinct from "no tag."
 func (c *Core) Send(pw []byte, assetID uint32, value uint64, address string, subtract bool, feeRate uint64, destTag *uint32) (asset.Coin, error) {
-	var crypter encrypt.Crypter
-	// Empty password can be provided if wallet is already unlocked. Webserver
-	// and RPCServer should not allow empty password, but this is used for
-	// bots.
-	if len(pw) > 0 {
-		var err error
-		crypter, err = c.encryptionKey(pw)
-		if err != nil {
-			return nil, fmt.Errorf("trade password error: %w", err)
-		}
-		defer crypter.Close()
+	crypter, err := c.requirePassword(pw)
+	if err != nil {
+		return nil, err
 	}
+	defer crypter.Close()
 
 	if value == 0 {
 		return nil, fmt.Errorf("cannot send/withdraw zero %s", unbip(assetID))
@@ -3390,7 +3413,7 @@ func (c *Core) Send(pw []byte, assetID uint32, value uint64, address string, sub
 	if !found {
 		return nil, newError(missingWalletErr, "no wallet found for %s", unbip(assetID))
 	}
-	err := c.connectAndUnlock(crypter, wallet)
+	err = c.connectAndUnlock(crypter, wallet)
 	if err != nil {
 		return nil, err
 	}
@@ -4158,19 +4181,15 @@ func (c *Core) tipChange(assetID uint32, tip uint64) {
 
 // EstablishTrustline submits the opt-in transaction that lets a token
 // wallet's account receive its token, for tokens that need one
-// (asset.TrustlineEstablisher). It commits native funds, so it is gated like
-// Send: pw may be empty when the wallet is already unlocked. The returned ID
-// is empty when the line already exists.
+// (asset.TrustlineEstablisher). It commits native funds, so like Send it
+// needs the app password. The returned ID is empty when the line already
+// exists.
 func (c *Core) EstablishTrustline(pw []byte, assetID uint32) (string, error) {
-	var crypter encrypt.Crypter
-	if len(pw) > 0 {
-		var err error
-		crypter, err = c.encryptionKey(pw)
-		if err != nil {
-			return "", fmt.Errorf("password error: %w", err)
-		}
-		defer crypter.Close()
+	crypter, err := c.requirePassword(pw)
+	if err != nil {
+		return "", err
 	}
+	defer crypter.Close()
 	wallet, found := c.wallet(assetID)
 	if !found {
 		return "", newError(missingWalletErr, "no wallet found for %s", unbip(assetID))

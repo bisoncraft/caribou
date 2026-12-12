@@ -75,7 +75,7 @@ var (
 		MaxFeeRate: 20,
 		SwapConf:   1,
 	}
-	tPW         = []byte("dexpw")
+	tPW         = []byte("dexpw-test")
 	wPW         = []byte("walletpw")
 	errTest     = fmt.Errorf("test error")
 	tLogger     = util.StdOutLogger("TCORE", util.LevelInfo)
@@ -1284,7 +1284,7 @@ func TestChangeAppPass(t *testing.T) {
 	rig.core.reCrypter = func([]byte, []byte) (encrypt.Crypter, error) { return rig.crypter, smartCrypter.recryptErr }
 
 	tCore := rig.core
-	newTPW := []byte("apppass")
+	newTPW := []byte("apppass-new")
 
 	// App Password error
 	rig.crypter.(*tCrypterSmart).recryptErr = errTest

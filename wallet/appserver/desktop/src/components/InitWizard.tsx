@@ -1,9 +1,10 @@
 import { useState, FormEvent } from 'react'
-import t from '@caribou/shared/intl'
+import t, { tvar } from '@caribou/shared/intl'
 import PasswordInput from './PasswordInput'
 import LocaleSelector from './LocaleSelector'
 import Spinner from './Spinner'
 import { postJSON } from '@caribou/shared/http'
+import { passwordTooShort, passwordMinLengthArgs } from '@caribou/shared/password'
 import { normalizeSeed, seedWordCount } from '@caribou/shared/seed'
 
 /*
@@ -74,7 +75,8 @@ const PasswordForm = ({ setRegistered, setUsingSeed, setSeed, seed }: PasswordFo
     submitPW()
   }
 
-  const canSubmit = pw.trim() !== '' && pw === pw2 && !submitting
+  const tooShort = pw !== '' && passwordTooShort(pw)
+  const canSubmit = pw.trim() !== '' && !tooShort && pw === pw2 && !submitting
 
   return (
     <form className="modal form-width-300" onSubmit={onSubmit}>
@@ -87,6 +89,7 @@ const PasswordForm = ({ setRegistered, setUsingSeed, setSeed, seed }: PasswordFo
             disabled={submitting}
             autoFocus
           />
+          {tooShort && <div className="errcolor fs13 pt-1">{tvar('password_min_length', passwordMinLengthArgs)}</div>}
         </div>
         <div>
           <PasswordInput

@@ -31,7 +31,6 @@ import (
 	"time"
 
 	"github.com/bisoncraft/caribou/util"
-	"github.com/bisoncraft/caribou/util/encrypt"
 	"github.com/bisoncraft/caribou/wallet/asset"
 	"github.com/bisoncraft/caribou/wallet/db"
 	"github.com/bisoncraft/caribou/wallet/intents"
@@ -1495,15 +1494,11 @@ func (c *Core) IntentsExecute(pw []byte, originAssetID, destAssetID uint32, atom
 	} else if minAtomsOut == 0 {
 		return nil, fmt.Errorf("no previewed minimum output supplied")
 	}
-	var crypter encrypt.Crypter
-	if len(pw) > 0 {
-		var err error
-		crypter, err = c.encryptionKey(pw)
-		if err != nil {
-			return nil, fmt.Errorf("password error: %w", err)
-		}
-		defer crypter.Close()
+	crypter, err := c.requirePassword(pw)
+	if err != nil {
+		return nil, err
 	}
+	defer crypter.Close()
 
 	ctx := c.ctx
 	origin, dest, originWallet, destWallet, err := c.intentsPair(ctx, eng, originAssetID, destAssetID)

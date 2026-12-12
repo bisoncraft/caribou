@@ -33,7 +33,10 @@ type Crypter interface {
 
 const (
 	// defaultTime is the default time parameter for argon2id key derivation.
-	defaultTime = 1
+	// With defaultMem it is the second recommended option of RFC 9106. A
+	// Crypter made with an earlier, lower default still deserializes with the
+	// parameters it was made with.
+	defaultTime = 3
 	// defaultMem is the default memory parameter for argon2id key derivation.
 	defaultMem = 64 * 1024
 	// KeySize is the size of the encryption key.
@@ -45,8 +48,10 @@ const (
 	// out-of-range parameters from a corrupt record would otherwise hang the app
 	// (time) or attempt an oversized allocation (memory). newArgonPolyCrypter is
 	// the only writer and always uses the defaults above, so these only need
-	// enough slack to tolerate a future increase of those defaults.
-	maxTime = 4 * defaultTime
+	// enough slack to tolerate a future increase of those defaults. maxTime is
+	// a fixed number rather than a multiple of defaultTime, so raising the
+	// default doesn't also raise the cost of a corrupt record.
+	maxTime = 6
 	maxMem  = 2 * defaultMem // 128 MiB, in KiB
 )
 

@@ -2,6 +2,7 @@ import { useState, useEffect, FormEvent, ReactNode } from 'react'
 import t, { tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { getJSON, postJSON } from '@caribou/shared/http'
+import { passwordTooShort, passwordMinLengthArgs } from '@caribou/shared/password'
 import { useFlash } from '@caribou/shared/hooks'
 import { Theme, themes, storedTheme, setTheme } from '@caribou/shared/theme'
 import LegalText from '@caribou/shared/components/LegalText'
@@ -272,7 +273,8 @@ function ChangePasswordSheet ({ onClose, onChanged }: { onClose: () => void, onC
   const [submitting, setSubmitting] = useState(false)
 
   const mismatch = confirm !== '' && next !== confirm
-  const canSubmit = !submitting && cur !== '' && next !== '' && next === confirm
+  const tooShort = next !== '' && passwordTooShort(next)
+  const canSubmit = !submitting && cur !== '' && next !== '' && !tooShort && next === confirm
 
   const submit = async (e?: FormEvent) => {
     e?.preventDefault()
@@ -302,7 +304,8 @@ function ChangePasswordSheet ({ onClose, onChanged }: { onClose: () => void, onC
         <label className='flbl'>{t('Current password')}</label>
         <PasswordField value={cur} onChange={setCur} label={t('Current password')} disabled={submitting} autoFocus />
         <label className='flbl mt16'>{t('New password')}</label>
-        <PasswordField value={next} onChange={setNext} label={t('New password')} autoComplete='new-password' disabled={submitting} />
+        <PasswordField value={next} onChange={setNext} label={t('New password')} autoComplete='new-password' disabled={submitting} bad={tooShort} />
+        {tooShort && <div className='field-err'>{tvar('password_min_length', passwordMinLengthArgs)}</div>}
         <label className='flbl mt16'>{t('Confirm new password')}</label>
         <PasswordField value={confirm} onChange={setConfirm} label={t('Confirm new password')} autoComplete='new-password' disabled={submitting} bad={mismatch} />
         {mismatch && <div className='field-err'>{t('Passwords do not match.')}</div>}
