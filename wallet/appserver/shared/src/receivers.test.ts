@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { postJSON } from './http'
 import { AddressReceivers } from './registry'
-import { addressExpired, fetchAddressReceivers, preferredKind, receiveOptions, recipientLabel } from './receivers'
+import { addressExpired, fetchAddressReceivers, publicPaymentNote, receiveOptions, recipientLabel } from './receivers'
 
 vi.mock('./http', () => ({ postJSON: vi.fn() }))
 
@@ -23,9 +23,9 @@ function unified (): AddressReceivers {
 }
 
 describe('receiveOptions', () => {
-  it('offers the unified address as shielded and its transparent receiver as transparent', () => {
+  it('offers the shielded and the transparent receiver each alone, not the unified address', () => {
     expect(receiveOptions(ua, unified())).toEqual([
-      { kind: 'shielded', address: ua },
+      { kind: 'shielded', address: orchardOnly },
       { kind: 'transparent', address: tAddr }
     ])
   })
@@ -52,10 +52,17 @@ describe('addressExpired', () => {
   })
 })
 
-describe('preferredKind and recipientLabel', () => {
-  it('reads the preferred receiver and names a single receiver by pool', () => {
-    expect(preferredKind(unified())).toBe('shielded')
-    expect(preferredKind({ receivers: [] })).toBeNull()
+describe('publicPaymentNote and recipientLabel', () => {
+  it('notes a payment that would be public and names a single receiver by pool', () => {
+    expect(publicPaymentNote(unified())).toBe('')
+    expect(publicPaymentNote({ receivers: [] })).toBe('')
+    expect(publicPaymentNote({ receivers: [{ ...unified().receivers[1], preferred: true }] })).toMatch(/^This is a transparent address/)
+    expect(publicPaymentNote({
+      receivers: [
+        { kind: 'shielded', pool: 'Sapling', address: 'zs1', preferred: true },
+        { kind: 'transparent', pool: 'Transparent', address: tAddr, preferred: false }
+      ]
+    })).toMatch(/^This is an older shielded address/)
     expect(recipientLabel(unified())).toBeNull()
     expect(recipientLabel({ receivers: [unified().receivers[0]] })).toBe('Your shielded address')
     expect(recipientLabel({ receivers: [unified().receivers[1]] })).toBe('Your transparent address')

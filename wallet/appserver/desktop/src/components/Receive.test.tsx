@@ -201,7 +201,7 @@ describe('Receive address forms', () => {
     })
   }
 
-  it('switches the shown and copied address between the unified address and its transparent receiver', async () => {
+  it('switches the shown and copied address between the shielded and the transparent receiver', async () => {
     setUpZec(traitReceiverLister)
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.assign(navigator, { clipboard: { writeText } })
@@ -209,7 +209,10 @@ describe('Receive address forms', () => {
 
     const shielded = await screen.findByRole('radio', { name: 'Shielded' })
     expect(shielded).toHaveAttribute('aria-checked', 'true')
-    expect(screen.getByTitle(ua)).toBeInTheDocument()
+    // The unified address carries the transparent receiver too, so the
+    // shielded option is its shielded receiver alone.
+    expect(screen.getByTitle('u1orchard')).toBeInTheDocument()
+    expect(screen.queryByTitle(ua)).toBeNull()
     expect(screen.getByText(/Payments to this address are private/)).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('radio', { name: 'Transparent' }))

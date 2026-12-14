@@ -112,7 +112,7 @@ describe('mobile Receive address forms', () => {
   const ua = 'u1' + 'q'.repeat(200)
   const tAddr = 't1transparentreceiver'
 
-  it('switches the shown address between the unified address and its transparent receiver', async () => {
+  it('switches the shown address between the shielded and the transparent receiver', async () => {
     app.user = makeUser([makeAsset(zecID, 'ZEC', { name: 'Zcash', wallet: makeWallet(zecID, { traits: traitReceiverLister }) })])
     app.prepareTickerAssets()
     vi.mocked(postJSON).mockImplementation(async (path: string) => {
@@ -132,9 +132,10 @@ describe('mobile Receive address forms', () => {
     render(<Receive ticker='ZEC' />)
 
     await screen.findByRole('radio', { name: 'Shielded' })
-    expect(screen.getByText(ua)).toBeInTheDocument()
+    expect(screen.getByText('u1orchard')).toBeInTheDocument()
+    expect(screen.queryByText(ua)).toBeNull()
     fireEvent.click(screen.getByRole('radio', { name: 'Transparent' }))
     expect(screen.getByText(tAddr)).toBeInTheDocument()
-    expect(screen.queryByText(ua)).toBeNull()
+    expect(screen.queryByText('u1orchard')).toBeNull()
   })
 })

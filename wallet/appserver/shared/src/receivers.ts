@@ -42,30 +42,27 @@ export function addressExpired (ar: AddressReceivers, tip: number, nowSec: numbe
   return false
 }
 
-// preferredKind is the kind of the receiver a payment from this wallet would
-// go to, or null when no receiver is marked.
-export function preferredKind (ar: AddressReceivers): ReceiverKind | null {
-  return ar.receivers.find(r => r.preferred)?.kind ?? null
-}
-
 // ReceiveOption is one form of the deposit address a receive view offers.
 export interface ReceiveOption {
   kind: ReceiverKind
   address: string
 }
 
-// receiveOptions returns the forms of a deposit address to offer: the address
-// itself as the shielded option and its transparent receiver alone as the
-// transparent option, when the address has both a shielded and a transparent
-// receiver. A unified address is paid at its shielded receiver by a sender
-// that reads it, but some senders (many exchanges) pay only a transparent
-// address. Any other address offers no choice: an empty list.
+// receiveOptions returns the forms of a deposit address to offer, when the
+// address has both a shielded and a transparent receiver: its shielded
+// receiver alone as the shielded option, and its transparent receiver alone
+// as the transparent option. The deposit address itself is not offered. A
+// sender that reads a unified address but cannot pay its shielded receiver
+// may pay the transparent one instead, publicly, and anyone holding the
+// address can read its transparent receiver and watch it on chain. Some
+// senders (many exchanges) pay only a transparent address. Any other address
+// offers no choice: an empty list.
 export function receiveOptions (depositAddress: string, ar: AddressReceivers): ReceiveOption[] {
-  const shielded = ar.receivers.some(r => r.kind === 'shielded')
+  const shielded = ar.receivers.find(r => r.kind === 'shielded')
   const transparent = ar.receivers.find(r => r.kind === 'transparent')
   if (!shielded || !transparent || transparent.address === depositAddress) return []
   return [
-    { kind: 'shielded', address: depositAddress },
+    { kind: 'shielded', address: shielded.address },
     { kind: 'transparent', address: transparent.address }
   ]
 }
@@ -126,8 +123,23 @@ export function useRecipientLabel (assetID: number, recipient: string | undefine
   return label
 }
 
-// transparentRecipientNote warns that a payment to a transparent receiver is
-// public.
-export function transparentRecipientNote (): string {
-  return t('This is a transparent address. The amount and this address will be public on the blockchain.')
+// saplingPool is the pool name the Zcash wallet gives a Sapling receiver
+// (asset.AddressReceiver.Pool).
+const saplingPool = 'Sapling'
+
+// publicPaymentNote warns when a payment from this wallet to the address would
+// be public, and is '' otherwise. A payment to a transparent receiver makes
+// the amount and the address public. A payment to a Sapling receiver leaves
+// the wallet's own pools, which makes its amount public in the transaction's
+// Sapling value balance.
+export function publicPaymentNote (ar: AddressReceivers): string {
+  const r = ar.receivers.find(r => r.preferred)
+  if (!r) return ''
+  if (r.kind === 'transparent') {
+    return t('This is a transparent address. The amount and this address will be public on the blockchain.')
+  }
+  if (r.pool === saplingPool) {
+    return t('This is an older shielded address. The amount of this payment will be public on the blockchain.')
+  }
+  return ''
 }

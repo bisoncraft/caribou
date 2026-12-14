@@ -131,7 +131,7 @@ export default function TxDetail ({ assetID, tx }: TxDetailParams) {
           )}
         {memo && (
           <Row label={t('Memo')}>
-            <span className="fs13 tx-memo">{memo}</span>
+            <span className="fs13 text-left tx-memo">{memo}</span>
           </Row>
         )}
         <Row label={t('Date')}>{dateStr}</Row>

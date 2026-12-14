@@ -70,7 +70,10 @@ func (s *AppServer) apiAddressReceivers(w http.ResponseWriter, r *http.Request) 
 	}
 	receivers, err := s.core.AddressReceivers(*form.AssetID, form.Addr)
 	if err != nil {
-		s.writeAPIError(w, err)
+		// The send form asks about every address typed into it, so a refusal
+		// is routine and is logged at Debug, not Error.
+		log.Debugf("address receivers for asset %d: %v", *form.AssetID, err)
+		writeJSON(w, apiErrorResponse(err))
 		return
 	}
 	writeJSON(w, &struct {
