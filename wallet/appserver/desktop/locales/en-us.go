@@ -145,9 +145,11 @@ var EnUS = map[string]*intl.Translation{
 
 	// Address receivers (a unified address's shielded and transparent forms)
 	"Address type": {T: "Address type"},
+	"Unified":      {T: "Unified"},
 	"Shielded":     {T: "Shielded"},
 	"Transparent":  {T: "Transparent"},
-	"Payments to this address are private. Most {{ name }} wallets can pay it.":                                                                      {T: "Payments to this address are private. Most {{ name }} wallets can pay it."},
+	"Most {{ name }} wallets pay this address privately. An older wallet may pay it publicly instead.":                                               {T: "Most {{ name }} wallets pay this address privately. An older wallet may pay it publicly instead."},
+	"Payments to this address are private. Some older {{ name }} wallets cannot pay it.":                                                             {T: "Payments to this address are private. Some older {{ name }} wallets cannot pay it."},
 	"Use this address only for a sender that cannot pay your shielded address, such as some exchanges. Payments to it are public on the blockchain.": {T: "Use this address only for a sender that cannot pay your shielded address, such as some exchanges. Payments to it are public on the blockchain."},
 	"This is a transparent address. The amount and this address will be public on the blockchain.":                                                   {T: "This is a transparent address. The amount and this address will be public on the blockchain."},
 	"This is an older shielded address. The amount of this payment will be public on the blockchain.":                                                {T: "This is an older shielded address. The amount of this payment will be public on the blockchain."},

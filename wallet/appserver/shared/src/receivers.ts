@@ -42,26 +42,32 @@ export function addressExpired (ar: AddressReceivers, tip: number, nowSec: numbe
   return false
 }
 
+// ReceiveOptionKind names a form of the deposit address a receive view
+// offers: the unified address itself, or one of its receivers alone.
+export type ReceiveOptionKind = 'unified' | ReceiverKind
+
 // ReceiveOption is one form of the deposit address a receive view offers.
 export interface ReceiveOption {
-  kind: ReceiverKind
+  kind: ReceiveOptionKind
   address: string
 }
 
 // receiveOptions returns the forms of a deposit address to offer, when the
-// address has both a shielded and a transparent receiver: its shielded
-// receiver alone as the shielded option, and its transparent receiver alone
-// as the transparent option. The deposit address itself is not offered. A
-// sender that reads a unified address but cannot pay its shielded receiver
-// may pay the transparent one instead, publicly, and anyone holding the
-// address can read its transparent receiver and watch it on chain. Some
-// senders (many exchanges) pay only a transparent address. Any other address
-// offers no choice: an empty list.
+// address has both a shielded and a transparent receiver: the address itself
+// as the unified option, the default, its shielded receiver alone as the
+// shielded option, and its transparent receiver alone as the transparent
+// option. Any sender that reads a unified address can pay the unified option,
+// but one that cannot pay its shielded receiver may pay the transparent one
+// instead, publicly, and anyone holding the address can read its transparent
+// receiver and watch it on chain. The shielded option is refused by such a
+// sender rather than paid publicly. Some senders (many exchanges) pay only a
+// transparent address. Any other address offers no choice: an empty list.
 export function receiveOptions (depositAddress: string, ar: AddressReceivers): ReceiveOption[] {
   const shielded = ar.receivers.find(r => r.kind === 'shielded')
   const transparent = ar.receivers.find(r => r.kind === 'transparent')
   if (!shielded || !transparent || transparent.address === depositAddress) return []
   return [
+    { kind: 'unified', address: depositAddress },
     { kind: 'shielded', address: shielded.address },
     { kind: 'transparent', address: transparent.address }
   ]
@@ -87,16 +93,25 @@ export function useReceiveOptions (assetID: number | null, address: string): Rec
 }
 
 // receiveOptionLabel is the toggle label of a receive option.
-export function receiveOptionLabel (kind: ReceiverKind): string {
-  return kind === 'shielded' ? t('Shielded') : t('Transparent')
+export function receiveOptionLabel (kind: ReceiveOptionKind): string {
+  switch (kind) {
+    case 'unified': return t('Unified')
+    case 'shielded': return t('Shielded')
+    case 'transparent': return t('Transparent')
+  }
 }
 
 // receiveOptionNote is the line under the address that says when to use the
 // option shown. name is the asset's name.
-export function receiveOptionNote (kind: ReceiverKind, name: string): string {
-  return kind === 'shielded'
-    ? tvar('Payments to this address are private. Most {{ name }} wallets can pay it.', { name })
-    : t('Use this address only for a sender that cannot pay your shielded address, such as some exchanges. Payments to it are public on the blockchain.')
+export function receiveOptionNote (kind: ReceiveOptionKind, name: string): string {
+  switch (kind) {
+    case 'unified':
+      return tvar('Most {{ name }} wallets pay this address privately. An older wallet may pay it publicly instead.', { name })
+    case 'shielded':
+      return tvar('Payments to this address are private. Some older {{ name }} wallets cannot pay it.', { name })
+    case 'transparent':
+      return t('Use this address only for a sender that cannot pay your shielded address, such as some exchanges. Payments to it are public on the blockchain.')
+  }
 }
 
 // recipientLabel names the pool of the address a receive paid, for a receive

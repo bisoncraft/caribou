@@ -23,8 +23,9 @@ function unified (): AddressReceivers {
 }
 
 describe('receiveOptions', () => {
-  it('offers the shielded and the transparent receiver each alone, not the unified address', () => {
+  it('offers the unified address, then its shielded and its transparent receiver each alone', () => {
     expect(receiveOptions(ua, unified())).toEqual([
+      { kind: 'unified', address: ua },
       { kind: 'shielded', address: orchardOnly },
       { kind: 'transparent', address: tAddr }
     ])

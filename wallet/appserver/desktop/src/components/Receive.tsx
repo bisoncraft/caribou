@@ -6,8 +6,7 @@ import { postJSON } from '@caribou/shared/http'
 import { useFlash } from '@caribou/shared/hooks'
 import { TickerAsset, AssetVariant, networkAsset, isVariantActive, compareByFiatValue } from '@caribou/shared/assets'
 import { trustlineGate, minDepositNote, useReceiveUpdates } from '@caribou/shared/trustline'
-import { useReceiveOptions, receiveOptionLabel, receiveOptionNote } from '@caribou/shared/receivers'
-import { ReceiverKind } from '@caribou/shared/registry'
+import { useReceiveOptions, receiveOptionLabel, receiveOptionNote, ReceiveOptionKind } from '@caribou/shared/receivers'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import QRCode from '@caribou/shared/components/QRCode'
 import Spinner from './Spinner'
@@ -85,11 +84,12 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
   // Wallet state lives on app.user and changes under us (trust-line notes,
   // balances); re-render when the selected variant's does.
   useReceiveUpdates(variant)
-  // The forms of the deposit address to choose between (a unified address
-  // and its transparent receiver), empty for a wallet that offers no choice.
+  // The forms of the deposit address to choose between (a unified address,
+  // its shielded receiver and its transparent receiver), empty for a wallet
+  // that offers no choice.
   const options = useReceiveOptions(variant?.assetID ?? null, address)
-  const [kind, setKind] = useState<ReceiverKind>('shielded')
-  useEffect(() => { setKind('shielded') }, [address])
+  const [kind, setKind] = useState<ReceiveOptionKind>('unified')
+  useEffect(() => { setKind('unified') }, [address])
   // shown is the address displayed, copied and encoded in the QR code.
   const shown = options.find(o => o.kind === kind)?.address ?? address
 
