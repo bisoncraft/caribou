@@ -91,7 +91,7 @@ build_target() {
 
 	mkdir -p "$dir"
 	log "building ${exe} for ${os}/${arch}"
-	mingw_link env "${env[@]}" go build -trimpath "${GO_TAGS[@]}" -ldflags "$(go_ldflags "$ldextra")" \
+	env "${env[@]}" go build -trimpath "${GO_TAGS[@]}" -ldflags "$(go_ldflags "$ldextra")" \
 		-o "${dir}/${exe}" "./wallet/cmd/${CLI_APP}"
 	with_xmr && cp "wallet/asset/xmr/lib/${os}-${arch}/${lib}" "$dir/"
 

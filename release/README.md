@@ -80,7 +80,8 @@ holds Go, Node, MinGW, an aarch64 Linux cross compiler, NSIS, rcodesign,
 jsign, osslsigncode, genisoimage and libdmg-hfsplus, an osxcross toolchain
 when a macOS SDK is available, and the Android toolchain: a JDK, the SDK
 platform, build tools and platform-tools, the NDK and bundletool, and Rust
-with the standard libraries of every target zeclib is built for.
+with the standard libraries of every target zeclib is built for and the
+llvm-tools component.
 Every download is pinned by checksum in the Dockerfile.
 
 The image builds automatically on first use as `caribou-builder:<base>`.

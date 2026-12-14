@@ -478,6 +478,8 @@ Requirements:
 
 - Rust 1.89 or newer. Release builds use the version pinned in
   `release/Dockerfile`.
+- llvm-objcopy and llvm-ar: `rustup component add llvm-tools`, the tools in
+  `PATH`, or ones named by `LLVM_OBJCOPY` and `LLVM_AR`.
 - [uniffi-bindgen-go](https://github.com/NordSecurity/uniffi-bindgen-go) at
   the version that matches the `uniffi` crate in `rust/Cargo.toml`:
 
@@ -496,7 +498,12 @@ go build -tags zec ./...
 `build.sh` builds the crate, copies the static library to
 `lib/<os>-<arch>/libzeclib.a`, and regenerates `internal/ffi/ffi.go` and
 `internal/ffi/ffi.h`. The generated bindings are tracked and the library is
-not. `./build.sh --check` also exits with an error if the bindings on disk
+not. The staged library has its LLVM bitcode, its COFF `.drectve` sections
+and its `.dwo` members removed, all of which the go command refuses in an
+archive named in cgo `LDFLAGS` since Go 1.26.11. The bitcode comes from the
+prebuilt `compiler_builtins`, which rustc leaves out of LTO, the directives are
+DLL export controls that do nothing for an executable, and the `.dwo` members
+are split debug info, some of it empty objects, that define no symbols. `./build.sh --check` also exits with an error if the bindings on disk
 were out of date. `CARGO_BUILD_JOBS` limits build parallelism. The first build
 compiles about 300 crates.
 

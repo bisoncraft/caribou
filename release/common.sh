@@ -515,17 +515,6 @@ build_zeclib() {
 	env "${env[@]}" wallet/asset/zec/zeclib/build.sh --target "${goos}/${goarch}"
 }
 
-# mingw_link <command>...: run a Go build for Windows without the linker
-# warnings zeclib's library causes. rustc marks the library's symbols with
-# -exclude-symbols directives, which keep them off a DLL's automatic export
-# list. The MinGW linker in the image (binutils 2.38) predates the directive,
-# ignores it and warns once per symbol: nearly 20,000 lines on every link.
-# Ignoring it is harmless here, since the release links executables, which
-# export nothing. Only those exact lines are dropped.
-mingw_link() {
-	"$@" 2> >(grep -v -e '^Warning: \.drectve `-exclude-symbols:' -e '^Warning: corrupt \.drectve at end of def file' >&2)
-}
-
 build_ui() {
 	log "building web UI"
 	(cd wallet/appserver && npm ci --no-audit --no-fund && npm run build --workspace=desktop)

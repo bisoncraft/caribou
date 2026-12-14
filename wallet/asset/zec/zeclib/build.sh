@@ -25,6 +25,11 @@
 # Source paths are remapped so that the library does not depend on where the
 # tree, the cargo home or the target directory sits.
 #
+# Except for iOS, the staged library loses what the go command refuses in a
+# cgo LDFLAGS archive (see stage_lib). That takes llvm-objcopy and llvm-ar:
+# LLVM_OBJCOPY and LLVM_AR, else the tools in PATH, else the ones in Rust's
+# llvm-tools component (rustup component add llvm-tools).
+#
 # Both modes honor CARGO_TARGET_DIR. CARGO_BUILD_JOBS bounds the number of
 # parallel compiler processes. The first build compiles about 300 crates.
 set -euo pipefail
@@ -95,6 +100,67 @@ const libStamp_${1}_${2} = "${stamp}"
 STAMP
 }
 
+# find_llvm_tool <name> <variable>: print the path of an LLVM tool: the
+# variable's value, else <name> in PATH, else the one in Rust's llvm-tools
+# component.
+find_llvm_tool() {
+	local name=$1 var=$2 tools
+	if [[ -n "${!var:-}" ]]; then
+		echo "${!var}"
+		return
+	fi
+	if command -v "$name"; then
+		return
+	fi
+	tools="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/$name"
+	if [[ -x "$tools" ]]; then
+		echo "$tools"
+		return
+	fi
+	echo "$name not found: set $var or run rustup component add llvm-tools" >&2
+	return 1
+}
+
+# stage_lib <library> <libdir> <strip>: copy the static library cargo built to
+# <libdir>/libzeclib.a, replacing it only when it changes. With <strip>, the
+# copy first loses what the go command refuses in a file named in cgo LDFLAGS
+# (cmd/go/internal/work/security.go, since Go 1.26.11):
+#   - LLVM bitcode: .llvmbc and .llvmcmd in ELF and COFF objects, the __LLVM
+#     segment in Mach-O. rustc keeps compiler_builtins out of LTO, and its
+#     objects in the prebuilt standard library embed bitcode.
+#   - COFF .drectve. Its only directives are rustc's -exclude-symbols, which
+#     limit what a DLL exports and do nothing for an executable. go rejects the
+#     mangled names in them that contain "..", and MinGW binutils 2.38 warns
+#     about each one.
+#   - .dwo members, which only the Windows standard library brings: split
+#     DWARF that defines no symbols, so the linker never takes it, and some of
+#     it COFF objects with no sections, which go rejects.
+stage_lib() {
+	local src=$1 libdir=$2 strip=$3 tmp objcopy ar m
+	local -a dwo=()
+	mkdir -p "$libdir"
+	tmp="$libdir/libzeclib.a.tmp"
+	cp "$src" "$tmp"
+	if [[ -n "$strip" ]]; then
+		objcopy=$(find_llvm_tool llvm-objcopy LLVM_OBJCOPY)
+		ar=$(find_llvm_tool llvm-ar LLVM_AR)
+		"$objcopy" --remove-section=.llvmbc --remove-section=.llvmcmd \
+			--remove-section=.drectve \
+			--remove-section=__LLVM,__bitcode --remove-section=__LLVM,__cmdline "$tmp"
+		while IFS= read -r m; do
+			dwo+=("$m")
+		done < <("$ar" t "$tmp" | grep '\.dwo$' || true)
+		if [[ ${#dwo[@]} -gt 0 ]]; then
+			"$ar" d "$tmp" "${dwo[@]}"
+		fi
+	fi
+	if cmp -s "$tmp" "$libdir/libzeclib.a"; then
+		rm "$tmp"
+	else
+		mv "$tmp" "$libdir/libzeclib.a"
+	fi
+}
+
 if [[ -n "$target" ]]; then
 	goos=${target%/*}
 	goarch=${target#*/}
@@ -131,14 +197,17 @@ if [[ -n "$target" ]]; then
 	cargo rustc --release --locked --manifest-path rust/Cargo.toml --lib \
 		--crate-type staticlib --target "$triple" -- --print native-static-libs
 	libdir="lib/${goos}-${goarch}"
-	mkdir -p "$libdir"
-	cmp -s "${target_dir}/${triple}/release/libzeclib.a" "$libdir/libzeclib.a" ||
-		cp "${target_dir}/${triple}/release/libzeclib.a" "$libdir/libzeclib.a"
-	# Nothing links an iOS library through cgo, so no stamp is needed, and a
-	# libstamp_iossimulator_*.go would not be constrained to any platform.
+	# Nothing links an iOS library through cgo, so it is neither stripped nor
+	# stamped (a libstamp_iossimulator_*.go would not be constrained to any
+	# platform), and Xcode has no llvm-objcopy.
 	case "$goos" in
-	ios | iossimulator) ;;
-	*) write_stamp "$goos" "$goarch" "$libdir/libzeclib.a" ;;
+	ios | iossimulator)
+		stage_lib "${target_dir}/${triple}/release/libzeclib.a" "$libdir" ""
+		;;
+	*)
+		stage_lib "${target_dir}/${triple}/release/libzeclib.a" "$libdir" 1
+		write_stamp "$goos" "$goarch" "$libdir/libzeclib.a"
+		;;
 	esac
 	echo "staged $libdir/libzeclib.a for $target ($triple)"
 	exit 0
@@ -168,9 +237,7 @@ esac
 cargo build --release --locked --manifest-path rust/Cargo.toml
 
 libdir="lib/${goos}-${goarch}"
-mkdir -p "$libdir"
-cmp -s "${target_dir}/release/libzeclib.a" "$libdir/libzeclib.a" ||
-	cp "${target_dir}/release/libzeclib.a" "$libdir/libzeclib.a"
+stage_lib "${target_dir}/release/libzeclib.a" "$libdir" 1
 
 # uniffi-bindgen-go reads the interface from the metadata that the uniffi
 # macros embed in the shared library. It writes <namespace>/<namespace>.go

@@ -141,7 +141,7 @@ jobs:
 
       - name: Set up Rust
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component llvm-tools
           rustup default "$RUST_VERSION"
 
       - name: Cache cargo

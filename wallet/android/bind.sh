@@ -122,7 +122,8 @@ fi
 # Zcash is opt-in too. zeclib is linked statically into the Go library, so
 # nothing is staged in jniLibs: its static library is compiled for the ABI
 # with the NDK's clang (for the bundled SQLite and libsecp256k1, which are C)
-# at the API level the bind targets, and cgo links it at bind time.
+# at the API level the bind targets, stripped with the NDK's llvm-objcopy and llvm-ar, and
+# cgo links it at bind time.
 if [[ "${CARIBOU_ZEC:-}" == "1" ]]; then
     tags="$tags zec"
     ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
@@ -133,7 +134,7 @@ if [[ "${CARIBOU_ZEC:-}" == "1" ]]; then
         exit 1
     fi
     TARGET_CC="$ndkbin/${triple}${androidapi}-clang" TARGET_AR="$ndkbin/llvm-ar" \
-        "$repo_root/wallet/asset/zec/zeclib/build.sh" --target "$target"
+        LLVM_OBJCOPY="$ndkbin/llvm-objcopy" LLVM_AR="$ndkbin/llvm-ar" "$repo_root/wallet/asset/zec/zeclib/build.sh" --target "$target"
     echo "ZEC enabled: built zeclib for $target" >&2
 fi
 

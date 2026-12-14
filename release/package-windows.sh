@@ -45,7 +45,7 @@ stage_build() {
 	# includes that Windows SDK header, which MinGW does not ship.
 	CGO_ENABLED=1 GOOS=windows GOARCH="$ARCH" \
 		CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++ CGO_CXXFLAGS="-I/opt/winsdk" \
-		mingw_link go build -trimpath "${GO_TAGS[@]}" -ldflags "$(go_ldflags '-H windowsgui')" -o "${stage}/${APP}.exe" "./wallet/cmd/${APP}"
+		go build -trimpath "${GO_TAGS[@]}" -ldflags "$(go_ldflags '-H windowsgui')" -o "${stage}/${APP}.exe" "./wallet/cmd/${APP}"
 
 	cp /opt/webview2/runtimes/win-x64/native/WebView2Loader.dll "$stage/"
 	with_xmr && cp "wallet/asset/xmr/lib/windows-${ARCH}/libmonero_wallet2_api_c.dll" "$stage/"

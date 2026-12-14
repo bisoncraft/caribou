@@ -283,9 +283,11 @@ RUN curl -fsSL "https://github.com/google/bundletool/releases/download/${BUNDLET
 # everything else here. The C half of the build (the bundled SQLite and
 # libsecp256k1) uses the cross compilers above: MinGW, aarch64-linux-gnu,
 # osxcross and the NDK. The version is at least rust-version in
-# zeclib/rust/Cargo.toml.
+# zeclib/rust/Cargo.toml. llvm-tools supplies the llvm-objcopy and llvm-ar
+# zeclib/build.sh strips the library with.
 ARG RUST_VERSION=1.90.0
 ARG RUST_SHA256=bff8974f2d3ee6c0e6ac926b533f65bbdd3697d2c2b925bdae5f45b9eed10a67
+ARG RUST_LLVM_TOOLS_SHA256=1376ef6021578fcfe94fad66396f7ca6d2f19bda5a417f8746a2b32ccf3f4470
 ARG RUST_STD_SHA256S="\
 aarch64-unknown-linux-gnu=4952abb7d9d3ed7cea4f7ea44dcb23dc67631fae4ac44a5f059b90a4b5e9223f \
 x86_64-pc-windows-gnu=d82b3240908390cef1ddb88d2d922fa6d5e8abb6e6ef1d47948ec503ba694bf5 \
@@ -307,7 +309,9 @@ RUN set -eu; \
     for pair in ${RUST_STD_SHA256S}; do \
         install_rust "rust-std-${RUST_VERSION}-${pair%%=*}" "${pair#*=}"; \
     done; \
+    install_rust "llvm-tools-${RUST_VERSION}-x86_64-unknown-linux-gnu" "${RUST_LLVM_TOOLS_SHA256}"; \
     rustc --version; cargo --version; \
+    /usr/local/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objcopy --version | head -1; \
     ls /usr/local/lib/rustlib
 
 WORKDIR /work
