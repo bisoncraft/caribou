@@ -12,8 +12,9 @@
 # only authenticates the upload to Play. Both certificates are pinned in
 # release/android/, and a build signed by anything else fails.
 #
-# The work is split over two containers so that nothing fetched from the
-# network runs next to a signing key. The build stage (npm, gomobile, Gradle
+# The work is split over containers so that nothing fetched from the
+# network runs next to a signing key. Zcash's Rust library is compiled first,
+# in the stages zeclib_stages in common.sh describes. The build stage (npm, gomobile, Gradle
 # and every dependency they resolve) gets no credential at all and leaves the
 # two artifacts unsigned. The package stage gets the two keystores and their
 # passwords and nothing else, has no network, and runs only tools from the
@@ -30,6 +31,7 @@ source "$(dirname "$0")/common.sh"
 ANDROID_APP_ID="com.bisoncraft.caribou"
 ANDROID_ABI="arm64-v8a"
 ANDROID_XMR_PLATFORM="android-arm64"
+ANDROID_GO_TARGET="android/arm64"
 ANDROID_FLAVOR="netMainnet"
 # Android's ceiling for versionCode.
 ANDROID_MAX_VERSION_CODE=2100000000
@@ -135,6 +137,9 @@ check_libs() {
 	for so in "${want[@]}"; do
 		[[ -f "${dir}/${so}" ]] || die "${from} has no ${so}"
 	done
+	if with_zec; then
+		carries_zec "${dir}/libgojni.so" || die "libgojni.so in ${from} does not carry the Zcash backend"
+	fi
 	local align segments
 	for so in "$dir"/*.so; do
 		# Every LOAD segment's alignment, the last column of readelf -lW, in
@@ -233,11 +238,11 @@ stage_build() {
 	local xmr="" zec=""
 	with_xmr && xmr=1
 	if with_zec; then
-		need_rust
+		install_zeclib "${ANDROID_GO_TARGET%/*}" "${ANDROID_GO_TARGET#*/}"
 		zec=1
 	fi
-	CARIBOU_SKIP_WEB_BUILD=1 CARIBOU_XMR="$xmr" CARIBOU_ZEC="$zec" CARIBOU_GO_LDFLAGS="$(go_ldflags)" \
-		wallet/android/bind.sh
+	CARIBOU_SKIP_WEB_BUILD=1 CARIBOU_XMR="$xmr" CARIBOU_ZEC="$zec" CARIBOU_ZEC_PREBUILT="$zec" \
+		CARIBOU_GO_LDFLAGS="$(go_ldflags)" wallet/android/bind.sh
 
 	log "building the ${ANDROID_FLAVOR} release APK and bundle, versionCode ${BUILD_NUMBER}"
 	local task="${ANDROID_FLAVOR^}Release"
@@ -361,8 +366,9 @@ host_main() {
 	# Results of an earlier run do not outlive the start of this one, and the
 	# build stage cannot reach the place the final ones go.
 	rm -rf "${OUT_DIR}/android" "${OUT_DIR}/android-staging" "${OUT_DIR}/android-unsigned"
+	zeclib_stages "$ANDROID_GO_TARGET"
 	stage_credentials none
-	stage_workspace src android-unsigned
+	stage_workspace src android-unsigned zeclib:ro
 	# Gradle's home starts empty on every run and no other stage mounts it.
 	# Code that runs in the build stage can write to it: the unpacked Gradle
 	# distribution, which the wrapper checks only when it downloads it, and
@@ -385,7 +391,7 @@ host_main() {
 }
 
 if [[ "${1:-}" == "--stage" ]]; then
-	"stage_$2"
+	"stage_$2" "${@:3}"
 else
 	host_main "$@"
 fi

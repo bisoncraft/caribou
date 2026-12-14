@@ -12,6 +12,11 @@
 #                             for the ABI first, which needs Rust with the
 #                             ABI's target (rustup target add
 #                             aarch64-linux-android or x86_64-linux-android)
+#   CARIBOU_ZEC_PREBUILT=1    with CARIBOU_ZEC=1, the library for the ABI and
+#                             its stamp are staged already (zeclib/build.sh
+#                             --target): link them, build nothing. The
+#                             release build compiles zeclib in a stage of its
+#                             own (release/common.sh zeclib_stages)
 #   CARIBOU_ANDROID_ABI       arm64-v8a (the default: phones, and what ships)
 #                             or x86_64, for the emulator on an Intel or AMD
 #                             host. The emulator's ARM translation cannot run
@@ -124,7 +129,16 @@ fi
 # with the NDK's clang (for the bundled SQLite and libsecp256k1, which are C)
 # at the API level the bind targets, stripped with the NDK's llvm-objcopy and llvm-ar, and
 # cgo links it at bind time.
-if [[ "${CARIBOU_ZEC:-}" == "1" ]]; then
+if [[ "${CARIBOU_ZEC:-}" == "1" && "${CARIBOU_ZEC_PREBUILT:-}" == "1" ]]; then
+    tags="$tags zec"
+    zeclib="$repo_root/wallet/asset/zec/zeclib"
+    goos="${target%/*}" goarch="${target#*/}"
+    if [[ ! -f "$zeclib/lib/$goos-$goarch/libzeclib.a" || ! -f "$zeclib/internal/ffi/libstamp_${goos}_${goarch}.go" ]]; then
+        echo "error: CARIBOU_ZEC_PREBUILT=1 but zeclib's library for $target is not staged." >&2
+        exit 1
+    fi
+    echo "ZEC enabled: linking the staged zeclib for $target" >&2
+elif [[ "${CARIBOU_ZEC:-}" == "1" ]]; then
     tags="$tags zec"
     ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
     ndkbin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"

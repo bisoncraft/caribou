@@ -150,14 +150,25 @@ fi
 # ---------------------------------------------------------------------------
 # upload: validate and upload the .ipa in ${OUT}, through wallet/ios/release.sh
 # in the export it was built from, and only if the export still holds the
-# same .ipa and it embeds Monero.framework. A --no-xmr build has the same
-# file name and commit, and an upload of it would use up the build number.
+# same .ipa, it embeds Monero.framework and its Go core carries the Zcash
+# backend. A --no-xmr or --no-zec build has the same file name and commit,
+# and an upload of it would use up the build number.
 upload() {
 	local ipa="${OUT}/${APP_NAME}-${VERSION}-${BUILD}.ipa" exported listing
 	[[ -f "$ipa" ]] || die "no ${APP_NAME}-${VERSION}-${BUILD}.ipa in ${OUT}; build it first"
 	listing="$(unzip -Z1 "$ipa")" || die "cannot read ${ipa}"
 	grep -q '^Payload/[^/]*\.app/Frameworks/Monero\.framework/' <<<"$listing" ||
 		die "$(basename "$ipa") does not embed Monero.framework (a --no-xmr build?); it is not uploaded"
+	# The zec tag adds the cgo package that links zeclib, and Go keeps the
+	# names of its functions in the binary, stripped or not. The contents go
+	# through a file: grep -q stops reading at the first match, which would
+	# fail unzip in a pipeline.
+	unzip -p "$ipa" >"${OUT}/ipa-contents" || die "cannot read ${ipa}"
+	LC_ALL=C grep -aqF 'github.com/bisoncraft/caribou/wallet/asset/zec/zeclib/internal/ffi.' "${OUT}/ipa-contents" || {
+		rm -f "${OUT}/ipa-contents"
+		die "$(basename "$ipa") does not carry the Zcash backend (a --no-zec build?); it is not uploaded"
+	}
+	rm -f "${OUT}/ipa-contents"
 	[[ "$(cat "${OUT}/COMMIT" 2>/dev/null)" == "$COMMIT" ]] || die "${OUT} holds a build of another commit"
 	exported="$(find "${SRC}/wallet/ios/build/export" -maxdepth 1 -name '*.ipa' -print -quit 2>/dev/null || true)"
 	if [[ -z "$exported" ]] || ! cmp -s "$exported" "$ipa"; then
@@ -201,9 +212,10 @@ if [[ "$NO_ZEC" != 1 ]]; then
 	want="$(pin RUST_VERSION)"
 	have="$(rustc --version | awk '{ print $2 }')"
 	[[ "$have" == "$want" ]] || mismatch "Rust is ${have}, the release is pinned to ${want}"
-	have="$(rustup target list --installed 2>/dev/null || true)"
+	# Asked of the rustc just compared, which need not be rustup's.
 	for t in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
-		grep -qx "$t" <<<"$have" || die "the Rust target $t is not installed (rustup target add $t)"
+		[[ -d "$(rustc --print target-libdir --target "$t" 2>/dev/null)" ]] ||
+			die "the Rust standard library for $t is not installed (rustup target add $t)"
 	done
 fi
 
@@ -265,13 +277,25 @@ log "building mobile web UI"
 log "binding the Go core"
 xmr="" zec=""
 [[ "$NO_ZEC" != 1 ]] && zec=1
+# Cargo reads its configuration, which can name a compiler wrapper, a linker
+# or a replacement registry, from its home, and flags and wrappers from the
+# environment. The bind gets a cargo home of its own, which keeps only the
+# download cache between builds, and none of those variables, as the
+# container stages do (release/common.sh run_stage).
+cargo_home="${OUT}/cargo"
+for d in registry/index registry/cache git/db; do
+	mkdir -p "${cache}/cargo-darwin/${d}" "${cargo_home}/$(dirname "$d")"
+	ln -sfn "${cache}/cargo-darwin/${d}" "${cargo_home}/${d}"
+done
 spec="project.yml"
 if [[ "$NO_XMR" != 1 ]]; then
 	xmr=1
 	spec="project.xmr.yml"
 fi
 (cd "${SRC}/wallet/ios" &&
-	CARIBOU_SKIP_WEB_BUILD=1 CARIBOU_XMR="$xmr" CARIBOU_ZEC="$zec" CARIBOU_GO_LDFLAGS="-X ${GO_VERSION_SYMBOL}=${VERSION}" ./bind.sh)
+	env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER \
+		-u CARGO_BUILD_RUSTC_WRAPPER -u CARGO_TARGET_DIR CARGO_HOME="$cargo_home" \
+		CARIBOU_SKIP_WEB_BUILD=1 CARIBOU_XMR="$xmr" CARIBOU_ZEC="$zec" CARIBOU_GO_LDFLAGS="-X ${GO_VERSION_SYMBOL}=${VERSION}" ./bind.sh)
 
 # The team id reaches Xcode through the git-ignored Local.xcconfig, which an
 # export never contains.

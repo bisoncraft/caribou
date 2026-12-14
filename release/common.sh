@@ -8,13 +8,22 @@
 # build, signing and packaging. Everything the container half needs arrives as
 # environment variables, so it never touches git.
 #
+# Zcash's Rust library is compiled in stages of its own before that
+# (zeclib_stages): the build scripts and procedural macros of a few hundred
+# crates run there, next to no credential and no other stage's cache, and
+# the build stage only copies the finished library into the export.
+#
 # Directory layout (release/out is gitignored):
 #   out/<version>/src/        clean export of the ref being built
 #   out/<version>/COMMIT      the exact commit that was exported
 #   out/<version>/<os>/       per-platform outputs and staging
 #   out/<version>/cli/        command-line archives (package-cli.sh)
+#   out/<version>/zeclib/     zeclib's library per target (zeclib_stages)
 #   out/<version>/dist/       collected artifacts, SHA256SUMS (release.sh)
-#   out/.cache/               Go, npm and Electron caches shared across runs
+#   out/.cache/               Go, npm and Electron caches shared across runs,
+#                             and the cargo download cache and zeclib's
+#                             target directory, which only the zeclib
+#                             stages see
 #   out/.gradle/              Gradle's home for one Android build, emptied at its start
 #
 # Credentials are read from release/.env/env.sh (see env.example). A stage
@@ -288,8 +297,11 @@ ensure_image() {
 }
 
 # Variables forwarded into the container verbatim.
-CONTAINER_VARS=(VERSION VERSION_NUM VERSION_DEB PRERELEASE TAG REF COMMIT NO_SIGN NO_NOTARIZE NO_XMR NO_ZEC BASE
-	CARGO_BUILD_JOBS)
+CONTAINER_VARS=(VERSION VERSION_NUM VERSION_DEB PRERELEASE TAG REF COMMIT NO_SIGN NO_NOTARIZE NO_XMR NO_ZEC BASE)
+# Variables forwarded only when set on the host: cargo refuses an empty
+# CARGO_BUILD_JOBS. It bounds the parallelism of the zeclib build, and with
+# it the memory the build takes.
+OPTIONAL_CONTAINER_VARS=(CARGO_BUILD_JOBS)
 
 # run_stage <name> [args...]: re-invoke the calling script inside the builder
 # image. /release is the live scripts directory, with release/.env hidden,
@@ -309,6 +321,11 @@ CONTAINER_VARS=(VERSION VERSION_NUM VERSION_DEB PRERELEASE TAG REF COMMIT NO_SIG
 #       below).
 #   stage_private
 #       none of the shared caches, which earlier stages can write to.
+#   stage_cargo rw|ro|off
+#       the cargo caches, writable or read-only, in place of every other
+#       cache: the download cache, linked into a cargo home of the stage's
+#       own (cargo_home), and zeclib's target directory, always writable.
+#       No stage without this setting sees them. off, the default, ends it.
 #   stage_offline
 #       no network.
 #   stage_workspace [<dir>[:ro]...]
@@ -318,7 +335,7 @@ CONTAINER_VARS=(VERSION VERSION_NUM VERSION_DEB PRERELEASE TAG REF COMMIT NO_SIG
 #   stage_mount <host dir> <path>
 #       also <host dir>, writable, at <path>. Without arguments, nothing
 #       extra.
-STAGE_SECRETS=none STAGE_PRIVATE=0 STAGE_OFFLINE=0
+STAGE_SECRETS=none STAGE_PRIVATE=0 STAGE_OFFLINE=0 STAGE_CARGO=off
 STAGE_SECRET_VARS=() STAGE_SECRET_FILES=() STAGE_WORKSPACE=() STAGE_MOUNT=()
 stage_credentials() {
 	STAGE_SECRETS="$1"; shift
@@ -329,6 +346,12 @@ stage_credentials() {
 }
 stage_private() { STAGE_PRIVATE=1; }
 stage_offline() { STAGE_OFFLINE=1; }
+stage_cargo() {
+	case "$1" in
+	rw | ro | off) STAGE_CARGO="$1" ;;
+	*) die "stage_cargo: rw, ro or off, not $1" ;;
+	esac
+}
 stage_workspace() { STAGE_WORKSPACE=("$@"); }
 stage_mount() { STAGE_MOUNT=("$@"); }
 
@@ -380,7 +403,7 @@ signing_credentials() {
 run_stage() {
 	local stage="$1"; shift
 	local cache="${RELEASE_DIR}/out/.cache"
-	mkdir -p "$cache"/{gomod,gocache,npm,electron,cargo,zeclib} "$OUT_DIR"
+	mkdir -p "$cache"/{gomod,gocache,npm,electron,zeclib} "$cache"/cargo/{registry/index,registry/cache,git/db} "$OUT_DIR"
 	local args=(run --rm --init
 		--user "$(id -u):$(id -g)"
 		-e CARIBOU_IN_CONTAINER=1
@@ -412,11 +435,18 @@ run_stage() {
 	# each mounted by itself.
 	args+=(--tmpfs /home/stage:mode=1777 -e HOME=/home/stage -e XDG_CACHE_HOME=/home/stage/.cache
 		-e XDG_CONFIG_HOME=/home/stage/.config)
-	if [[ "$STAGE_PRIVATE" != 1 ]]; then
-		for dir in gomod gocache npm electron cargo zeclib; do args+=(-v "${cache}/${dir}:/cache/${dir}"); done
+	# Cargo reads its configuration, which can name a compiler wrapper, a
+	# linker or a replacement registry, from its home. That home is the
+	# stage's own, and only the download cache under it is shared.
+	if [[ "$STAGE_CARGO" != off ]]; then
+		local mode=""
+		[[ "$STAGE_CARGO" == ro ]] && mode=":ro"
+		args+=(-v "${cache}/cargo:/cache/cargo${mode}" -v "${cache}/zeclib:/cache/zeclib"
+			-e CARGO_HOME=/home/stage/.cargo -e CARGO_TARGET_DIR=/cache/zeclib)
+	elif [[ "$STAGE_PRIVATE" != 1 ]]; then
+		for dir in gomod gocache npm electron; do args+=(-v "${cache}/${dir}:/cache/${dir}"); done
 		args+=(-e GOMODCACHE=/cache/gomod -e GOCACHE=/cache/gocache
-			-e npm_config_cache=/cache/npm -e ELECTRON_CACHE=/cache/electron
-			-e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/zeclib)
+			-e npm_config_cache=/cache/npm -e ELECTRON_CACHE=/cache/electron)
 	fi
 	# release/.env sits inside the directory mounted at /release, so it is
 	# covered with an empty filesystem there.
@@ -441,6 +471,9 @@ run_stage() {
 	*) die "unknown STAGE_SECRETS: ${STAGE_SECRETS}" ;;
 	esac
 	for v in "${CONTAINER_VARS[@]}"; do args+=(-e "${v}=${!v:-}"); done
+	for v in "${OPTIONAL_CONTAINER_VARS[@]}"; do
+		[[ -n "${!v:-}" ]] && args+=(-e "${v}=${!v}")
+	done
 	# A credential is passed by name alone: docker then takes the value from
 	# its own environment, which keeps it out of the docker command line.
 	local -a forward=()
@@ -479,21 +512,83 @@ need_rust() {
 		die "the builder image has no Rust toolchain: rebuild it with --build-image"
 }
 
-# build_zeclib <goos> <goarch>: compile zeclib's static library for one
-# desktop target from the export and stage it where
-# wallet/asset/zec/zeclib/internal/ffi links it from (zeclib/build.sh
-# --target). It runs before every Go build that carries the zec tag; the
-# Android bind builds its own (wallet/android/bind.sh). The bundled SQLite and libsecp256k1 are C, so the
-# cc crate gets the target's compiler and archiver: the same cross compilers
-# the Go build uses. The cargo registry and the target directory are shared
-# caches (CARGO_HOME, CARGO_TARGET_DIR from run_stage); cargo rebuilds what
-# the export changed. CARGO_BUILD_JOBS on the host bounds the parallelism, and
-# with it the memory a build takes.
-build_zeclib() {
+# zeclib_stages <goos/goarch>...: on the host, compile zeclib's static
+# library for each target into out/<version>/zeclib/<goos>-<goarch>/, where
+# install_zeclib takes it from. Nothing with --no-zec.
+#
+# Compiling runs the build scripts and procedural macros of every crate in
+# rust/Cargo.lock, so it gets stages of its own, with no credential and with
+# the cargo caches and no other. zecfetch downloads the crates Cargo.lock
+# pins, which cargo checks against their checksums, and runs no crate's code.
+# zeclib compiles them with no network, a read-only export, the download
+# cache read-only, and out/<version>/zeclib the one place it writes besides
+# the target directory. The caller's stage settings are restored afterwards,
+# so a script calls this just before the stage that installs the library.
+zeclib_stages() {
 	with_zec || return 0
+	local secret_mode="$STAGE_SECRETS" private="$STAGE_PRIVATE" offline="$STAGE_OFFLINE" cargo="$STAGE_CARGO"
+	local -a vars=("${STAGE_SECRET_VARS[@]+"${STAGE_SECRET_VARS[@]}"}")
+	local -a files=("${STAGE_SECRET_FILES[@]+"${STAGE_SECRET_FILES[@]}"}")
+	local -a workspace=("${STAGE_WORKSPACE[@]+"${STAGE_WORKSPACE[@]}"}")
+	local -a mount=("${STAGE_MOUNT[@]+"${STAGE_MOUNT[@]}"}")
+	rm -rf "${OUT_DIR}/zeclib"
+	stage_credentials none
+	STAGE_MOUNT=()
+	stage_workspace src:ro
+	stage_cargo rw
+	STAGE_OFFLINE=0
+	run_stage zecfetch
+	stage_workspace src:ro zeclib
+	stage_cargo ro
+	stage_offline
+	run_stage zeclib "$@"
+	STAGE_SECRETS="$secret_mode" STAGE_PRIVATE="$private" STAGE_OFFLINE="$offline" STAGE_CARGO="$cargo"
+	STAGE_SECRET_VARS=("${vars[@]+"${vars[@]}"}") STAGE_SECRET_FILES=("${files[@]+"${files[@]}"}")
+	STAGE_WORKSPACE=("${workspace[@]+"${workspace[@]}"}") STAGE_MOUNT=("${mount[@]+"${mount[@]}"}")
+}
+
+ZECLIB_DIR=wallet/asset/zec/zeclib
+ZECLIB_MANIFEST="${ZECLIB_DIR}/rust/Cargo.toml"
+
+# cargo_home: link the shared download cache into the stage's cargo home,
+# which starts empty with the stage (run_stage). The crates are unpacked
+# there afresh, from the cached archives.
+cargo_home() {
+	local d
+	for d in registry/index registry/cache git/db; do
+		mkdir -p "${CARGO_HOME}/$(dirname "$d")"
+		ln -sfn "/cache/cargo/${d}" "${CARGO_HOME}/${d}"
+	done
+}
+
+# stage_zecfetch: download the crates rust/Cargo.lock pins (zeclib_stages).
+stage_zecfetch() {
+	need_rust
+	cargo_home
+	log "fetching zeclib's crates"
+	cargo fetch --locked --manifest-path "$ZECLIB_MANIFEST"
+}
+
+# stage_zeclib <goos/goarch>...: compile zeclib for each target
+# (zeclib_stages).
+stage_zeclib() {
+	need_rust
+	cargo_home
+	export CARGO_NET_OFFLINE=true
+	local target
+	for target in "$@"; do build_zeclib "${target%/*}" "${target#*/}"; done
+}
+
+# build_zeclib <goos> <goarch>: compile zeclib's static library for one
+# target from the export into /work/zeclib/<goos>-<goarch>/ (zeclib/build.sh
+# --target --out). The bundled SQLite and libsecp256k1 are C, so the cc crate
+# gets the target's compiler and archiver: the same cross compilers the Go
+# build uses, and for Android the NDK's at the API level wallet/android/bind.sh
+# binds for. The target directory persists across runs (run_stage); cargo
+# rebuilds what the export changed.
+build_zeclib() {
 	local goos="$1" goarch="$2"
 	local -a env=()
-	need_rust
 	case "${goos}/${goarch}" in
 	linux/amd64) env=(TARGET_CC=gcc TARGET_AR=ar) ;;
 	linux/arm64) env=(TARGET_CC=aarch64-linux-gnu-gcc TARGET_AR=aarch64-linux-gnu-ar) ;;
@@ -508,11 +603,51 @@ build_zeclib() {
 		env=(PATH="/opt/osxcross/bin:$PATH" TARGET_CC="$cc" TARGET_AR=llvm-ar SDKROOT="${sdks[0]}"
 			MACOSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET")
 		;;
+	android/arm64)
+		local ndkbin="${ANDROID_NDK_HOME:-/nonexistent}/toolchains/llvm/prebuilt/linux-x86_64/bin" api
+		api="$(sed -n 's/^androidapi=//p' wallet/android/bind.sh)"
+		[[ "$api" =~ ^[0-9]+$ ]] || die "cannot read androidapi from wallet/android/bind.sh"
+		[[ -x "${ndkbin}/aarch64-linux-android${api}-clang" ]] ||
+			die "the builder image has no NDK clang for API ${api}; rerun with --build-image"
+		env=(TARGET_CC="${ndkbin}/aarch64-linux-android${api}-clang" TARGET_AR="${ndkbin}/llvm-ar"
+			LLVM_OBJCOPY="${ndkbin}/llvm-objcopy" LLVM_AR="${ndkbin}/llvm-ar")
+		;;
 	*) die "no zeclib build for ${goos}/${goarch}" ;;
 	esac
-	[[ -n "${CARGO_BUILD_JOBS:-}" ]] || unset CARGO_BUILD_JOBS
 	log "building zeclib for ${goos}/${goarch}"
-	env "${env[@]}" wallet/asset/zec/zeclib/build.sh --target "${goos}/${goarch}"
+	env "${env[@]}" "${ZECLIB_DIR}/build.sh" --target "${goos}/${goarch}" --out "/work/zeclib/${goos}-${goarch}"
+}
+
+# install_zeclib <goos> <goarch>: in a build stage, put the library a zeclib
+# stage built for the target, and its stamp, where internal/ffi links them
+# from. It runs before every Go build that carries the zec tag.
+install_zeclib() {
+	with_zec || return 0
+	local goos="$1" goarch="$2"
+	local from="/work/zeclib/${goos}-${goarch}" stamp="libstamp_${goos}_${goarch}.go"
+	[[ -f "${from}/libzeclib.a" && -f "${from}/${stamp}" ]] || die "no zeclib build for ${goos}/${goarch} in out/${VERSION}/zeclib"
+	mkdir -p "${ZECLIB_DIR}/lib/${goos}-${goarch}"
+	cp "${from}/libzeclib.a" "${ZECLIB_DIR}/lib/${goos}-${goarch}/"
+	cp "${from}/${stamp}" "${ZECLIB_DIR}/internal/ffi/"
+}
+
+# carries_zec <file>: whether the Go binary or library <file> was built with
+# the zec tag. The tag adds the cgo package that links zeclib, and Go keeps
+# the names of its functions in every binary, stripped or not.
+carries_zec() {
+	LC_ALL=C grep -aqF 'github.com/bisoncraft/caribou/wallet/asset/zec/zeclib/internal/ffi.' "$1"
+}
+
+# write_build_tags <dir>: record in <dir>/BUILD-TAGS the optional backends
+# this build carries, one per line. release.sh publishes a platform's
+# artifacts only when they carry all of them, also when a skipped platform
+# left them from an earlier run.
+write_build_tags() {
+	{
+		with_xmr && echo xmr
+		with_zec && echo zec
+		true
+	} >"$1/BUILD-TAGS"
 }
 
 build_ui() {

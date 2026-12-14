@@ -63,7 +63,7 @@ rerun with --build-image."
 		local adir="${out}/${arch}" res="${out}/${arch}/mac"
 		mkdir -p "$res"
 		local cc; case "$arch" in amd64) cc=o64-clang ;; arm64) cc=oa64-clang ;; esac
-		build_zeclib darwin "$arch"
+		install_zeclib darwin "$arch"
 
 		log "building caribou for darwin/${arch}"
 		# The XMR dylib's install name is @executable_path/..., so the loader
@@ -118,6 +118,7 @@ rerun with --build-image."
 	done
 	rm -rf "$eldir"
 
+	write_build_tags "$out"
 	log "artifacts:"
 	ls -1 "$out" >&2
 }
@@ -136,11 +137,13 @@ host_main() {
 	load_env
 	signing_credentials apple
 	export_source
-	local arch
+	local arch targets=()
 	for arch in $ARCHS; do
 		stage_xmr_libs "darwin-${arch}" libmonero_wallet2_api_c.dylib
+		targets+=("darwin/${arch}")
 	done
 	ensure_image
+	zeclib_stages "${targets[@]}"
 	run_stage build $want_zip
 }
 

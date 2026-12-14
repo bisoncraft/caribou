@@ -485,7 +485,8 @@ Requirements:
 
   ```sh
   cargo install uniffi-bindgen-go \
-    --git https://github.com/NordSecurity/uniffi-bindgen-go --tag v0.7.1+v0.31.0
+    --git https://github.com/NordSecurity/uniffi-bindgen-go \
+    --rev 0b7fb4ceef12021bd7f790cc516fa9133e001813   # tag v0.7.1+v0.31.0
   ```
 
 From this directory:
@@ -531,9 +532,10 @@ the exception. gomobile binds iOS as a static archive that leaves the
 library's symbols undefined, and the device and simulator builds share a GOOS
 and GOARCH, so `wallet/ios/bind.sh` merges the library into each slice of
 the framework it builds. `wallet/android/bind.sh` builds the Android library
-itself. Release builds compile the library for every target from the commit
-being released (`release/common.sh`, `build_zeclib`), with the Rust
-toolchain that `release/Dockerfile` pins.
+itself, unless it is staged already. Release builds compile the library for
+every target from the commit being released, in stages that hold no
+credential and have no network (`release/common.sh`, `zeclib_stages`), with
+the Rust toolchain that `release/Dockerfile` pins.
 
 The librustzcash crates are pinned to exact versions in `rust/Cargo.toml`
 because they are released as a matched set. The `uniffi` crate and

@@ -25,10 +25,14 @@ Every release build also carries the `zec` tag. Zcash's backend, zeclib, is
 a Rust library linked statically, and nothing prebuilt is involved: each
 build compiles it for its target from the exported commit
 (`wallet/asset/zec/zeclib/build.sh --target`), with the Rust toolchain the
-builder image pins, before the Go build. It takes about a minute per target
-once the dependencies are in the cargo cache. `CARGO_BUILD_JOBS` in the
-environment bounds the compiler processes, and with them the memory, a
-build takes.
+builder image pins, before the Go build. Compiling runs the build scripts and
+procedural macros of every crate in `Cargo.lock`, so it has containers of its
+own: one downloads the pinned crates, and the next compiles them with no
+network, no credential, the export read-only and `out/<version>/zeclib/` the
+one place it writes. The build stage then only copies the library in. It
+takes about a minute per target once the dependencies are in the cargo
+cache. `CARGO_BUILD_JOBS` in the environment bounds the compiler processes,
+and with them the memory, a build takes.
 
 ## How a build runs
 
@@ -68,7 +72,10 @@ as not set.
 Toolchain caches (Go modules and build cache, npm, Electron) persist in
 `release/out/.cache` across runs. Every container gets a home directory of
 its own that ends with it, so a configuration file a tool writes there, such
-as Go's `go/env` or npm's `.npmrc`, cannot reach a later build. Gradle's
+as Go's `go/env` or npm's `.npmrc`, cannot reach a later build. The cargo
+download cache and zeclib's target directory persist there too, and only
+the two zeclib containers see them; cargo's home, where it reads its
+configuration, is the container's own. Gradle's
 home, `release/out/.gradle`, starts empty on every Android build.
 `release/out` and `release/.env` are gitignored.
 
@@ -217,7 +224,8 @@ and are not built.
 
 **Android.** `package-android.sh` builds the mobile web bundle, binds the Go
 core with gomobile (`wallet/android/bind.sh`, at the gomobile version pinned
-in `go.mod`, after building zeclib for arm64 with the NDK's clang), and runs the Gradle build in `wallet/android` for the mainnet
+in `go.mod`, with zeclib built for arm64 with the NDK's clang in the zeclib
+containers), and runs the Gradle build in `wallet/android` for the mainnet
 flavor. Gradle is the version the committed wrapper names, checked against
 `distributionSha256Sum`, and every plugin and library it resolves is checked
 against `wallet/android/gradle/verification-metadata.xml`. Two artifacts come
@@ -303,8 +311,9 @@ Go, Node and Rust against the ones pinned in `release/Dockerfile`, verifies
 the two iOS XMR libraries against `SHA256SUMS`, and then runs
 `wallet/ios/bind.sh`, which also builds zeclib for the device and the two
 simulator architectures (Rust targets `aarch64-apple-ios`,
-`aarch64-apple-ios-sim` and `x86_64-apple-ios`) and merges it into the Go
-framework, then XcodeGen and `wallet/ios/release.sh` in the export. The result is
+`aarch64-apple-ios-sim` and `x86_64-apple-ios`), with a cargo home of its
+own and none of the environment's Rust flags or wrappers, and merges it into
+the Go framework, then XcodeGen and `wallet/ios/release.sh` in the export. The result is
 `out/<version>/ios/Caribou-<version>-<build>.ipa` and a zip of its debug
 symbols. Before anything is uploaded, the script checks the signature of the
 app and both embedded frameworks, that the signer is a distribution

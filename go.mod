@@ -186,4 +186,7 @@ tool (
 // version that still holds googleapis/rpc, and its go mod tidy then fails
 // with an ambiguous import. gomobile copies replace directives into that
 // module, so every version is replaced with the first one after the split.
+// A dependency that needs a newer package of the monolithic genproto gets this
+// version too, and fails to compile with an error that does not point here:
+// the version in this line is then the one to raise.
 replace google.golang.org/genproto => google.golang.org/genproto v0.0.0-20230526203410-71b5a4ffd15e

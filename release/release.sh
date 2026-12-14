@@ -99,6 +99,17 @@ shopt -s nullglob
 cp "${OUT_DIR}"/linux/*.{deb,tar.gz} "${OUT_DIR}"/windows/*.{exe,zip} "${OUT_DIR}"/darwin/*.{dmg,zip} \
 	"${OUT_DIR}"/cli/*.{tar.gz,zip} "$dist/" 2>/dev/null || true
 shopt -u nullglob
+# A platform skipped in this run contributes what an earlier run left, which
+# may be a --no-xmr or --no-zec build. A release carries both backends.
+if [[ "$publish" == 1 ]]; then
+	for platform in linux windows darwin cli; do
+		[[ -d "${OUT_DIR}/${platform}" ]] || continue
+		for tag in xmr zec; do
+			grep -qx "$tag" "${OUT_DIR}/${platform}/BUILD-TAGS" 2>/dev/null ||
+				die "${OUT_DIR}/${platform}/BUILD-TAGS does not list ${tag} (a --no-${tag} build, or one made before the file existed); build ${platform} again"
+		done
+	done
+fi
 # The APK is taken only from the Android build this run made, by the one name
 # package-android.sh gives it, and only if the SHA256SUMS that script wrote
 # after its last check lists it and still matches. With --skip-android an APK

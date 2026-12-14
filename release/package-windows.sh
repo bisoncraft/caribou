@@ -38,7 +38,7 @@ stage_build() {
 
 	windows_resources "$APP" "$ARCH"
 	xmr_import_lib "$ARCH"
-	build_zeclib windows "$ARCH"
+	install_zeclib windows "$ARCH"
 
 	log "building ${APP}.exe for windows/${ARCH}"
 	# /opt/winsdk holds a stub EventToken.h: webview_go's bundled WebView2.h
@@ -86,6 +86,7 @@ stage_build() {
 	audit_installer "${out}/${base}-setup.exe"
 	rm -rf "$stage" "$plugins"
 
+	write_build_tags "$out"
 	log "artifacts:"
 	ls -1 "$out" >&2
 }
@@ -132,6 +133,7 @@ host_main() {
 	export_source
 	stage_xmr_libs "windows-${ARCH}" libmonero_wallet2_api_c.dll
 	ensure_image
+	zeclib_stages "windows/${ARCH}"
 	run_stage build
 }
 

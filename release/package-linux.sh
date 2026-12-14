@@ -49,7 +49,7 @@ stage_build() {
 
 	build_ui
 	go_tags
-	build_zeclib linux "$DEB_ARCH"
+	install_zeclib linux "$DEB_ARCH"
 
 	log "building ${APP} for linux/${DEB_ARCH}"
 	CGO_ENABLED=1 GOOS=linux GOARCH="$DEB_ARCH" \
@@ -106,6 +106,7 @@ stage_build() {
 	sed -e "s|@VERSION@|${VERSION}|" -e "s|@DEB@|${debname}.deb|" -e "s|@SNAP_BASE@|core${BASE%%.*}|" \
 		/release/linux/snapcraft.yaml.in >"${out}/snap/snapcraft.yaml"
 
+	write_build_tags "$out"
 	log "artifacts:"
 	ls -1 "$out" >&2
 }
@@ -130,6 +131,7 @@ host_main() {
 		select_image 22.04
 	fi
 	ensure_image
+	zeclib_stages "linux/${DEB_ARCH}"
 	run_stage build
 
 	if [[ "$test_install" == 1 ]]; then
@@ -146,7 +148,7 @@ host_main() {
 }
 
 if [[ "${1:-}" == "--stage" ]]; then
-	"stage_$2"
+	"stage_$2" "${@:3}"
 else
 	host_main "$@"
 fi

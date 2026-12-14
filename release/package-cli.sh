@@ -60,6 +60,7 @@ rerun with --build-image."
 		build_target "${target%/*}" "${target#*/}" "$out"
 	done
 
+	write_build_tags "$out"
 	log "artifacts:"
 	ls -1 "$out" >&2
 }
@@ -87,7 +88,7 @@ build_target() {
 	esac
 	# The system tray build is Windows only.
 	if [[ "$os" == windows ]]; then go_tags systray; else go_tags; fi
-	build_zeclib "$os" "$arch"
+	install_zeclib "$os" "$arch"
 
 	mkdir -p "$dir"
 	log "building ${exe} for ${os}/${arch}"
@@ -141,6 +142,8 @@ host_main() {
 		select_image 22.04
 	fi
 	ensure_image
+	# shellcheck disable=SC2086 # TARGETS is a list of words
+	zeclib_stages $TARGETS
 	run_stage build
 }
 
