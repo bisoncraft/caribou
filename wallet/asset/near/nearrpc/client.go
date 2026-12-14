@@ -328,6 +328,25 @@ func (c *Client) NoEndpointServes(ctx context.Context, method string, params int
 	return true
 }
 
+// allAnswerUnknownTx reports whether every endpoint of c, each asked once,
+// answers the transaction status request body with UNKNOWN_TRANSACTION. Any
+// other answer, an error included, or an empty endpoint list reports false.
+func (c *Client) allAnswerUnknownTx(ctx context.Context, body []byte) bool {
+	c.mtx.Lock()
+	eps := make([]*rpcEndpoint, len(c.endpoints))
+	copy(eps, c.endpoints)
+	c.mtx.Unlock()
+	if len(eps) == 0 {
+		return false
+	}
+	for _, ep := range eps {
+		if _, _, err := c.doRequest(ctx, ep.url, body); !IsUnknownTransaction(err) {
+			return false
+		}
+	}
+	return true
+}
+
 // endpointKey normalizes an endpoint URL for duplicate detection: the
 // scheme and host compared without regard to case, a default port
 // dropped, and trailing slashes removed from the path. An unparsable URL

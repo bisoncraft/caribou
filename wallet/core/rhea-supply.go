@@ -1070,8 +1070,40 @@ func recordListed(leg *db.RheaLeg, hashes []string) {
 	if len(hashes) > 0 && !leg.SawNearHashes && len(leg.NearTxHashes) == 0 && len(leg.ListedNearTxHashes) == 0 {
 		leg.ListedComplete = true
 	}
+	// A transaction listed again is read like any other: its unknown
+	// record no longer holds.
+	leg.UnknownNearTxs = slices.DeleteFunc(leg.UnknownNearTxs, func(u db.RheaUnknownTx) bool {
+		return slices.Contains(hashes, u.Hash)
+	})
 	leg.SawNearHashes = leg.SawNearHashes || len(leg.NearTxHashes) > 0 || len(hashes) > 0
 	leg.ListedNearTxHashes = listedHashes(leg, hashes)
+}
+
+// excludedHashes returns the dropped transactions of a supply leg recorded
+// unknown on every endpoint (RheaLeg.UnknownNearTxs) that are not on
+// current, in record order. They are not read while they stay dropped.
+func excludedHashes(leg *db.RheaLeg, current []string) []string {
+	var out []string
+	for _, u := range leg.UnknownNearTxs {
+		if !slices.Contains(current, u.Hash) {
+			out = append(out, u.Hash)
+		}
+	}
+	return out
+}
+
+// addUnknownTxs records new unknown-everywhere observations on a leg,
+// skipping a hash already recorded, and reports whether it added any.
+func addUnknownTxs(leg *db.RheaLeg, us []db.RheaUnknownTx) bool {
+	var added bool
+	for _, u := range us {
+		if slices.ContainsFunc(leg.UnknownNearTxs, func(x db.RheaUnknownTx) bool { return x.Hash == u.Hash }) {
+			continue
+		}
+		leg.UnknownNearTxs = append(leg.UnknownNearTxs, u)
+		added = true
+	}
+	return added
 }
 
 // rheaMaxReportedHashes bounds each hash list of a 1Click status that
@@ -1270,10 +1302,10 @@ func (e *rheaEngine) pollSupply(ctx context.Context, op *RheaOp) error {
 		// reported with NEAR transactions may follow a delivery the
 		// recipient kept, and once 1Click has named NEAR transactions a
 		// delivery may have run, so setOpLeg sends a FAILED or REFUNDED
-		// status to receipt attribution: the operation ends in it only on
-		// the evidence pollAttributing and attributeOp require (the
+		// status to receipt attribution: the operation ends REFUNDED only
+		// on the evidence pollAttributing and attributeOp require (the
 		// delivery returned to the verifier in full, or no transaction
-		// 1Click ever listed carrying it).
+		// 1Click ever listed carrying it), and never ends FAILED there.
 		recordListed(o.Leg, hashes)
 		l.adopt(status.Status)
 		if r := status.SwapDetails.RefundReason; r != "" {
@@ -1384,8 +1416,9 @@ func (e *rheaEngine) applyOpTimeout(id string) {
 // outcome is attributed: the reported status is recorded on the leg, and a
 // corrected list of NEAR transactions replaces the old one and restarts
 // attribution, which otherwise backs off while it stays unresolved. A
-// reported REFUNDED or FAILED with no listed transaction carrying the
-// delivery ends the operation in that state (see attributeOp). A 1Click
+// reported REFUNDED with no listed transaction carrying the delivery ends
+// the operation REFUNDED; a reported FAILED with that evidence leaves it
+// unresolved with final evidence (see attributeOp). A 1Click
 // refund reported after a located delivery (the recipient rejected it and
 // the verifier refunded the deposit, U3) ends the operation as REFUNDED
 // only on positive evidence: a unique, final, fully readable delivery
@@ -1921,20 +1954,27 @@ func deliveryReceipt(tree *rhea.TxTree, p *supplyAttributionParams) string {
 // the same current pair of lists. A transaction 1Click listed earlier but
 // no longer lists can only block: it must read final and fully reported
 // and carry no delivery to the recipient with this operation's message,
-// or the supply stays unresolved.
+// or be recorded unknown on every endpoint past the quote deadline
+// (RheaLeg.UnknownNearTxs), or the supply stays unresolved. A union over
+// the bound with a current list within it reads the current list only: a
+// final delivery there makes the supply dismissible (EvidenceFinal), and is
+// not credited.
 //
 // status is the 1Click status read in the current pass, already recorded on
 // the operation, or nil when none was read. Only a list from a status read
 // in the pass establishes a no-account proof. When the status is a
 // reported REFUNDED or FAILED, the union is complete
 // (RheaLeg.ListedComplete), every transaction in it, the operation's own
-// deposit included, reads final and fully reported, and none carries a
-// delivery to the recipient with this operation's token and message under
-// any intent, the operation ends in the reported state
-// (RheaOp.ReportedEnd), with no ledger events. That
-// ending trusts 1Click's report, as adopting a terminal status for a
-// supply with no listed transactions does. It is stored only if the
-// recorded status and both lists still match the ones read.
+// deposit included, reads final and fully reported or is excluded as
+// unknown, and none carries a delivery to the recipient with this
+// operation's token and message under any intent: a REFUNDED then ends the
+// operation (RheaOp.ReportedEnd), with no ledger events, and a FAILED
+// leaves it unresolved with final evidence, still polled in case 1Click
+// recovers the swap. The REFUNDED ending trusts 1Click's report, as
+// adopting a terminal status for a supply with no listed transactions
+// does. Every outcome is stored only if the current lists, the union and
+// the exclusions still match the ones read, and an outcome resting on the
+// reported status only if the recorded status does too.
 func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, status *intents.StatusResponse) error {
 	hashes, intentHashes := op.Leg.NearTxHashes, op.Leg.IntentHashes
 	if len(hashes) == 0 && status == nil {
@@ -1958,12 +1998,21 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, status *intent
 	}
 	fresh := status != nil
 	current := hashes
-	hashes = listedHashes(op.Leg, current)
+	union := listedHashes(op.Leg, current)
+	hashes = union
 	listed := make(map[string]bool, len(current))
 	for _, h := range current {
 		listed[h] = true
 	}
-	if len(hashes) > rheaMaxReportedHashes || len(intentHashes) > rheaMaxReportedHashes {
+	// A union over the bound with a current list within it reads the
+	// current list only: its delivery can make the supply dismissible, but
+	// is never credited, since a dropped transaction is not read.
+	overBound := len(union) > rheaMaxReportedHashes && len(current) <= rheaMaxReportedHashes &&
+		len(intentHashes) <= rheaMaxReportedHashes
+	if overBound {
+		hashes = current
+	}
+	if !overBound && (len(hashes) > rheaMaxReportedHashes || len(intentHashes) > rheaMaxReportedHashes) {
 		reason := fmt.Sprintf("1Click listed more than %d NEAR transactions or intents; not read", rheaMaxReportedHashes)
 		if _, err := e.updateOp(op.ID, func(o *RheaOp) bool {
 			if !supplyAttributing(o) || (o.State == db.RheaStateDeliveryUnresolved && o.Notes == reason) {
@@ -2021,17 +2070,34 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, status *intent
 	// transaction than the one asked for) keeps the attribution unresolved.
 	// The operation's own deposit, which the wallet sent, is not read for a
 	// delivery. Before a reported REFUNDED or FAILED can end the operation
-	// it is read too (depositNoDelivery), and must be established like any
-	// other transaction; until it is, the operation is not ended. Evidence
+	// or make its evidence final, it is read too (depositNoDelivery), and
+	// must be established like any other transaction. Evidence
 	// that the recipient kept tokens is taken from every candidate, even
 	// when the selection is ambiguous.
+	//
+	// A dropped transaction (no longer on the current list) that every
+	// regular and archival endpoint reports unknown after the quote
+	// deadline is recorded (RheaLeg.UnknownNearTxs) and no longer read or
+	// counted while it stays dropped. Any other dropped transaction blocks
+	// as before: one that carries a delivery, and one that cannot yet be
+	// established.
 	negative := status != nil && (status.Status == intents.StatusRefunded || status.Status == intents.StatusFailed)
+	statusName := op.Leg.Status
+	if status != nil {
+		statusName = status.Status
+	}
+	excluded := excludedHashes(op.Leg, current)
+	isExcluded := make(map[string]bool, len(excluded))
+	for _, h := range excluded {
+		isExcluded[h] = true
+	}
 	var matches []*rhea.TxTree
 	var errs []string
 	var depositErr string
+	var observed []db.RheaUnknownTx
 	seen := make(map[string]bool, len(hashes))
 	for _, h := range hashes {
-		if seen[h] {
+		if seen[h] || isExcluded[h] {
 			continue
 		}
 		seen[h] = true
@@ -2045,6 +2111,14 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, status *intent
 		}
 		tree, err := e.listedTree(ctx, h, rheaVerifier)
 		if err != nil {
+			if !listed[h] && nearrpc.IsUnknownTransaction(err) && e.now().After(op.Leg.Deadline) &&
+				e.chain.TxUnknownEverywhere(ctx, h, rheaVerifier) {
+				observed = append(observed, db.RheaUnknownTx{
+					Hash: h, CheckedAt: e.now(), Status: statusName,
+					NearTxHashes: slices.Clone(current), IntentHashes: slices.Clone(intentHashes),
+				})
+				continue
+			}
 			errs = append(errs, fmt.Sprintf("%s: %v", h, err))
 			continue
 		}
@@ -2124,19 +2198,35 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, status *intent
 	if len(matches) != 1 || len(errs) > 0 {
 		result.VerifierRefunded = false
 	}
-	// A reported REFUNDED or FAILED ends the operation when every
-	// transaction ever listed, the deposit included, was established as
-	// carrying no delivery, and the union is known to hold every list.
-	var ending string
-	if negative && op.Leg.ListedComplete && len(errs) == 0 && depositErr == "" && len(matches) == 0 && len(hashes) > 0 &&
-		sameStrings(status.SwapDetails.NearTxHashes, current) && sameStrings(status.SwapDetails.IntentHashes, intentHashes) {
-		ending = status.Status
+	deliveryFinal := len(errs) == 0 && len(matches) == 1 && result.final
+	// Every transaction ever listed, the deposit included, was established
+	// as carrying no delivery (or excluded as unknown everywhere), and the
+	// union is known to hold every list observed.
+	noDelivery := negative && op.Leg.ListedComplete && !overBound && len(errs) == 0 && depositErr == "" &&
+		len(matches) == 0 && len(union) > 0 &&
+		sameStrings(status.SwapDetails.NearTxHashes, current) && sameStrings(status.SwapDetails.IntentHashes, intentHashes)
+	// A reported REFUNDED then ends the operation. New observations are
+	// stored first, by this pass; the ending follows on the next.
+	if noDelivery && status.Status == intents.StatusRefunded && len(observed) == 0 {
+		return e.endReported(op, status, current, intentHashes, union, excluded)
 	}
-	if ending != "" {
-		return e.endReported(op, status, current, intentHashes, hashes)
+	// A reported FAILED does not: the deposit reached 1Click, and FAILED
+	// does not say it was returned, so 1Click may still recover the swap.
+	// The operation stays unresolved and polled, its evidence final.
+	failedFinal := noDelivery && status.Status == intents.StatusFailed
+	if failedFinal {
+		result = unresolved("1Click reports FAILED, and none of the %d NEAR transactions it listed carries the delivery; "+
+			"still followed in case 1Click recovers the swap", len(union))
+	}
+	if overBound {
+		mca := result.MCA
+		result = unresolved("1Click listed more than %d NEAR transactions; only the current list was read, "+
+			"and its delivery is not credited", rheaMaxReportedHashes)
+		result.MCA = mca
+		result.Received = received
 	}
 	unresolvedState := result.State == db.RheaStateDeliveryUnresolved
-	evidenceFinal := unresolvedState && len(errs) == 0 && len(matches) == 1 && result.final
+	evidenceFinal := (unresolvedState && deliveryFinal) || failedFinal
 	// Once the one reported tree carrying the delivery is final and fully
 	// reported, the delivery's transfers through the MCA are ledger
 	// events, whatever the outcome: the delivery in, the supply transfer
@@ -2148,7 +2238,7 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, status *intent
 	if ledgerMCA == "" && !op.Creation {
 		ledgerMCA = op.MCA
 	}
-	if len(errs) == 0 && len(matches) == 1 && result.final && ledgerMCA != "" {
+	if deliveryFinal && ledgerMCA != "" {
 		if root := deliveryReceipt(matches[0], params); root != "" {
 			var lerr error
 			if ledger, lerr = e.ledgerEvents(ctx, matches[0], matches[0].Subtree(root), op.TokenID, ledgerMCA); lerr != nil {
@@ -2158,16 +2248,29 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, status *intent
 	}
 	var ledgerErr error
 	var proof *db.RheaNoAccountProof
-	if fresh && evidenceFinal && op.Creation && op.NoAccountProof == nil && result.MCA == "" {
+	if fresh && evidenceFinal && !overBound && len(matches) == 1 && op.Creation && op.NoAccountProof == nil && result.MCA == "" {
 		var perr error
 		if proof, perr = e.noAccountProof(ctx, op, matches[0]); perr != nil {
 			e.log.Meter("no-account:"+op.ID, 30*time.Minute).Infof("Creation supply %s still holds the creation guard: %v", op.ID, perr)
 		}
 	}
+	// The outcome is stored only for the lists and exclusions it was read
+	// from: if a concurrent pass changed the current transaction or intent
+	// list, the union, or the recorded exclusions, or the reported status
+	// a FAILED outcome rests on, nothing is stored and the next pass reads
+	// again.
+	var stale bool
 	updated, err := e.updateOp(op.ID, func(o *RheaOp) bool {
 		if !supplyAttributing(o) {
 			return false
 		}
+		if !sameStrings(o.Leg.NearTxHashes, current) || !sameStrings(o.Leg.IntentHashes, intentHashes) ||
+			!sameStrings(listedHashes(o.Leg, current), union) || !sameStrings(excludedHashes(o.Leg, current), excluded) ||
+			(failedFinal && (o.Leg.Status != intents.StatusFailed || o.Leg.Inferred)) {
+			stale = true
+			return false
+		}
+		observedAdded := addUnknownTxs(o.Leg, observed)
 		// Crediting a delivery claims its transaction and intent, checked
 		// and stored under opMtx with the attribution: a delivery already
 		// credited to another operation leaves this one unresolved,
@@ -2176,7 +2279,7 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, status *intent
 			if holder := e.creditHolder(o.ID, result.tx, result.intent); holder != "" {
 				reason := fmt.Sprintf("the delivery in %s is already credited to operation %s", result.tx, holder)
 				unresolvedState = true
-				changed := o.State != db.RheaStateDeliveryUnresolved || o.Notes != reason || o.EvidenceFinal
+				changed := observedAdded || o.State != db.RheaStateDeliveryUnresolved || o.Notes != reason || o.EvidenceFinal
 				o.State, o.Notes, o.EvidenceFinal = db.RheaStateDeliveryUnresolved, reason, false
 				o.Leg.VerifierRefunded = false
 				return changed
@@ -2188,12 +2291,11 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, status *intent
 			ledgerErr = err
 			return false
 		}
-		changed := added || o.State != result.State || o.Notes != result.Reason || o.EvidenceFinal != evidenceFinal
+		changed := observedAdded || added || o.State != result.State || o.Notes != result.Reason || o.EvidenceFinal != evidenceFinal
 		o.State = result.State
 		o.Notes = result.Reason
 		o.EvidenceFinal = evidenceFinal
-		if proof != nil && o.NoAccountProof == nil && sameStrings(o.Leg.NearTxHashes, current) &&
-			sameStrings(listedHashes(o.Leg, current), hashes) {
+		if proof != nil && o.NoAccountProof == nil {
 			o.NoAccountProof = proof
 			changed = true
 		}
@@ -2235,9 +2337,20 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, status *intent
 	if ledgerErr != nil {
 		return fmt.Errorf("supply %s: %w", op.ID, ledgerErr)
 	}
-	if unresolvedState {
+	if stale {
+		e.log.Infof("Supply %s: 1Click's lists, the recorded exclusions, or the status changed while it was attributed; reading again", op.ID)
+		return nil
+	}
+	for _, u := range observed {
+		e.log.Warnf("Supply %s: dropped NEAR transaction %s is unknown on every endpoint past the quote deadline; it no longer blocks attribution",
+			op.ID, u.Hash)
+	}
+	switch {
+	case unresolvedState && len(observed) == 0:
 		e.deferAttribution(op.ID, result.Reason)
-	} else {
+	default:
+		// A new exclusion can change the outcome: the next pass reads
+		// again without waiting.
 		e.clearAttributionBackoff(op.ID)
 	}
 	if updated != nil && updated.NoAccountProof != nil && op.NoAccountProof == nil {
@@ -2308,23 +2421,23 @@ func (e *rheaEngine) depositNoDelivery(ctx context.Context, op *RheaOp, p *suppl
 	return tree.EvidenceAvailable()
 }
 
-// endReported ends a supply in the REFUNDED or FAILED state 1Click
-// reported, once attributeOp has established that none of the transactions
-// read (listed, every one 1Click has listed) carries the delivery. It is
-// stored only if the operation is still attributed, its union is still
-// marked complete, its recorded status is the reported one, and its
-// current lists (current, intentHashes) and the union are still the ones
-// read; otherwise nothing is stored and the next
-// pass reads again. The ending records no ledger events, and a creation
-// supply ending this way no longer holds the creation guard or blocks
-// sweeps of its token.
-func (e *rheaEngine) endReported(op *RheaOp, status *intents.StatusResponse, current, intentHashes, listed []string) error {
+// endReported ends a supply REFUNDED on 1Click's report, once attributeOp
+// has established that none of the transactions 1Click has listed (listed,
+// less the dropped ones excluded as unknown on every endpoint) carries the
+// delivery. It is stored only if the operation is still attributed, its
+// union is still marked complete, its recorded status is the reported one,
+// and its current lists (current, intentHashes), the union, and the
+// exclusions are still the ones read; otherwise nothing is stored and the
+// next pass reads again. The ending records no ledger events, and a
+// creation supply ending this way no longer holds the creation guard or
+// blocks sweeps of its token.
+func (e *rheaEngine) endReported(op *RheaOp, status *intents.StatusResponse, current, intentHashes, listed, excluded []string) error {
 	reason := fmt.Sprintf("1Click reports %s, and none of the %d NEAR transactions it listed carries the delivery",
 		status.Status, len(listed))
 	updated, err := e.updateOp(op.ID, func(o *RheaOp) bool {
 		if !supplyAttributing(o) || !o.Leg.ListedComplete || o.Leg.Status != status.Status || o.Leg.Inferred ||
 			!sameStrings(o.Leg.NearTxHashes, current) || !sameStrings(o.Leg.IntentHashes, intentHashes) ||
-			!sameStrings(listedHashes(o.Leg, current), listed) {
+			!sameStrings(listedHashes(o.Leg, current), listed) || !sameStrings(excludedHashes(o.Leg, current), excluded) {
 			return false
 		}
 		o.State, o.Notes = status.Status, reason
@@ -2332,10 +2445,11 @@ func (e *rheaEngine) endReported(op *RheaOp, status *intents.StatusResponse, cur
 		o.Leg.Received, o.Leg.VerifierRefunded = false, false
 		o.Refunds = nil
 		o.ReportedEnd = &db.RheaReportedEnd{
-			Status:       status.Status,
-			At:           e.now(),
-			NearTxHashes: slices.Clone(listed),
-			IntentHashes: slices.Clone(intentHashes),
+			Status:              status.Status,
+			At:                  e.now(),
+			NearTxHashes:        slices.Clone(listed),
+			IntentHashes:        slices.Clone(intentHashes),
+			UnknownNearTxHashes: slices.Clone(excluded),
 		}
 		return true
 	})

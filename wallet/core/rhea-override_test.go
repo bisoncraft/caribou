@@ -215,6 +215,9 @@ func TestRheaCreationGuardOverride(t *testing.T) {
 	r, id = rig(t, old, intents.StatusSuccess)
 	r.chain.allErr = errors.New("quorum unavailable")
 	refused("no quorum", r, id)
+	r, id = rig(t, old, intents.StatusSuccess)
+	r.mock.clearStatus(supplyDepositAddr)
+	refused("1Click has no status", r, id)
 
 	// All present: the guard is released and nothing else changes.
 	r, id = rig(t, old, intents.StatusRefunded)
@@ -251,6 +254,53 @@ func TestRheaCreationGuardOverride(t *testing.T) {
 // TestRheaNonceOverrideLateExec attributes the operation's own exec found
 // after the unattributed-nonce override: the override stops no polling, so
 // the exec, its leg and its ledger events are recorded as without it.
+// TestRheaCreationGuardOverrideFailed releases the creation guard of a
+// creation supply 1Click reports FAILED with no listed transaction carrying
+// the delivery: that supply stays attributed, holding the guard, until the
+// override. The supply stays active afterwards.
+func TestRheaCreationGuardOverrideFailed(t *testing.T) {
+	raw := readRheaTestdata(t, "tx-create-supply-1aqcDa8Y.json")
+	r := newSupplyRig(t, true)
+	r.chain.txs[existingTxHash] = readRheaTestdata(t, "tx-supply-existing-Ey4MNC5d.json")
+	id := r.rig.core.rheaIdentities()[0]
+	if err := r.rig.db.StoreRheaOp(&RheaOp{
+		ID: "op", Kind: db.RheaOpSupply, State: intents.StatusProcessing, TokenID: usdtToken, Creation: true,
+		AccountManager: rhea.Mainnet.AccountManager, Identity: string(id.Identity), DerivationVersion: uint32(id.Version),
+		CreatedAt: time.Now(),
+		Leg: &db.RheaLeg{
+			DepositAddress: supplyDepositAddr, Recipient: rhea.Mainnet.AccountManager, Status: intents.StatusProcessing,
+			CustomRecipientMsg: createTreeMsg(t, raw), Deadline: time.Now().Add(time.Hour),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	poll := func() *RheaOp {
+		t.Helper()
+		r.elapse(rheaAttrMaxDelay)
+		cur, _ := r.rig.db.RheaOp("op")
+		_ = r.eng.pollSupply(tCtx, cur)
+		got, _ := r.rig.db.RheaOp("op")
+		return got
+	}
+	r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, existingTxHash)
+	poll()
+	r.mock.setStatus(supplyDepositAddr, intents.StatusFailed)
+	if got := poll(); !got.EvidenceFinal || got.State != db.RheaStateDeliveryUnresolved || r.eng.checkCreationGuard(id) == nil {
+		t.Fatalf("FAILED: %s final %t", got.State, got.EvidenceFinal)
+	}
+	r.elapse(rheaCreationOverrideAge)
+	got, err := r.rig.core.RheaOverrideOp(tCtx, "op", RheaAckCreationGuard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Override == nil || got.Override.ServiceStatus != intents.StatusFailed || !got.Active() || !supplyAttributing(got) {
+		t.Fatalf("override %+v active %t state %s", got.Override, got.Active(), got.State)
+	}
+	if err := r.eng.checkCreationGuard(id); err != nil {
+		t.Fatalf("guard held after the override: %v", err)
+	}
+}
+
 func TestRheaNonceOverrideLateExec(t *testing.T) {
 	r, op := unattributedWithdraw(t, intents.StatusPendingDeposit)
 	overrideAge(r, op, rheaUnattributedOverrideAge+time.Minute)
@@ -354,5 +404,63 @@ func TestRheaOverrideChangedEvidence(t *testing.T) {
 	}
 	if got := w.op(t, op.ID); got.Override != nil {
 		t.Fatal("override stored")
+	}
+}
+
+// TestRheaUnattributedOverrideNoStatus accepts the unattributed-nonce
+// override when 1Click has no status for the deposit address (404) past the
+// quote deadline, recording that it had none, and clears the operation's
+// attention mark for that state only.
+func TestRheaUnattributedOverrideNoStatus(t *testing.T) {
+	r, op := unattributedWithdraw(t, intents.StatusPendingDeposit)
+	if !needsAttention(op) {
+		t.Fatal("NONCE_CONSUMED_UNATTRIBUTED without attention")
+	}
+	overrideAge(r, op, rheaUnattributedOverrideAge+time.Minute)
+	r.mock.clearStatus(op.Leg.DepositAddress)
+	got, err := r.rig.core.RheaOverrideOp(tCtx, op.ID, RheaAckUnattributedNonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := got.Override; o == nil || o.ServiceStatus != rheaNoServiceStatus || !strings.Contains(o.Note, "had no status") ||
+		!got.Active() || got.State != db.RheaStateNonceConsumedUnattributed {
+		t.Fatalf("override %+v active %t state %s", got.Override, got.Active(), got.State)
+	}
+	if needsAttention(got) {
+		t.Fatal("acknowledged state still needs attention")
+	}
+	ops, err := r.rig.core.RheaOps()
+	if err != nil || len(ops) != 1 || ops[0].NeedsAttention {
+		t.Fatalf("listed: %v %+v", err, ops)
+	}
+	// A later unresolved state is not what the override acknowledged.
+	got.State = db.RheaStateExecuted
+	if !needsAttention(got) {
+		t.Fatal("override cleared attention for a later state")
+	}
+}
+
+// TestRheaNeedsAttention marks the operations whose state needs the user.
+func TestRheaNeedsAttention(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   *RheaOp
+		want bool
+	}{
+		{"unresolved supply", &RheaOp{Kind: db.RheaOpSupply, State: db.RheaStateDeliveryUnresolved}, true},
+		{"unresolved supply, guard overridden", &RheaOp{Kind: db.RheaOpSupply, State: db.RheaStateDeliveryUnresolved,
+			Override: &db.RheaOverride{Kind: db.RheaOverrideCreationGuard}}, true},
+		{"executed sweep", &RheaOp{Kind: db.RheaOpSweep, State: db.RheaStateExecuted}, true},
+		{"unattributed nonce", &RheaOp{Kind: db.RheaOpWithdraw, State: db.RheaStateNonceConsumedUnattributed}, true},
+		{"unattributed nonce, acknowledged", &RheaOp{Kind: db.RheaOpWithdraw, State: db.RheaStateNonceConsumedUnattributed,
+			Override: &db.RheaOverride{Kind: db.RheaOverrideUnattributedNonce}}, false},
+		{"refund being attributed", &RheaOp{Kind: db.RheaOpWithdraw, State: intents.StatusRefunded}, false},
+		{"refund on final evidence", &RheaOp{Kind: db.RheaOpWithdraw, State: intents.StatusRefunded, EvidenceFinal: true}, true},
+		{"supplied", &RheaOp{Kind: db.RheaOpSupply, State: db.RheaStateSupplied}, false},
+		{"dismissed", &RheaOp{Kind: db.RheaOpSupply, State: db.RheaStateDeliveryUnresolved, Dismissal: &db.RheaDismissal{}}, false},
+	} {
+		if got := needsAttention(tc.op); got != tc.want {
+			t.Errorf("%s: %t", tc.name, got)
+		}
 	}
 }

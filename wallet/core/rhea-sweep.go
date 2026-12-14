@@ -142,18 +142,69 @@ type rheaSweepPlan struct {
 	business     *rhea.Business
 }
 
-// supplyDelivering refuses a sweep of a token while a supply of it to the
-// MCA is delivered but not yet attributed: the delivery can still change
-// the MCA's balance of the token. A creation supply that can no longer
-// create an account (RheaOp.NoAccountProof) cannot reach this MCA.
-func supplyDelivering(active []*RheaOp, mca, tokenID string) error {
-	for _, op := range active {
-		if op.Kind == db.RheaOpSupply && op.TokenID == tokenID && supplyAttributing(op) &&
-			(op.MCA == mca || (op.MCA == "" && op.NoAccountProof == nil)) {
-			return fmt.Errorf("supply %s of this token is still being delivered", op.ID)
+// supplyDelivering refuses a sweep of a token in mca, the MCA bound to
+// identity under the account manager am, while a supply of the token to it
+// is delivered but not yet attributed: the delivery can still change the
+// MCA's balance of the token. ops is every stored operation; only active
+// supplies block. A creation supply that can no longer create an account
+// (RheaOp.NoAccountProof) cannot reach this MCA, and neither can an
+// overridden one whose effects are settled (overriddenCreationSettled).
+func supplyDelivering(ops []*RheaOp, mca, identity, am, tokenID string) error {
+	for _, op := range ops {
+		if !op.Active() || op.Kind != db.RheaOpSupply || op.TokenID != tokenID || !supplyAttributing(op) {
+			continue
 		}
+		if op.MCA != mca && (op.MCA != "" || op.NoAccountProof != nil || overriddenCreationSettled(ops, op, mca, identity, am)) {
+			continue
+		}
+		return fmt.Errorf("supply %s of this token is still being delivered", op.ID)
 	}
 	return nil
+}
+
+// overriddenCreationSettled reports whether a creation supply with no MCA,
+// whose creation guard the user released (RheaOverrideCreationGuard), can
+// no longer change the balance of mca. A binding of the identity alone
+// does not show that: the overridden delivery may itself have created mca,
+// with its receipts still running. It is settled when either:
+//
+//   - another creation supply of the same identity, derivation version
+//     and account manager is credited with creating mca (its attribution
+//     final, SUPPLIED, PARTIAL or STRANDED, naming mca), so a late delivery
+//     of the overridden supply is refused "Already bound" by the account
+//     manager and refunded to the verifier; or
+//   - the supply's own evidence is final (RheaOp.EvidenceFinal) and rests
+//     on trees read final: its union is within the bound, complete
+//     (RheaLeg.ListedComplete), and holds no transaction excluded as
+//     unknown on every endpoint (RheaLeg.UnknownNearTxs), so every
+//     transaction 1Click listed for it was read final and none of its
+//     receipts can still run. An exclusion is a point-in-time observation
+//     under a policy, not a final tree: a delivery landing under that hash
+//     later could still create mca.
+func overriddenCreationSettled(ops []*RheaOp, op *RheaOp, mca, identity, am string) bool {
+	if !op.Creation || op.Override == nil || op.Override.Kind != db.RheaOverrideCreationGuard {
+		return false
+	}
+	if op.EvidenceFinal && op.Leg != nil && op.Leg.ListedComplete && len(op.Leg.UnknownNearTxs) == 0 &&
+		len(op.Leg.ListedNearTxHashes) <= rheaMaxReportedHashes {
+		return true
+	}
+	if op.Identity != identity || op.AccountManager != am {
+		return false
+	}
+	for _, o := range ops {
+		if o.ID == op.ID || o.Kind != db.RheaOpSupply || !o.Creation || o.Leg == nil || o.Leg.CreditedTx == "" {
+			continue
+		}
+		if o.Identity != identity || o.AccountManager != am || o.DerivationVersion != op.DerivationVersion || o.MCA != mca {
+			continue
+		}
+		switch o.State {
+		case db.RheaStateSupplied, db.RheaStatePartial, db.RheaStateStranded:
+			return true
+		}
+	}
+	return false
 }
 
 // planSweep resolves a sweep of amount (token base units, empty for the
@@ -215,7 +266,11 @@ func (c *Core) planSweep(ctx context.Context, tokenID string, dest *uint32, amou
 		}
 		return nil, fmt.Errorf("sweeps are not admitted now: %s", strings.Join(adm.Reasons, "; "))
 	}
-	if err := supplyDelivering(active, p.mca, tokenID); err != nil {
+	all, err := eng.db.RheaOps()
+	if err != nil {
+		return nil, fmt.Errorf("error loading lending operations: %w", err)
+	}
+	if err := supplyDelivering(all, p.mca, string(p.identity.Identity), eng.dep.AccountManager, tokenID); err != nil {
 		return nil, err
 	}
 
@@ -228,8 +283,7 @@ func (c *Core) planSweep(ctx context.Context, tokenID string, dest *uint32, amou
 	if p.balance, balAt, err = eng.reader.FTBalance(ctx, tokenID, p.mca, B); err != nil {
 		return nil, err
 	}
-	all, err := eng.db.RheaOps()
-	if err != nil {
+	if all, err = eng.db.RheaOps(); err != nil {
 		return nil, fmt.Errorf("error loading lending operations: %w", err)
 	}
 	// The ledger is replayed through the block the balance was read at,
@@ -566,9 +620,9 @@ func (c *Core) RheaSweepExecute(pw []byte, tokenID string, destAssetID *uint32, 
 		eng.opMtx.Unlock()
 		return nil, err
 	}
-	active, err := eng.db.ActiveRheaOps()
+	all, err := eng.db.RheaOps()
 	if err == nil {
-		err = supplyDelivering(active, p.mca, tokenID)
+		err = supplyDelivering(all, p.mca, string(p.identity.Identity), eng.dep.AccountManager, tokenID)
 	}
 	if err != nil {
 		eng.opMtx.Unlock()

@@ -167,12 +167,23 @@ type RheaLeg struct {
 	// so a union over the bound is still recognized as one.
 	ListedNearTxHashes []string `json:"listedNearTxHashes,omitempty"`
 	// ListedComplete is set when ListedNearTxHashes has been kept since
-	// 1Click first listed a transaction for the leg, so it holds every
-	// transaction ever listed. A leg that saw transactions before the
-	// union was kept (SawNearHashes set with no union) never gets it: its
-	// earlier lists are lost, and a supply is ended on 1Click's report
-	// (RheaReportedEnd) only from a complete history.
+	// the wallet first observed a transaction list for the leg, so it holds
+	// every list the wallet observed. Complete means observed: status reads
+	// can be up to the attribution backoff (two hours) apart, and a list
+	// 1Click published and replaced between two reads is never seen. A leg
+	// that saw transactions before the union was kept (SawNearHashes set
+	// with no union) never gets it: its earlier lists are lost, and a supply
+	// is ended on 1Click's report (RheaReportedEnd) only from a complete
+	// history.
 	ListedComplete bool `json:"listedComplete,omitempty"`
+	// UnknownNearTxs records dropped transactions (listed earlier, no
+	// longer on NearTxHashes) that every regular and archival endpoint
+	// reported unknown after the quote deadline. Such a transaction no
+	// longer blocks attribution while it stays off the current list; one
+	// that 1Click lists again is read like any other, and its record is
+	// removed. A record is an observation at its check time under an
+	// accepted policy, not proof the transaction can never land.
+	UnknownNearTxs []RheaUnknownTx `json:"unknownNearTxs,omitempty"`
 	// IntentHashes is the intent hash list 1Click reported with
 	// NearTxHashes, stored and replaced together with it: a delivery is
 	// attributed only through a verifier withdrawal whose intent hash is on
@@ -267,23 +278,39 @@ type RheaDismissal struct {
 	Binding *RheaBindingProof `json:"binding,omitempty"`
 }
 
-// RheaReportedEnd records a supply ended in the terminal state 1Click
-// reported after it had listed NEAR transactions: every transaction it
-// ever listed (RheaLeg.ListedComplete), the supply's own deposit included,
-// read final and fully reported, and none carried a delivery
-// to the recipient with the operation's token and message, under any
-// intent. The ending trusts 1Click's report, since a delivery in a
-// transaction 1Click never listed cannot be ruled out on chain. The
-// operation records no ledger events, and the record keeps it from being
-// returned to receipt attribution.
+// RheaReportedEnd records a supply ended REFUNDED on 1Click's report after
+// 1Click had listed NEAR transactions: every transaction it ever listed
+// (RheaLeg.ListedComplete), the supply's own deposit included, read final
+// and fully reported, or was a dropped transaction every endpoint reported
+// unknown (RheaLeg.UnknownNearTxs), and none carried a delivery to the
+// recipient with the operation's token and message, under any intent. The
+// ending trusts 1Click's report, since a delivery in a transaction 1Click
+// never listed cannot be ruled out on chain. A reported FAILED never ends
+// a supply this way: the deposit reached 1Click, and FAILED does not say it
+// was returned. The operation records no ledger events, and the record
+// keeps it from being returned to receipt attribution.
 type RheaReportedEnd struct {
-	// Status is the reported REFUNDED or FAILED.
+	// Status is the reported REFUNDED.
 	Status string    `json:"status"`
 	At     time.Time `json:"at"`
-	// NearTxHashes is every transaction read, the dropped ones included;
-	// IntentHashes the intent list reported with the current transactions.
-	NearTxHashes []string `json:"nearTxHashes,omitempty"`
-	IntentHashes []string `json:"intentHashes,omitempty"`
+	// NearTxHashes is every transaction 1Click has listed, the dropped ones
+	// included; IntentHashes the intent list reported with the current
+	// transactions; UnknownNearTxHashes the dropped transactions not read
+	// because every endpoint reported them unknown (RheaLeg.UnknownNearTxs).
+	NearTxHashes        []string `json:"nearTxHashes,omitempty"`
+	IntentHashes        []string `json:"intentHashes,omitempty"`
+	UnknownNearTxHashes []string `json:"unknownNearTxHashes,omitempty"`
+}
+
+// RheaUnknownTx is the observation that every regular and archival NEAR
+// endpoint reported a dropped transaction unknown, with the 1Click status
+// and lists current when the check was made.
+type RheaUnknownTx struct {
+	Hash         string    `json:"hash"`
+	CheckedAt    time.Time `json:"checkedAt"`
+	Status       string    `json:"status,omitempty"`
+	NearTxHashes []string  `json:"nearTxHashes,omitempty"`
+	IntentHashes []string  `json:"intentHashes,omitempty"`
 }
 
 // Policy override kinds (RheaOverride.Kind).
@@ -312,7 +339,8 @@ type RheaOverride struct {
 	// QuoteDeadline is the 1Click quote deadline of the operation's leg.
 	QuoteDeadline time.Time `json:"quoteDeadline"`
 	// ServiceStatus is the 1Click status of the leg's deposit address,
-	// read when the override was accepted.
+	// read when the override was accepted, or NO_STATUS when 1Click had
+	// no status for the address (HTTP 404) past the quote deadline.
 	ServiceStatus string `json:"serviceStatus"`
 	// NonceConsumedAt is RheaRelayerLeg.NonceConsumedAt (unattributed
 	// nonce).
@@ -451,13 +479,16 @@ type RheaOp struct {
 	// Override is set when the user accepted a policy override for the
 	// operation (see RheaOverride).
 	Override *RheaOverride `json:"override,omitempty"`
-	// ReportedEnd is set on a supply ended in the state 1Click reported
+	// ReportedEnd is set on a supply ended REFUNDED on 1Click's report
 	// after it listed NEAR transactions (see RheaReportedEnd).
 	ReportedEnd *RheaReportedEnd `json:"reportedEnd,omitempty"`
 	// RetryAt is when an operation that is backing off will next be read.
 	// Core sets it when an operation is read for display; it is never
 	// stored (StoreRheaOp drops it).
 	RetryAt *time.Time `json:"retryAt,omitempty"`
+	// NeedsAttention is set when an operation is read for display and its
+	// state needs the user (see Core.RheaOps). It is never stored.
+	NeedsAttention bool `json:"needsAttention,omitempty"`
 
 	Notes     string    `json:"notes,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
@@ -573,6 +604,7 @@ func (d *kvDB) StoreRheaOp(op *RheaOp) error {
 	op.UpdatedAt = time.Now()
 	stored := *op
 	stored.RetryAt = nil
+	stored.NeedsAttention = false
 	return d.rheaOps.Set([]byte(op.ID), &stored, kvstore.WithReplace())
 }
 

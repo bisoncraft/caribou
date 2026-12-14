@@ -439,3 +439,88 @@ func TestRheaSweepGasMismatch(t *testing.T) {
 		t.Fatalf("gas mismatch: %+v (%s)", got, got.Notes)
 	}
 }
+
+// TestRheaSupplyDeliveringOverridden lets a creation supply whose guard was
+// overridden stop blocking sweeps only once its effects on the MCA are
+// settled: another creation supply of the same identity and account
+// manager is credited with creating the MCA, or its own evidence is final
+// on a union within the bound. A binding alone is not enough, since the
+// overridden delivery may itself have created the MCA.
+func TestRheaSupplyDeliveringOverridden(t *testing.T) {
+	const mca, ident, am = "rhea000002.multica.near", "0xabc", "multica.near"
+	old := func() *RheaOp {
+		return &RheaOp{
+			ID: "old", Kind: db.RheaOpSupply, State: db.RheaStateDeliveryUnresolved, TokenID: usdtToken, Creation: true,
+			Identity: ident, DerivationVersion: 1, AccountManager: am,
+			Override: &db.RheaOverride{Kind: db.RheaOverrideCreationGuard},
+			Leg:      &db.RheaLeg{NearTxHashes: []string{"a"}, ListedNearTxHashes: []string{"a"}},
+		}
+	}
+	creator := func() *RheaOp {
+		return &RheaOp{
+			ID: "new", Kind: db.RheaOpSupply, State: db.RheaStateSupplied, TokenID: usdtToken, Creation: true,
+			Identity: ident, DerivationVersion: 1, AccountManager: am, MCA: mca,
+			Leg: &db.RheaLeg{CreditedTx: "b"},
+		}
+	}
+	blocks := func(ops ...*RheaOp) bool { return supplyDelivering(ops, mca, ident, am, usdtToken) != nil }
+
+	// The binding may come from the old delivery itself, its receipts
+	// still running: blocked.
+	if !blocks(old()) {
+		t.Fatal("overridden supply with no settled creator does not block")
+	}
+	// The new supply created the MCA: unblocked.
+	if blocks(old(), creator()) {
+		t.Fatal("blocked although another supply is credited with creating the MCA")
+	}
+	for _, tc := range []struct {
+		name  string
+		alter func(o, c *RheaOp)
+	}{
+		{"creator of another identity", func(_, c *RheaOp) { c.Identity = "0xdef" }},
+		{"creator under another account manager", func(_, c *RheaOp) { c.AccountManager = "other.near" }},
+		{"creator of another MCA", func(_, c *RheaOp) { c.MCA = "rhea000003.multica.near" }},
+		{"creator under another derivation version", func(_, c *RheaOp) { c.DerivationVersion = 2 }},
+		{"creator dismissed unresolved", func(_, c *RheaOp) {
+			c.State, c.Dismissal = db.RheaStateDeliveryUnresolved, &db.RheaDismissal{}
+		}},
+		{"creator without a credited delivery", func(_, c *RheaOp) { c.Leg.CreditedTx = "" }},
+		{"old supply for another identity", func(o, _ *RheaOp) { o.Identity = "0xdef" }},
+		{"not overridden", func(o, _ *RheaOp) { o.Override = nil }},
+		{"old supply names the MCA", func(o, _ *RheaOp) { o.MCA = mca }},
+	} {
+		o, c := old(), creator()
+		tc.alter(o, c)
+		if !blocks(o, c) {
+			t.Fatalf("%s: not blocked", tc.name)
+		}
+	}
+	// Its own trees read final, naming no MCA: unblocked, unless a
+	// transaction 1Click listed was not read final: its union is over the
+	// bound, incomplete, or holds a transaction excluded as unknown.
+	final := func() *RheaOp {
+		o := old()
+		o.EvidenceFinal, o.Leg.ListedComplete = true, true
+		return o
+	}
+	if blocks(final()) {
+		t.Fatal("blocked although the overridden supply's own trees are final")
+	}
+	for _, tc := range []struct {
+		name  string
+		alter func(o *RheaOp)
+	}{
+		{"union over the bound", func(o *RheaOp) { o.Leg.ListedNearTxHashes = make([]string, rheaMaxReportedHashes+1) }},
+		{"union incomplete", func(o *RheaOp) { o.Leg.ListedComplete = false }},
+		{"transaction excluded as unknown", func(o *RheaOp) {
+			o.Leg.UnknownNearTxs = []db.RheaUnknownTx{{Hash: "a", CheckedAt: time.Now()}}
+		}},
+	} {
+		o := final()
+		tc.alter(o)
+		if !blocks(o) {
+			t.Fatalf("final evidence with %s unblocked", tc.name)
+		}
+	}
+}

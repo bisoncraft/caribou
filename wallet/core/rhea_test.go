@@ -79,6 +79,10 @@ type fakeRheaChain struct {
 	// txSenders names the only sender a transaction can be read with; a
 	// transaction not in it is read with the relayer or the verifier.
 	txSenders map[string]string
+	// unknownEverywhere lists the transactions TxUnknownEverywhere
+	// reports unknown on every endpoint; sweeps counts its calls.
+	unknownEverywhere map[string]bool
+	sweeps            int
 	// blockHeights sets BlockByHash heights; any other hash reports a block
 	// ten below the final block.
 	blockHeights map[string]uint64
@@ -108,14 +112,15 @@ func newFakeRheaChain(t *testing.T) *fakeRheaChain {
 		t.Fatal(err)
 	}
 	f := &fakeRheaChain{
-		t:         t,
-		block:     &nearrpc.BlockHeader{Height: rheaTestBlockHeight, Hash: rheaTestBlockHash, Timestamp: rheaTestBlockTime},
-		views:     make(map[string][]byte),
-		viewErr:   make(map[string]error),
-		accounts:  make(map[string]*nearrpc.AccountView),
-		txs:       make(map[string][]byte),
-		txErr:     make(map[string]error),
-		txSenders: make(map[string]string),
+		t:                 t,
+		block:             &nearrpc.BlockHeader{Height: rheaTestBlockHeight, Hash: rheaTestBlockHash, Timestamp: rheaTestBlockTime},
+		views:             make(map[string][]byte),
+		viewErr:           make(map[string]error),
+		accounts:          make(map[string]*nearrpc.AccountView),
+		txs:               make(map[string][]byte),
+		txErr:             make(map[string]error),
+		txSenders:         make(map[string]string),
+		unknownEverywhere: make(map[string]bool),
 	}
 	for _, v := range cv.Views {
 		if v.Result != nil {
@@ -255,9 +260,18 @@ func (f *fakeRheaChain) TxStatus(_ context.Context, txHash, senderID, _ string) 
 	}
 	raw, ok := f.txs[txHash]
 	if !ok {
-		return nil, errors.New("unknown transaction")
+		return nil, &nearrpc.Error{Code: -32000, Name: "HANDLER_ERROR", Message: "Server error",
+			Cause: &nearrpc.ErrorCause{Name: "UNKNOWN_TRANSACTION"}}
 	}
 	return raw, nil
+}
+
+func (f *fakeRheaChain) TxUnknownEverywhere(_ context.Context, txHash, _ string) bool {
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+	f.sweeps++
+	_, known := f.txs[txHash]
+	return !known && f.unknownEverywhere[txHash]
 }
 
 // execTx scripts an exec transaction on mca carrying a business with the

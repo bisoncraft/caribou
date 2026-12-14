@@ -388,6 +388,48 @@ func (c *ViewClient) TxStatus(ctx context.Context, txHash, senderID, waitUntil s
 	return raw, nil
 }
 
+// unknownSweepTimeout bounds a whole TxUnknownEverywhere sweep. An endpoint
+// the sweep does not reach in time makes it inconclusive.
+var unknownSweepTimeout = 30 * time.Second
+
+// TxUnknownEverywhere reports whether every configured regular and archival
+// endpoint answers EXPERIMENTAL_tx_status for txHash with
+// UNKNOWN_TRANSACTION. Only that answer agrees. A result, any other RPC
+// error (invalid params and an unknown method included), a transport
+// failure, an endpoint not reached before unknownSweepTimeout, an empty
+// endpoint set, and the absence of archival endpoints each make the sweep
+// inconclusive, and it reports false. Unlike nearrpc.Client's
+// TxUnknownEverywhere, which counts any RPC error as agreement and sweeps
+// one endpoint list, it covers the archival endpoints, which keep
+// transactions the regular endpoints have garbage-collected.
+//
+// The answer is an observation at the time of the sweep, not proof that
+// the transaction can never be included. Lookups are by hash: endpoints
+// answer a transaction signed by another account than senderID (checked
+// on mainnet on 2026-12-09 with sender intents.near, on both archival
+// endpoints and on the FastNEAR, dRPC and near.org regular endpoints).
+func (c *ViewClient) TxUnknownEverywhere(ctx context.Context, txHash, senderID string) bool {
+	if c.archival == nil {
+		return false
+	}
+	body, err := json.Marshal(jsonRPCRequest{
+		JSONRPC: "2.0",
+		ID:      rpcRequestID,
+		Method:  "EXPERIMENTAL_tx_status",
+		Params: map[string]any{
+			"tx_hash":           txHash,
+			"sender_account_id": senderID,
+			"wait_until":        TxWaitNone,
+		},
+	})
+	if err != nil {
+		return false
+	}
+	sweepCtx, cancel := context.WithTimeout(ctx, unknownSweepTimeout)
+	defer cancel()
+	return c.rpc.allAnswerUnknownTx(sweepCtx, body) && c.archival.allAnswerUnknownTx(sweepCtx, body)
+}
+
 // IsUnknownTransaction reports whether err is an endpoint's statement that
 // it does not know the transaction. A single endpoint's answer is not proof
 // the transaction does not exist: it may not have seen it yet, or may have

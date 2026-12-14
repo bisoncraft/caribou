@@ -466,3 +466,109 @@ func sameList(a, b []string) bool {
 	}
 	return true
 }
+
+// TestViewClientTxUnknownEverywhere requires UNKNOWN_TRANSACTION from every
+// regular and archival endpoint. A result, any other RPC error, a transport
+// failure, a timeout, and missing archival coverage are inconclusive.
+func TestViewClientTxUnknownEverywhere(t *testing.T) {
+	unknown := &Error{Code: -32000, Name: "HANDLER_ERROR", Message: "Server error",
+		Cause: &ErrorCause{Name: "UNKNOWN_TRANSACTION"}}
+	internal := &Error{Code: -32000, Name: "INTERNAL_ERROR", Message: "Internal error",
+		Cause: &ErrorCause{Name: "INTERNAL_ERROR"}}
+	invalid := &Error{Code: -32602, Name: "REQUEST_VALIDATION_ERROR", Message: "Parse error",
+		Cause: &ErrorCause{Name: "PARSE_ERROR"}}
+	gc := &Error{Code: -32000, Name: "HANDLER_ERROR", Message: "Server error",
+		Cause: &ErrorCause{Name: "GARBAGE_COLLECTED_BLOCK"}}
+	result := map[string]any{"final_execution_status": "FINAL", "receipts_outcome": []any{}}
+	answer := func(res any, err *Error) func(json.RawMessage) (any, *Error) {
+		return func(json.RawMessage) (any, *Error) { return res, err }
+	}
+	ctx := context.Background()
+
+	type setup struct {
+		regular, archival []*fakeRPCServer
+	}
+	build := func(t *testing.T, nRegular, nArchival int) (*ViewClient, setup) {
+		t.Helper()
+		var s setup
+		cfg := &ViewClientConfig{Net: util.Simnet}
+		for range nRegular {
+			f := newFakeRPCServer(t)
+			f.handle("EXPERIMENTAL_tx_status", answer(nil, unknown))
+			s.regular = append(s.regular, f)
+			cfg.Endpoints = append(cfg.Endpoints, f.srv.URL)
+		}
+		for range nArchival {
+			f := newFakeRPCServer(t)
+			f.handle("EXPERIMENTAL_tx_status", answer(nil, unknown))
+			s.archival = append(s.archival, f)
+			cfg.ArchivalEndpoints = append(cfg.ArchivalEndpoints, f.srv.URL)
+		}
+		c, err := NewViewClient(cfg, testLogger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c, s
+	}
+
+	c, s := build(t, 2, 2)
+	if !c.TxUnknownEverywhere(ctx, "h", "intents.near") {
+		t.Fatal("unknown on every endpoint not concluded")
+	}
+	for _, f := range append(s.regular, s.archival...) {
+		if n := f.callCount("EXPERIMENTAL_tx_status"); n != 1 {
+			t.Fatalf("endpoint asked %d times", n)
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		archival bool
+		alter    func(f *fakeRPCServer)
+	}{
+		{"regular result", false, func(f *fakeRPCServer) { f.handle("EXPERIMENTAL_tx_status", answer(result, nil)) }},
+		{"archival result", true, func(f *fakeRPCServer) { f.handle("EXPERIMENTAL_tx_status", answer(result, nil)) }},
+		{"internal error", true, func(f *fakeRPCServer) { f.handle("EXPERIMENTAL_tx_status", answer(nil, internal)) }},
+		{"invalid params", false, func(f *fakeRPCServer) { f.handle("EXPERIMENTAL_tx_status", answer(nil, invalid)) }},
+		{"garbage-collected block", false, func(f *fakeRPCServer) { f.handle("EXPERIMENTAL_tx_status", answer(nil, gc)) }},
+		{"method not found", true, func(f *fakeRPCServer) { f.handle("EXPERIMENTAL_tx_status", nil) }},
+		{"HTTP failure", true, func(f *fakeRPCServer) {
+			f.mtx.Lock()
+			f.httpErr = true
+			f.mtx.Unlock()
+		}},
+		{"unreachable", false, func(f *fakeRPCServer) { f.srv.Close() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, s := build(t, 2, 2)
+			target := s.regular[1]
+			if tc.archival {
+				target = s.archival[1]
+			}
+			tc.alter(target)
+			if c.TxUnknownEverywhere(ctx, "h", "intents.near") {
+				t.Fatal("concluded unknown")
+			}
+		})
+	}
+
+	t.Run("timeout", func(t *testing.T) {
+		defer func(d time.Duration) { unknownSweepTimeout = d }(unknownSweepTimeout)
+		unknownSweepTimeout = 50 * time.Millisecond
+		c, s := build(t, 1, 1)
+		s.archival[0].handle("EXPERIMENTAL_tx_status", func(json.RawMessage) (any, *Error) {
+			time.Sleep(200 * time.Millisecond)
+			return nil, unknown
+		})
+		if c.TxUnknownEverywhere(ctx, "h", "intents.near") {
+			t.Fatal("concluded unknown past the sweep timeout")
+		}
+	})
+
+	t.Run("no archival endpoints", func(t *testing.T) {
+		c, _ := build(t, 2, 0)
+		if c.TxUnknownEverywhere(ctx, "h", "intents.near") {
+			t.Fatal("concluded unknown without archival coverage")
+		}
+	})
+}

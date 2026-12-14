@@ -53,7 +53,7 @@ All routes are under the authenticated API group.
 | --- | --- |
 | `GET /rhea/markets` | Market parameters and rates; a market whose state cannot be read carries the reason as `unavailable` (see USD rates for how it differs from `supplyUnavailable`) |
 | `GET /rhea/account` | Discovery status, positions, plain balances, the MCA's unlocked NEAR (`unlockedNEAR`), admission state; with no account, each market's creation fee. A position whose market or balance cannot be read carries the reason as `unavailable`, with its token amounts empty, never zero |
-| `GET /rhea/ops` | Every lending operation, newest first |
+| `GET /rhea/ops` | Every lending operation, newest first, with `retryAt` and `needsAttention` computed when read |
 | `POST /rhea/ops/dismiss` | Dismiss an unresolved operation whose evidence is final (see Dismissal) |
 | `POST /rhea/ops/override` | Accept an acknowledged policy override for an operation whose evidence has not arrived (see Overrides) |
 | `POST /rhea/supply/preview`, `/execute` | Supply from a wallet asset, creating the MCA when needed |
@@ -196,15 +196,37 @@ listing must still be established as something other than another
 delivery, and can only block: a delivery is credited only from a
 transaction and an intent reported together in the current lists, and a
 dropped transaction carrying a delivery to the recipient with the
-operation's message keeps the supply unresolved. A later list that drops or empties the earlier one therefore
-cannot hide a tree, and an unreadable transaction 1Click once listed keeps
-the supply unresolved however the list is later corrected. That is a
-liveness cost accepted by design: such a supply polls, cannot be
-dismissed (an unreadable transaction is never final evidence), and a
-creation supply keeps the creation guard, unless the creation-guard
-override releases it. Each list is
-deduplicated, and one longer than eight entries, the union included, is
-not read. A status whose
+operation's message keeps the supply unresolved. A later list that drops
+or empties the earlier one therefore cannot hide a tree.
+
+A dropped transaction that cannot be read blocks while it may still be
+established. It stops blocking once every configured regular and
+archival endpoint answers `UNKNOWN_TRANSACTION` for it, checked after
+the quote deadline. Only that answer counts: a result, any other RPC
+error, a transport failure, a timeout, or an endpoint the check did not
+reach leaves it blocking, and so does running with no archival
+endpoints, since regular endpoints drop transactions after a few days.
+The observation is recorded per transaction (`unknownNearTxs`) with its
+check time and the 1Click status and lists current at the time, and the
+transaction is not read again while it stays dropped. One that 1Click
+lists again is read like any other and its record removed. The record is
+an observation under an accepted policy, not proof that the transaction
+can never land: a delivery 1Click submits late under that hash, after
+every endpoint reported it unknown, would not be attributed to the
+supply, which may by then be settled on the rest of its evidence.
+Lookups are by hash; on 2026-12-09, `EXPERIMENTAL_tx_status` with
+`sender_account_id` `intents.near` returned a transaction signed by
+another account from both archival endpoints and from the FastNEAR,
+dRPC and near.org regular endpoints. Both archival endpoints are served
+by one operator (FastNEAR), so in practice the observation rests on
+FastNEAR's archive.
+
+Each list is deduplicated, and one longer than eight entries is not
+read. A union over eight entries whose current list is within the bound
+reads the current list only: dropped transactions are not read, so the
+delivery is never credited, but a final delivery on the current list
+makes the supply dismissible (`evidenceFinal`), keeping any MCA it
+discovered for the binding check. A status whose
 `quoteResponse` names another deposit address, asset, input amount,
 recipient, or recipient message than the committed quote is rejected.
 The credited delivery is recorded on the operation (`creditedTx`,
@@ -241,35 +263,49 @@ The operation can end on either of two grounds:
 - `REFUNDED`: the delivery is located in the current lists and returned
   to the verifier in full (`verifierRefunded`), with no receipt showing
   the recipient kept tokens;
-- the reported state: 1Click reports `REFUNDED` or `FAILED` in the
-  current pass, the supply's union of listed transactions is complete,
-  and every transaction it holds, current and dropped, is read final and
-  fully reported, with none carrying a withdrawal to the recipient with
-  the operation's token and message, under any intent. `reportedEnd`
-  records the status, the time, and the lists read.
+- 1Click's report: 1Click reports `REFUNDED` in the current pass, the
+  supply's union of listed transactions is complete, and every
+  transaction it holds, current and dropped, is read final and fully
+  reported or recorded unknown on every endpoint, with none carrying a
+  withdrawal to the recipient with the operation's token and message,
+  under any intent. `reportedEnd` records the status, the time, the
+  lists read, and the transactions excluded as unknown.
+
+A reported `FAILED` with the same evidence does not end the supply. The
+listed transactions show the deposit reached 1Click, and `FAILED` does
+not say it was returned, so 1Click may still recover the swap and
+deliver. The supply stays `DELIVERY_UNRESOLVED` and polled, with its
+evidence final (`evidenceFinal`), and a later delivery is attributed as
+usual. Final evidence does not bypass the creation-dismissal rules: a
+creation supply with no MCA keeps the creation guard, cannot be
+dismissed, and gets no no-account proof; the creation-guard override
+(see Overrides) is its release.
 
 The operation's own deposit, when listed among the NEAR transactions, is
-no exception to the second ground: it is read with the refund address as
+no exception to these rules: it is read with the refund address as
 the sender (the account that sent it), and must be final, fully reported
 and free of such a withdrawal. Having
 sent it does not establish that its receipts are final or complete. A
 pending or unreadable deposit keeps the operation unresolved. The union
-is complete (`listedComplete`) when it has been kept since 1Click first
-listed a transaction for the supply. A supply that saw transactions
+is complete (`listedComplete`) when it has been kept since the wallet
+first observed a transaction list for the supply. Complete means
+observed: status reads can be up to two hours apart while attribution
+backs off, and a list 1Click published and replaced between two reads is
+never seen. A supply that saw transactions
 before the union was kept (`sawNearHashes` with no union) has lost its
 earlier lists and never gets the mark, so it is never ended this way: a
 new list naming only final, non-delivering transactions could hide a
 delivery in a lost one. Such a supply stays unresolved and keeps polling.
 
-The second ending trusts 1Click's report. Receipts show that no listed
+The ending on 1Click's report trusts that report. Receipts show that no listed
 transaction carried the delivery, but a delivery in a transaction 1Click
 never listed cannot be ruled out on chain; that is the same trust already
 given to a terminal status that lists no NEAR transactions. The ending
 records no ledger events, and a creation supply ending this way no longer
 holds the creation guard or blocks sweeps of its token. It is stored only
 if, under the operation lock, the supply is still attributed, its union
-is still marked complete, and its recorded status and both lists still
-match the ones read; otherwise
+is still marked complete, and its recorded status, both lists, the union
+and the recorded exclusions still match the ones read; otherwise
 nothing is stored and the next pass reads again. Once stored it is never
 moved back to receipt attribution, after a restart included.
 
@@ -460,7 +496,7 @@ a registering withdrawal.
 
 | Kind | Path |
 | --- | --- |
-| Supply | 1Click leg states, `DELIVERED`, then `SUPPLIED`, `PARTIAL`, `STRANDED`, `DELIVERY_UNRESOLVED`, or the `REFUNDED` or `FAILED` 1Click reports once no listed transaction carries the delivery |
+| Supply | 1Click leg states, `DELIVERED`, then `SUPPLIED`, `PARTIAL`, `STRANDED`, `DELIVERY_UNRESOLVED`, or `REFUNDED` on 1Click's report once no listed transaction carries the delivery |
 | Withdrawal, sweep out | `SIGNED`, `SUBMITTED` or `SUBMIT_UNKNOWN`, then `DELIVERING` (1Click leg) to `WITHDRAWN` (or `WITHDRAWN_FROM_ACCOUNT` when part of the transfer came from the MCA's plain balance), or `REFUNDED` to `STRANDED`; a sweep out is `EXECUTED` while its evidence is unresolved |
 | Sweep into supply | `SIGNED`, `SUBMITTED` or `SUBMIT_UNKNOWN`, then `SUPPLIED`, `PARTIAL`, or `EXEC_FAILED`; `EXECUTED` while the exec's evidence is missing or contradictory |
 | Any relayer business | `NOT_EXECUTED` (nonce unconsumed past the deadline, or consumed by a different business), `EXEC_FAILED` (nothing reached the deposit address), `NONCE_CONSUMED_UNATTRIBUTED` (nonce consumed, no exec carrying the business or provably superseding it found) |
@@ -549,7 +585,8 @@ run outside it, and the operation is reloaded under the lock. The
 override is stored only if its eligibility and evidence are unchanged:
 state, MCA, notes, final mark, transaction and intent lists, leg status
 and deadline, the unattributed status, the exec hash and batch, the
-consumed-nonce time, and the number of ledger events. For the creation
+consumed-nonce time, the transactions recorded unknown on every
+endpoint, and the number of ledger events. For the creation
 guard, the 1Click status read must also list the transactions and intents
 the supply was last attributed from (`override`: kind, time, note, and the
 conditions observed: the quote deadline, the 1Click status read, and per
@@ -559,8 +596,33 @@ notification. Overriding an overridden operation returns it unchanged.
 
 | Kind | Operation | Conditions | Acknowledgement | Effect |
 | --- | --- | --- | --- | --- |
-| `unattributed_nonce` | A withdrawal or sweep with a 1Click deposit address, in `NONCE_CONSUMED_UNATTRIBUTED` | The quote deadline and `relayer.nonceConsumedAt` both more than 24 hours past; 1Click reports the deposit address `PENDING_DEPOSIT` when the override is accepted | `accept-unattributed-exec-risk`: the unattributed exec may have spent the MCA's tokens | Records the acknowledgement only; the operation stays active, the exec is still searched for, and a late exec is attributed with its leg and ledger events |
-| `creation_guard` | A creation supply being attributed (`DELIVERED` or `DELIVERY_UNRESOLVED`) without a no-account proof | 1Click reports a terminal status; the quote deadline more than 72 hours past; a quorum of endpoints reports no MCA for the identity at a final block | `accept-refused-creation-risk`: a delayed delivery from the old swap could land, and a second creation supply's delivery would then be refused by the account manager and stranded at the intents account that withdrew it | Releases the creation guard only; the supply stays active and is still attributed and accounted, and still blocks sweeps of its token |
+| `unattributed_nonce` | A withdrawal or sweep with a 1Click deposit address, in `NONCE_CONSUMED_UNATTRIBUTED` | The quote deadline and `relayer.nonceConsumedAt` both more than 24 hours past; 1Click reports the deposit address `PENDING_DEPOSIT` when the override is accepted, or has no status for it (HTTP 404, recorded as `NO_STATUS`): 1Click may stop answering for an expired address, and its 404 is not proof that nothing was deposited | `accept-unattributed-exec-risk`: the unattributed exec may have spent the MCA's tokens | Records the acknowledgement only; the operation stays active, the exec is still searched for, and a late exec is attributed with its leg and ledger events |
+| `creation_guard` | A creation supply being attributed (`DELIVERED` or `DELIVERY_UNRESOLVED`) without a no-account proof | 1Click reports a terminal status; the quote deadline more than 72 hours past; a quorum of endpoints reports no MCA for the identity at a final block | `accept-refused-creation-risk`: a delayed delivery from the old swap could land, and a second creation supply's delivery would then be refused by the account manager and stranded at the intents account that withdrew it | Releases the creation guard only; the supply stays active and is still attributed and accounted, and blocks sweeps of its token until its effects on the MCA are settled (see below) |
+
+A creation supply whose guard was released this way blocks sweeps of its
+token, in any MCA, while it is attributed, and an MCA bound to the
+identity is not enough to lift that: the overridden delivery may itself
+have created the MCA, with its receipts still running. It stops blocking
+once its effects are settled: another creation supply of the same
+identity, derivation version and account manager is credited with
+creating the sweep's MCA (`SUPPLIED`, `PARTIAL` or `STRANDED`, naming that
+MCA), so a late delivery of the old swap is refused "Already bound" and
+cannot change the MCA's balance; or its own evidence is final
+(`evidenceFinal`) on trees read final and names no MCA: its union is
+within the bound, complete, and holds no transaction recorded unknown on
+every endpoint, so none of its receipts can still run. A recorded
+unknown transaction does not count as a final tree: a delivery landing
+under that hash later could still create the MCA.
+
+`needsAttention` in `GET /rhea/ops` marks an active operation whose state
+needs the user: `DELIVERY_UNRESOLVED`, `EXECUTED`,
+`NONCE_CONSUMED_UNATTRIBUTED`, and any operation whose evidence is final
+and awaits dismissal. An override clears it only for the reason it
+acknowledged: `unattributed_nonce` clears it while the operation is still
+`NONCE_CONSUMED_UNATTRIBUTED`, and a later unresolved state needs
+attention again. The creation-guard override acknowledges the guard, not
+the unresolved delivery, and clears nothing. It is computed when read and
+never stored.
 
 A sweep back into supply has no 1Click leg and so no deposit address to
 read; it has no override and stays `NONCE_CONSUMED_UNATTRIBUTED`. Its

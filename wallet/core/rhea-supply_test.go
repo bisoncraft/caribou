@@ -370,6 +370,13 @@ func (m *oneClickMock) setStatusGate(gate func()) {
 	m.statusGate = gate
 }
 
+// clearStatus makes the service answer the deposit address with 404.
+func (m *oneClickMock) clearStatus(addr string) {
+	m.mtx.Lock()
+	defer m.mtx.Unlock()
+	delete(m.statuses, addr)
+}
+
 // setQuote sets the quoted delivery and minimum delivery.
 func (m *oneClickMock) setQuote(out, minOut string) {
 	m.mtx.Lock()

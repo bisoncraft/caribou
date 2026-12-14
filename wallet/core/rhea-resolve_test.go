@@ -501,6 +501,20 @@ func TestRheaCreationNoAccountProof(t *testing.T) {
 	r.chain.blockHeights = map[string]uint64{tree.BlockHashes()[0]: rheaTestBlockHeight}
 	held(t, "delivery at the final block", r, id, poll(r))
 
+	// A union over the bound leaves dropped transactions unread, so the
+	// current delivery's final evidence proves nothing about the account.
+	r, id = rig(past)
+	op, _ := r.rig.db.RheaOp("op")
+	for i := range rheaMaxReportedHashes {
+		op.Leg.ListedNearTxHashes = append(op.Leg.ListedNearTxHashes, fmt.Sprintf("h%d", i))
+	}
+	op.Leg.ListedNearTxHashes = append(op.Leg.ListedNearTxHashes, createTxHash)
+	op.Leg.SawNearHashes, op.Leg.ListedComplete = true, true
+	if err := r.rig.db.StoreRheaOp(op); err != nil {
+		t.Fatal(err)
+	}
+	held(t, "union over the bound", r, id, poll(r))
+
 	r, id = rig(past)
 	got := poll(r)
 	if p := got.NoAccountProof; p == nil || p.DeliveryTx != createTxHash || p.BlockHeight != rheaTestBlockHeight || p.BlockHash != rheaTestBlockHash {
@@ -510,7 +524,7 @@ func TestRheaCreationNoAccountProof(t *testing.T) {
 		t.Fatalf("creation guard held after the proof: %v", err)
 	}
 	active, _ := r.rig.db.ActiveRheaOps()
-	if err := supplyDelivering(active, "rhea000001.multica.near", usdtToken); err != nil {
+	if err := supplyDelivering(active, "rhea000001.multica.near", "", rhea.Mainnet.AccountManager, usdtToken); err != nil {
 		t.Fatalf("sweep blocked after the proof: %v", err)
 	}
 
@@ -734,7 +748,7 @@ func TestRheaCreationProofEmptyList(t *testing.T) {
 		t.Fatalf("creation guard released on an empty list")
 	}
 	active, _ := r.rig.db.ActiveRheaOps()
-	if err := supplyDelivering(active, "rhea000001.multica.near", usdtToken); err == nil {
+	if err := supplyDelivering(active, "rhea000001.multica.near", "", rhea.Mainnet.AccountManager, usdtToken); err == nil {
 		t.Fatalf("sweep allowed on an empty list")
 	}
 	if _, err := r.rig.core.RheaDismissOp(tCtx, "op"); err == nil {
@@ -1896,25 +1910,35 @@ func TestRheaSupplyListedUnion(t *testing.T) {
 		}
 	}
 
-	t.Run("dropped transaction still read", func(t *testing.T) {
-		r, poll := newOp(t)
-		r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, existingTxHash)
-		poll("listed")
-		r.mock.setStatus(supplyDepositAddr, intents.StatusSuccess, createTxHash)
-		got := poll("success")
-		if got.State != db.RheaStateDeliveryUnresolved || !strings.Contains(got.Notes, existingTxHash) ||
-			!sameStrings(got.Leg.ListedNearTxHashes, []string{existingTxHash, createTxHash}) || !sameStrings(got.Leg.NearTxHashes, []string{createTxHash}) {
-			t.Fatalf("unreadable dropped transaction: %s listed %v (%s)", got.State, got.Leg.ListedNearTxHashes, got.Notes)
-		}
-		// Once it reads final and carries no delivery, the current list's
-		// delivery attributes.
-		r.chain.mtx.Lock()
-		r.chain.txs[existingTxHash] = other
-		r.chain.mtx.Unlock()
-		if got = poll("readable"); got.State != db.RheaStateSupplied || got.Leg.CreditedTx != createTxHash {
-			t.Fatalf("after the dropped transaction read final: %s (%s)", got.State, got.Notes)
-		}
-	})
+	// A dropped transaction is still read. One that cannot be read blocks
+	// until it reads final with no delivery, or until every endpoint
+	// reports it unknown past the quote deadline.
+	for _, settle := range []string{"readable", "unknown everywhere"} {
+		t.Run("dropped transaction still read, then "+settle, func(t *testing.T) {
+			r, poll := newOp(t)
+			r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, existingTxHash)
+			poll("listed")
+			r.mock.setStatus(supplyDepositAddr, intents.StatusSuccess, createTxHash)
+			got := poll("success")
+			if got.State != db.RheaStateDeliveryUnresolved || !strings.Contains(got.Notes, existingTxHash) ||
+				!sameStrings(got.Leg.ListedNearTxHashes, []string{existingTxHash, createTxHash}) || !sameStrings(got.Leg.NearTxHashes, []string{createTxHash}) {
+				t.Fatalf("unreadable dropped transaction: %s listed %v (%s)", got.State, got.Leg.ListedNearTxHashes, got.Notes)
+			}
+			r.chain.mtx.Lock()
+			if settle == "readable" {
+				r.chain.txs[existingTxHash] = other
+			} else {
+				r.chain.unknownEverywhere[existingTxHash] = true
+			}
+			r.chain.mtx.Unlock()
+			if got = poll(settle); got.State != db.RheaStateSupplied || got.Leg.CreditedTx != createTxHash {
+				t.Fatalf("after the dropped transaction was settled: %s (%s)", got.State, got.Notes)
+			}
+			if unknown := settle != "readable"; unknown != (len(got.Leg.UnknownNearTxs) == 1) {
+				t.Fatalf("unknown records %+v", got.Leg.UnknownNearTxs)
+			}
+		})
+	}
 
 	// A delivery is credited only from a transaction and an intent
 	// reported together in the current lists. History pairs nothing: a
@@ -1961,9 +1985,17 @@ func TestRheaSupplyListedUnion(t *testing.T) {
 			!strings.Contains(got.Notes, "more than") {
 			t.Fatalf("union over the bound: %s %d listed (%s)", got.State, len(got.Leg.ListedNearTxHashes), got.Notes)
 		}
+		// The current list's final delivery makes it dismissible, keeping
+		// the MCA it created, but credits nothing.
+		if !got.EvidenceFinal || got.Leg.CreditedTx != "" || got.Supplied != "" || got.MCA == "" {
+			t.Fatalf("over the bound: final %t credited %q supplied %q mca %q", got.EvidenceFinal, got.Leg.CreditedTx, got.Supplied, got.MCA)
+		}
+		if needBinding, err := dismissible(got); err != nil || !needBinding {
+			t.Fatalf("over the bound not dismissible: binding %t %v", needBinding, err)
+		}
 		r.mock.setStatus(supplyDepositAddr, intents.StatusSuccess, "another")
-		if got = poll("more"); len(got.Leg.ListedNearTxHashes) != rheaMaxReportedHashes+1 {
-			t.Fatalf("union grew past the bound: %d", len(got.Leg.ListedNearTxHashes))
+		if got = poll("more"); len(got.Leg.ListedNearTxHashes) != rheaMaxReportedHashes+1 || got.EvidenceFinal {
+			t.Fatalf("union grew past the bound: %d final %t", len(got.Leg.ListedNearTxHashes), got.EvidenceFinal)
 		}
 	})
 }
@@ -2020,7 +2052,7 @@ func TestRheaSupplyReportedEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return supplyDelivering(active, "some.mca.near", usdtToken) != nil
+		return supplyDelivering(active, "some.mca.near", "", rhea.Mainnet.AccountManager, usdtToken) != nil
 	}
 	unresolvedHeld := func(t *testing.T, r *supplyRig, step string, got *RheaOp) {
 		t.Helper()
@@ -2029,7 +2061,7 @@ func TestRheaSupplyReportedEnd(t *testing.T) {
 		}
 	}
 
-	for _, reported := range []string{intents.StatusRefunded, intents.StatusFailed} {
+	for _, reported := range []string{intents.StatusRefunded} {
 		t.Run(reported, func(t *testing.T) {
 			r, poll := newOp(t)
 			r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, existingTxHash)
@@ -2075,6 +2107,73 @@ func TestRheaSupplyReportedEnd(t *testing.T) {
 			}
 		})
 	}
+
+	// A reported FAILED with the same evidence does not end the supply:
+	// the deposit reached 1Click, and FAILED does not say it was returned.
+	// It stays attributed and polled with its evidence final. A creation
+	// supply keeps the guard and is not dismissible; a later delivery is
+	// still credited.
+	t.Run("FAILED creation", func(t *testing.T) {
+		r, poll := newOp(t)
+		r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, existingTxHash)
+		poll()
+		r.mock.setStatus(supplyDepositAddr, intents.StatusFailed)
+		got := poll()
+		if got.State != db.RheaStateDeliveryUnresolved || !got.Active() || !got.EvidenceFinal || got.ReportedEnd != nil ||
+			got.NoAccountProof != nil || !guardHeld(r) || !sweepBlocked(t, r) || !strings.Contains(got.Notes, "FAILED") {
+			t.Fatalf("FAILED: %s active %t final %t end %+v guard %t (%s)", got.State, got.Active(), got.EvidenceFinal,
+				got.ReportedEnd, guardHeld(r), got.Notes)
+		}
+		if _, err := r.rig.core.RheaDismissOp(tCtx, "op"); err == nil {
+			t.Fatal("FAILED creation supply with no account dismissed")
+		}
+		// 1Click recovers the swap and delivers.
+		r.mock.setStatusIntents(supplyDepositAddr, intents.StatusSuccess, []string{createIntentHash}, createTxHash)
+		if got = poll(); got.State != db.RheaStateSupplied || got.Leg.CreditedTx != createTxHash {
+			t.Fatalf("recovered delivery: %s (%s)", got.State, got.Notes)
+		}
+	})
+
+	// FAILED evidence rests on the recorded status: a pass recording
+	// another status during the reads refuses the store.
+	t.Run("FAILED status change", func(t *testing.T) {
+		r, poll := newOp(t)
+		r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, existingTxHash)
+		poll()
+		r.mock.setStatus(supplyDepositAddr, intents.StatusFailed)
+		r.chain.mtx.Lock()
+		r.chain.txGate = func() {
+			if _, err := r.eng.updateOp("op", func(o *RheaOp) bool {
+				o.Leg.Status = intents.StatusProcessing
+				return true
+			}); err != nil {
+				t.Error(err)
+			}
+		}
+		r.chain.mtx.Unlock()
+		if got := poll(); got.EvidenceFinal || !supplyAttributing(got) {
+			t.Fatalf("FAILED evidence stored over a changed status: %s final %t", got.State, got.EvidenceFinal)
+		}
+	})
+
+	t.Run("FAILED existing account", func(t *testing.T) {
+		r, poll := newOp(t)
+		op, _ := r.rig.db.RheaOp("op")
+		op.Creation, op.MCA = false, rheaTestMCA
+		if err := r.rig.db.StoreRheaOp(op); err != nil {
+			t.Fatal(err)
+		}
+		r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, existingTxHash)
+		poll()
+		r.mock.setStatus(supplyDepositAddr, intents.StatusFailed)
+		if got := poll(); got.State != db.RheaStateDeliveryUnresolved || !got.EvidenceFinal || !got.Active() {
+			t.Fatalf("FAILED: %s final %t (%s)", got.State, got.EvidenceFinal, got.Notes)
+		}
+		got, err := r.rig.core.RheaDismissOp(tCtx, "op")
+		if err != nil || got.Dismissal == nil {
+			t.Fatalf("FAILED supply to an existing account not dismissible: %v", err)
+		}
+	})
 
 	// A supply that saw transactions before the union was kept has lost
 	// its earlier lists. A reported REFUNDED naming a new final,
@@ -2216,4 +2315,247 @@ func TestRheaSupplyReportedEnd(t *testing.T) {
 			unresolvedHeld(t, r, tc.name, got)
 		})
 	}
+}
+
+// TestRheaSupplyDroppedUnknown releases a dropped transaction from
+// attribution once every regular and archival endpoint reports it unknown
+// after the quote deadline. The observation is recorded with its check time
+// and the 1Click status and lists it was made under, and the transaction is
+// not read again while it stays dropped. Before the deadline, while any
+// endpoint serves it, or after a read failure other than
+// UNKNOWN_TRANSACTION, it blocks. A transaction listed again is read for
+// real, and a change to the exclusions during the reads refuses the store.
+func TestRheaSupplyDroppedUnknown(t *testing.T) {
+	raw := readRheaTestdata(t, "tx-create-supply-1aqcDa8Y.json")
+	msg := createTreeMsg(t, raw)
+	const ghost = "GhostTxNeverLanded"
+	newOp := func(t *testing.T, deadline time.Duration) (*supplyRig, func() *RheaOp) {
+		t.Helper()
+		r := newSupplyRig(t, false)
+		r.chain.txs[createTxHash] = raw
+		id := r.rig.core.rheaIdentities()[0]
+		if err := r.rig.db.StoreRheaOp(&RheaOp{
+			ID: "op", Kind: db.RheaOpSupply, State: intents.StatusProcessing, TokenID: usdtToken, Creation: true,
+			AccountManager: rhea.Mainnet.AccountManager, CreatedAt: time.Now(),
+			Identity: string(id.Identity), DerivationVersion: uint32(id.Version),
+			Leg: &db.RheaLeg{
+				DepositAddress: supplyDepositAddr, Recipient: rhea.Mainnet.AccountManager, Status: intents.StatusProcessing,
+				CustomRecipientMsg: msg, Deadline: time.Now().Add(deadline), DepositTxID: "deposit-only",
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return r, func() *RheaOp {
+			t.Helper()
+			r.elapse(rheaAttrMaxDelay)
+			cur, err := r.rig.db.RheaOp("op")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = r.eng.pollSupply(tCtx, cur)
+			got, err := r.rig.db.RheaOp("op")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+	}
+	sweeps := func(r *supplyRig) int {
+		r.chain.mtx.Lock()
+		defer r.chain.mtx.Unlock()
+		return r.chain.sweeps
+	}
+	// listThenDeliver lists the ghost, then reports SUCCESS with only the
+	// delivery on the list.
+	listThenDeliver := func(r *supplyRig, poll func() *RheaOp) *RheaOp {
+		r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, ghost)
+		poll()
+		r.mock.setStatus(supplyDepositAddr, intents.StatusSuccess, createTxHash)
+		return poll()
+	}
+
+	// FAILED evidence resting on an exclusion is not a final tree: an
+	// overridden creation supply whose only listed transaction was excluded
+	// as unknown keeps blocking sweeps of an MCA bound since, while one
+	// whose listed transaction read final no longer does.
+	t.Run("FAILED over an exclusion keeps blocking sweeps", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			hash    string
+			unknown bool
+		}{
+			{"excluded as unknown", ghost, true},
+			{"read final", existingTxHash, false},
+		} {
+			r, poll := newOp(t, -96*time.Hour)
+			r.chain.txs[existingTxHash] = readRheaTestdata(t, "tx-supply-existing-Ey4MNC5d.json")
+			r.chain.unknownEverywhere[ghost] = true
+			if _, err := r.eng.updateOp("op", func(o *RheaOp) bool {
+				o.Override = &db.RheaOverride{Kind: db.RheaOverrideCreationGuard, At: time.Now()}
+				return true
+			}); err != nil {
+				t.Fatal(err)
+			}
+			r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, tc.hash)
+			poll()
+			r.mock.setStatus(supplyDepositAddr, intents.StatusFailed)
+			got := poll()
+			if !got.EvidenceFinal || got.MCA != "" || (len(got.Leg.UnknownNearTxs) == 1) != tc.unknown {
+				t.Fatalf("%s: final %t MCA %q unknown %+v (%s)", tc.name, got.EvidenceFinal, got.MCA, got.Leg.UnknownNearTxs, got.Notes)
+			}
+			err := supplyDelivering([]*RheaOp{got}, rheaTestMCA, got.Identity, got.AccountManager, got.TokenID)
+			if tc.unknown && err == nil {
+				t.Fatalf("%s: sweep unblocked on an exclusion", tc.name)
+			}
+			if !tc.unknown && err != nil {
+				t.Fatalf("%s: sweep blocked on final trees: %v", tc.name, err)
+			}
+		}
+	})
+
+	t.Run("unknown everywhere after the deadline", func(t *testing.T) {
+		r, poll := newOp(t, time.Hour)
+		r.chain.unknownEverywhere[ghost] = true
+		got := listThenDeliver(r, poll)
+		if got.State != db.RheaStateSupplied || got.Leg.CreditedTx != createTxHash || len(got.Leg.UnknownNearTxs) != 1 {
+			t.Fatalf("not credited: %s credited %q unknown %+v (%s)", got.State, got.Leg.CreditedTx, got.Leg.UnknownNearTxs, got.Notes)
+		}
+		u := got.Leg.UnknownNearTxs[0]
+		if u.Hash != ghost || u.CheckedAt.IsZero() || u.Status != intents.StatusSuccess ||
+			!sameStrings(u.NearTxHashes, []string{createTxHash}) || !sameStrings(u.IntentHashes, got.Leg.IntentHashes) {
+			t.Fatalf("observation %+v", u)
+		}
+	})
+
+	t.Run("before the deadline", func(t *testing.T) {
+		r, poll := newOp(t, 24*time.Hour)
+		r.chain.unknownEverywhere[ghost] = true
+		got := listThenDeliver(r, poll)
+		if got.State != db.RheaStateDeliveryUnresolved || len(got.Leg.UnknownNearTxs) != 0 || sweeps(r) != 0 ||
+			!strings.Contains(got.Notes, ghost) {
+			t.Fatalf("before the deadline: %s sweeps %d (%s)", got.State, sweeps(r), got.Notes)
+		}
+	})
+
+	t.Run("served by an endpoint", func(t *testing.T) {
+		r, poll := newOp(t, time.Hour)
+		got := listThenDeliver(r, poll)
+		if got.State != db.RheaStateDeliveryUnresolved || len(got.Leg.UnknownNearTxs) != 0 || sweeps(r) == 0 {
+			t.Fatalf("not unknown everywhere: %s sweeps %d (%s)", got.State, sweeps(r), got.Notes)
+		}
+	})
+
+	t.Run("read failure", func(t *testing.T) {
+		r, poll := newOp(t, time.Hour)
+		r.chain.unknownEverywhere[ghost] = true
+		r.chain.txErr[ghost] = errors.New("connection refused")
+		got := listThenDeliver(r, poll)
+		if got.State != db.RheaStateDeliveryUnresolved || len(got.Leg.UnknownNearTxs) != 0 || sweeps(r) != 0 {
+			t.Fatalf("transport failure: %s sweeps %d (%s)", got.State, sweeps(r), got.Notes)
+		}
+	})
+
+	// A REFUNDED report: the pass that records the observation stores it,
+	// and the next ends the supply without reading the ghost again.
+	t.Run("refunded", func(t *testing.T) {
+		r, poll := newOp(t, time.Hour)
+		r.chain.unknownEverywhere[ghost] = true
+		r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, ghost)
+		poll()
+		r.mock.setStatus(supplyDepositAddr, intents.StatusRefunded)
+		if got := poll(); !supplyAttributing(got) || len(got.Leg.UnknownNearTxs) != 1 {
+			t.Fatalf("observation pass: %s unknown %+v (%s)", got.State, got.Leg.UnknownNearTxs, got.Notes)
+		}
+		r.chain.mtx.Lock()
+		calls, swept := r.chain.txCalls, r.chain.sweeps
+		r.chain.mtx.Unlock()
+		got := poll()
+		if got.State != intents.StatusRefunded || got.ReportedEnd == nil ||
+			!sameStrings(got.ReportedEnd.UnknownNearTxHashes, []string{ghost}) {
+			t.Fatalf("not ended: %s end %+v (%s)", got.State, got.ReportedEnd, got.Notes)
+		}
+		r.chain.mtx.Lock()
+		defer r.chain.mtx.Unlock()
+		if r.chain.txCalls != calls || r.chain.sweeps != swept {
+			t.Fatalf("excluded transaction read again: %d reads, %d sweeps", r.chain.txCalls-calls, r.chain.sweeps-swept)
+		}
+	})
+
+	// Listed again, it is read for real and its record dropped.
+	t.Run("listed again", func(t *testing.T) {
+		r, poll := newOp(t, time.Hour)
+		r.chain.unknownEverywhere[ghost] = true
+		r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, ghost)
+		poll()
+		r.mock.setStatus(supplyDepositAddr, intents.StatusRefunded)
+		poll()
+		r.mock.setStatus(supplyDepositAddr, intents.StatusRefunded, ghost)
+		got := poll()
+		if got.State != db.RheaStateDeliveryUnresolved || len(got.Leg.UnknownNearTxs) != 0 || got.ReportedEnd != nil ||
+			!strings.Contains(got.Notes, ghost) {
+			t.Fatalf("listed again: %s unknown %+v (%s)", got.State, got.Leg.UnknownNearTxs, got.Notes)
+		}
+	})
+
+	// The exclusions or the current list change while the transactions
+	// are read: nothing is stored, and the next pass attributes.
+	for _, tc := range []struct {
+		name   string
+		change func(o *RheaOp)
+	}{
+		{"exclusions", func(o *RheaOp) {
+			o.Leg.UnknownNearTxs = append(o.Leg.UnknownNearTxs, db.RheaUnknownTx{Hash: "other", CheckedAt: time.Now()})
+		}},
+		{"intent list", func(o *RheaOp) { o.Leg.IntentHashes = []string{createIntentHash} }},
+	} {
+		t.Run(tc.name+" change during the reads", func(t *testing.T) {
+			r, poll := newOp(t, time.Hour)
+			r.chain.unknownEverywhere[ghost] = true
+			r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, ghost)
+			poll()
+			r.mock.setStatus(supplyDepositAddr, intents.StatusSuccess, createTxHash)
+			r.chain.mtx.Lock()
+			r.chain.txGate = func() {
+				if _, err := r.eng.updateOp("op", func(o *RheaOp) bool {
+					tc.change(o)
+					return true
+				}); err != nil {
+					t.Error(err)
+				}
+			}
+			r.chain.mtx.Unlock()
+			got := poll()
+			if got.State != db.RheaStateDelivered || got.Leg.CreditedTx != "" {
+				t.Fatalf("stored over a changed %s: %s credited %q", tc.name, got.State, got.Leg.CreditedTx)
+			}
+		})
+	}
+
+	// The same for the REFUNDED ending: an exclusion recorded while the
+	// remaining transactions are read refuses it.
+	t.Run("exclusions change before the ending", func(t *testing.T) {
+		r, poll := newOp(t, time.Hour)
+		r.chain.txs[existingTxHash] = readRheaTestdata(t, "tx-supply-existing-Ey4MNC5d.json")
+		r.chain.unknownEverywhere[ghost] = true
+		r.mock.setStatus(supplyDepositAddr, intents.StatusProcessing, ghost, existingTxHash)
+		poll()
+		r.mock.setStatus(supplyDepositAddr, intents.StatusRefunded)
+		poll()
+		r.chain.mtx.Lock()
+		r.chain.txGate = func() {
+			if _, err := r.eng.updateOp("op", func(o *RheaOp) bool {
+				o.Leg.UnknownNearTxs = append(o.Leg.UnknownNearTxs, db.RheaUnknownTx{Hash: "other", CheckedAt: time.Now()})
+				return true
+			}); err != nil {
+				t.Error(err)
+			}
+		}
+		r.chain.mtx.Unlock()
+		if got := poll(); got.ReportedEnd != nil || !supplyAttributing(got) {
+			t.Fatalf("ended over a changed exclusion set: %s", got.State)
+		}
+		if got := poll(); got.State != intents.StatusRefunded {
+			t.Fatalf("next pass: %s (%s)", got.State, got.Notes)
+		}
+	})
 }

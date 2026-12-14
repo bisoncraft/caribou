@@ -26,6 +26,9 @@ const (
 	// withdrawal or sweep in NONCE_CONSUMED_UNATTRIBUTED waits before the
 	// unattributed-nonce override is offered.
 	rheaUnattributedOverrideAge = 24 * time.Hour
+	// rheaNoServiceStatus is recorded as an override's ServiceStatus when
+	// 1Click answered the deposit address with no status (HTTP 404).
+	rheaNoServiceStatus = "NO_STATUS"
 	// rheaCreationOverrideAge is how long past its quote deadline a
 	// creation supply still being attributed waits before the
 	// creation-guard override is offered.
@@ -141,6 +144,7 @@ func overrideSnapshot(op *RheaOp) string {
 		NearTxHashes       []string
 		IntentHashes       []string
 		ListedNearTxHashes []string
+		UnknownNearTxs     []db.RheaUnknownTx
 		UnattributedStatus string
 		CreditedTx         string
 		TxHash, BatchID    string
@@ -151,6 +155,7 @@ func overrideSnapshot(op *RheaOp) string {
 	if l := op.Leg; l != nil {
 		snap.Status, snap.Inferred, snap.Deadline = l.Status, l.Inferred, l.Deadline
 		snap.NearTxHashes, snap.IntentHashes, snap.ListedNearTxHashes = l.NearTxHashes, l.IntentHashes, l.ListedNearTxHashes
+		snap.UnknownNearTxs = l.UnknownNearTxs
 		snap.UnattributedStatus, snap.CreditedTx = l.UnattributedStatus, l.CreditedTx
 	}
 	if r := op.Relayer; r != nil {
@@ -193,13 +198,20 @@ func (e *rheaEngine) overrideOp(ctx context.Context, id, acknowledge string) (*R
 		return nil, err
 	}
 	status, err := e.legStatus(ctx, ieng, op)
-	if err != nil {
+	switch {
+	case err == nil:
+		o.ServiceStatus = status.Status
+	case errors.Is(err, intents.ErrSwapNotFound) && kind == db.RheaOverrideUnattributedNonce && e.now().After(op.Leg.Deadline):
+		// 1Click may stop answering for an expired deposit address. Its
+		// 404 says it has no status for the address, not that nothing was
+		// deposited; it is accepted like PENDING_DEPOSIT.
+		o.ServiceStatus = rheaNoServiceStatus
+	default:
 		return nil, fmt.Errorf("operation %s: 1Click status unavailable: %w", id, err)
 	}
-	o.ServiceStatus = status.Status
 	switch kind {
 	case db.RheaOverrideUnattributedNonce:
-		if status.Status != intents.StatusPendingDeposit {
+		if o.ServiceStatus != intents.StatusPendingDeposit && o.ServiceStatus != rheaNoServiceStatus {
 			return nil, fmt.Errorf("operation %s: 1Click reports %s for this deposit address, not %s; funding and the exec "+
 				"remain unverified, and the operation is not overridden", id, status.Status, intents.StatusPendingDeposit)
 		}
@@ -250,10 +262,14 @@ func (e *rheaEngine) overrideOp(ctx context.Context, id, acknowledge string) (*R
 	if kind == db.RheaOverrideUnattributedNonce {
 		consumed := *op.Relayer.NonceConsumedAt
 		o.NonceConsumedAt = &consumed
+		reported := fmt.Sprintf("1Click still reported the deposit address %s", o.ServiceStatus)
+		if o.ServiceStatus == rheaNoServiceStatus {
+			reported = "1Click had no status for the deposit address"
+		}
 		o.Note = fmt.Sprintf("Overridden in %s with the risk acknowledged: nonce %d was consumed by an exec that was "+
-			"never attributed, and 1Click still reported the deposit address %s. Overriding moved no funds; "+
+			"never attributed, and %s. Overriding moved no funds; "+
 			"the exec may have spent the account's tokens. The exec is still searched for and attributed if found.",
-			op.State, op.Relayer.Nonce, o.ServiceStatus)
+			op.State, op.Relayer.Nonce, reported)
 	} else {
 		o.Note = fmt.Sprintf("Creation guard released in %s with the risk acknowledged: 1Click reported %s, and a quorum "+
 			"of endpoints reported no account for the identity at final block %d. The supply is still attributed; "+

@@ -109,6 +109,10 @@ type rheaChain interface {
 	BlockByHashQuorum(ctx context.Context, blockHash string) ([]*nearrpc.BlockHeader, error)
 	ViewAccount(ctx context.Context, accountID, blockHash string) (*nearrpc.AccountView, error)
 	TxStatus(ctx context.Context, txHash, senderID, waitUntil string) (json.RawMessage, error)
+	// TxUnknownEverywhere reports whether every regular and archival
+	// endpoint answers UNKNOWN_TRANSACTION for txHash; any other answer or
+	// failure reports false (see nearrpc.ViewClient.TxUnknownEverywhere).
+	TxUnknownEverywhere(ctx context.Context, txHash, senderID string) bool
 }
 
 // nearRheaChain adapts a nearrpc.ViewClient to rheaChain.
@@ -1218,6 +1222,7 @@ func (e *rheaEngine) account(ctx context.Context) (*RheaAccountView, error) {
 		return nil, fmt.Errorf("error loading lending operations: %w", err)
 	}
 	e.stampRetryAt(active)
+	stampAttention(active)
 	disc := e.discover(ctx, ids, block.Hash)
 	view := &RheaAccountView{
 		Block:      rheaBlock(block),
@@ -1430,7 +1435,9 @@ func (e *rheaEngine) readAccount(ctx context.Context, view *RheaAccountView, ids
 type RheaOp = db.RheaOp
 
 // RheaOps returns every lending operation, newest first. An operation that
-// is backing off carries the time of its next attempt (RetryAt).
+// is backing off carries the time of its next attempt (RetryAt), and one
+// whose state needs the user is marked (NeedsAttention, see
+// needsAttention).
 func (c *Core) RheaOps() ([]*RheaOp, error) {
 	ops, err := c.db.RheaOps()
 	if err != nil {
@@ -1439,7 +1446,35 @@ func (c *Core) RheaOps() ([]*RheaOp, error) {
 	if eng, err := c.rheaEngine(); err == nil {
 		eng.stampRetryAt(ops)
 	}
+	stampAttention(ops)
 	return ops, nil
+}
+
+// needsAttention reports whether an operation's state needs the user: an
+// active operation whose outcome is unresolved (DELIVERY_UNRESOLVED or
+// EXECUTED), one left NONCE_CONSUMED_UNATTRIBUTED, and any active operation
+// whose evidence is final and so awaits dismissal. An override clears it
+// only for the reason it acknowledged: the unattributed-nonce override for
+// NONCE_CONSUMED_UNATTRIBUTED, while the operation is still in that state.
+// The creation-guard override acknowledges the guard, not the unresolved
+// delivery, and clears nothing.
+func needsAttention(op *RheaOp) bool {
+	if !op.Active() {
+		return false
+	}
+	switch op.State {
+	case db.RheaStateNonceConsumedUnattributed:
+		return op.Override == nil || op.Override.Kind != db.RheaOverrideUnattributedNonce
+	case db.RheaStateDeliveryUnresolved, db.RheaStateExecuted:
+		return true
+	}
+	return op.EvidenceFinal
+}
+
+func stampAttention(ops []*RheaOp) {
+	for _, op := range ops {
+		op.NeedsAttention = needsAttention(op)
+	}
 }
 
 // RheaDismissOp dismisses an unresolved lending operation whose evidence is
