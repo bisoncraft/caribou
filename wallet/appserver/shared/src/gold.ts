@@ -29,8 +29,11 @@
 //     ratio.
 //   - Weights and money keep their fixed significant figures, trailing zeros
 //     included (0.2140 oz t), since those zeros state the precision of an
-//     amount held or owed.
-//   - Progress percentages round down and stop at 99% (progressPercent).
+//     amount held or owed. A holding's weight (formatHeldNum) is the
+//     exception: from 100 units up it keeps two decimals, so a large
+//     holding does not hide a meaningful amount.
+//   - Progress percentages round down, read "less than 1%" for any amount
+//     short of 1%, and stop at 99% (progressPercent, formatProgress).
 
 import t, { tplural, tvar } from './intl'
 
@@ -419,6 +422,16 @@ export function formatWeightNum (grams: number, unit: WeightUnit, rounding: Roun
   return formatSig(grams / unit.grams, 4, rounding, stepGrams ? stepGrams / unit.grams : undefined, locales)
 }
 
+// formatHeldNum formats a holding's weight in the given unit, rounded down:
+// four significant figures, and from 100 units enough to keep two decimals,
+// so a large holding does not hide a meaningful amount (123.456 oz t reads
+// 123.45, not 123.4). Trimmed to the atomic step when one is given.
+export function formatHeldNum (grams: number, unit: WeightUnit, stepGrams?: number, locales?: Locales): Num {
+  const v = grams / unit.grams
+  const exp = v > 0 ? Math.floor(Math.log10(v)) : 0
+  return formatSig(v, Math.max(4, exp + 3), 'floor', stepGrams ? stepGrams / unit.grams : undefined, locales)
+}
+
 // formatCount formats a count of objects or how many times over a rung is
 // covered, to nearest: one decimal under ten, dropped when it is zero
 // ("2 chocolate coins"); whole numbers from ten; three significant figures
@@ -429,9 +442,10 @@ export function formatCount (c: number, locales?: Locales): Num {
   return num(numberFormat(locales, { maximumFractionDigits: 1 }), Math.round(c * 10) / 10)
 }
 
-// formatPercent formats a whole percentage, e.g. 87 as "87%".
-export function formatPercent (pct: number, locales?: Locales): string {
-  return numberFormat(locales, { style: 'percent', maximumFractionDigits: 0 }).format(pct / 100)
+// formatPercent formats a percentage, e.g. 87 as "87%", to fractionDigits
+// decimals.
+export function formatPercent (pct: number, locales?: Locales, fractionDigits = 0): string {
+  return numberFormat(locales, { style: 'percent', minimumFractionDigits: fractionDigits, maximumFractionDigits: fractionDigits }).format(pct / 100)
 }
 
 // formatUsd formats dollars to the cent, or to three significant figures
@@ -453,6 +467,15 @@ export function formatUsd (v: number, rounding: Rounding, locales?: Locales): st
   }
   const dec = 2 - exp
   return currency({ minimumFractionDigits: dec, maximumFractionDigits: dec }).format(r)
+}
+
+// formatDollars formats dollars to the nearest cent, dropping the cents when
+// they are zero: "$100", "$12.50". An amount under a cent keeps formatUsd's
+// form.
+export function formatDollars (v: number, locales?: Locales): string {
+  const cents = roundTo(v, 2, 'nearest')
+  if ((v !== 0 && Math.abs(cents) < 0.01) || Math.round(cents) !== cents) return formatUsd(v, 'nearest', locales)
+  return numberFormat(locales, { style: 'currency', currency: 'USD', minimumFractionDigits: 0, maximumFractionDigits: 0 }).format(cents)
 }
 
 // formatUsdApprox formats an approximate dollar figure, such as a cost worked
@@ -540,6 +563,12 @@ export function formatLength (m: number, locales?: Locales): string {
 // formatWeight formats a weight with the unit's symbol, e.g. "0.2140 oz t".
 export function formatWeight (grams: number, unit: WeightUnit, rounding: Rounding, stepGrams?: number, locales?: Locales): string {
   return tvar('gold_weight', { n: formatWeightNum(grams, unit, rounding, stepGrams, locales).text, unit: unitSymbol(unit) })
+}
+
+// formatHeldWeight formats a holding's weight with the unit's symbol, to
+// formatHeldNum's digits.
+export function formatHeldWeight (grams: number, unit: WeightUnit, stepGrams?: number, locales?: Locales): string {
+  return tvar('gold_weight', { n: formatHeldNum(grams, unit, stepGrams, locales).text, unit: unitSymbol(unit) })
 }
 
 // formatWeightColumn formats the weights of one column (a table, a list) to
@@ -649,18 +678,46 @@ export function band (ratio: number): Band {
   return 'under'
 }
 
-// underPercent is the whole percentage shown short of a goal. Any gold reads
-// at least 1%, since "0% of the way" would deny a holding that exists; no
-// gold reads 0%.
+// underPercent is the percentage shown short of a goal, rounded down to a
+// whole percent. Below 1% it is the unrounded percentage, which
+// formatProgress words as "less than 1%", since "0% of the way" would deny
+// a holding that exists; no gold reads 0%.
 export function underPercent (fraction: number): number {
   if (!(fraction > 0)) return 0
-  return Math.max(1, Math.floor(fraction * 100 + COMPARE_EPSILON))
+  const pct = Math.floor(fraction * 100 + COMPARE_EPSILON)
+  return pct >= 1 ? pct : fraction * 100
 }
 
-// progressPercent is the progress toward a goal not yet reached, rounded
-// down. It stops at 99% so a bar is never shown full for a goal still ahead.
+// progressPercent is the progress toward a goal not yet reached, as
+// underPercent rounds it. It stops at 99% so a bar is never shown full for a
+// goal still ahead.
 export function progressPercent (fraction: number): number {
-  return clamp(Math.floor(fraction * 100 + COMPARE_EPSILON), 0, 99)
+  return Math.min(underPercent(fraction), 99)
+}
+
+// lessThanParts splits the "less than {{ pct }}" wording around its figure,
+// so the figure can be set apart from the words, in whatever order the
+// language puts them. A template without the placeholder stays whole in
+// before.
+function lessThanParts (num: string): { before: string, num: string, after: string } {
+  const parts = t('less than {{ pct }}').split(/{{\s?pct\s?}}/)
+  if (parts.length !== 2) return { before: tvar('less than {{ pct }}', { pct: num }), num: '', after: '' }
+  return { before: parts[0].trim(), num, after: parts[1].trim() }
+}
+
+// formatShare formats a share of a total, such as the portfolio, to one
+// decimal. A share that rounds to 0.0% but is not zero reads "less than
+// 0.1%".
+export function formatShare (pct: number, locales?: Locales): string {
+  if (pct > 0 && pct < 0.05) return tvar('less than {{ pct }}', { pct: formatPercent(0.1, locales, 1) })
+  return formatPercent(pct, locales, 1)
+}
+
+// formatProgress words a percentage from underPercent or progressPercent:
+// "less than 1%" for any amount short of 1%, else the whole percentage.
+export function formatProgress (pct: number, locales?: Locales): string {
+  if (pct > 0 && pct < 1) return tvar('less than {{ pct }}', { pct: formatPercent(1, locales) })
+  return formatPercent(pct, locales)
 }
 
 // RingsGoal is the leaf view's next goal just below the switch to solid gold:
@@ -784,7 +841,7 @@ export function leafCaption (lv: LeafView, locales?: Locales): string {
   const id = rungs[lv.ref].id
   switch (lv.band) {
     case 'under':
-      return tvar('gold_leaf_under', { pct: formatPercent(lv.pct, locales), goal: rungGoal(lv.ref) })
+      return tvar('gold_leaf_under', { pct: formatProgress(lv.pct, locales), goal: rungGoal(lv.ref) })
     case 'once':
       return rungOnceLine(lv.ref)
     case 'thenSome':
@@ -892,8 +949,10 @@ export function solidView (grams: number, kindPick?: number | null): SolidView {
   else caption = { kind: 'exact' }
 
   // The next goal is one more of the same kind, unless the next kind's first
-  // count comes sooner.
+  // count comes sooner. Progress runs from the last whole object of the
+  // goal's kind, the one the drawing fills from.
   let targetGrams = (whole + 1) * kind.grams
+  let fromGrams = whole * kind.grams
   let next: Omit<SolidGoal, 'pct' | 'toGoGrams'> = {
     kind: kind.id,
     count: whole + 1,
@@ -904,8 +963,8 @@ export function solidView (grams: number, kindPick?: number | null): SolidView {
     const first = Math.ceil(kind.upTo / nk.grams - COMPARE_EPSILON)
     targetGrams = first * nk.grams
     next = { kind: nk.id, count: first, art: { kind: nk.id, count: grams / nk.grams, slots: first } }
+    fromGrams = Math.floor(grams / nk.grams + COMPARE_EPSILON) * nk.grams
   }
-  const fromGrams = whole * kind.grams
   return {
     kindIndex,
     kind,
@@ -938,10 +997,27 @@ export function kindFine (i: number): string {
   return t(`gold_kind_${solidKinds[i].id}_fine`)
 }
 
+// Headline is a comparison's figure and its label. before holds words that
+// lead the figure ("less than"), set in the label's face rather than the
+// figure's.
+export interface Headline {
+  before?: string
+  num: string
+  label: string
+}
+
 // solidHeadline is the count and its label, e.g. "28" and "gold rings", or
-// "40%" and "of a gold ring" short of the first.
-export function solidHeadline (sv: SolidView, locales?: Locales): { num: string, label: string } {
-  if (sv.whole === 0) return { num: formatPercent(sv.pct, locales), label: t(`gold_kind_${sv.kind.id}_of`) }
+// "40%" and "of a gold ring" short of the first. Short of 1%, the words of
+// "less than 1%" are kept apart from "1%".
+export function solidHeadline (sv: SolidView, locales?: Locales): Headline {
+  if (sv.whole === 0) {
+    const label = t(`gold_kind_${sv.kind.id}_of`)
+    if (sv.pct > 0 && sv.pct < 1) {
+      const p = lessThanParts(formatPercent(1, locales))
+      return { before: p.before, num: p.num, label: [p.after, label].filter(Boolean).join(' ') }
+    }
+    return { num: formatProgress(sv.pct, locales), label }
+  }
   return { num: formatInt(sv.whole, locales).text, label: tplural(`gold_kind_${sv.kind.id}_label`, sv.whole) }
 }
 

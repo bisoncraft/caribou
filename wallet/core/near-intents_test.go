@@ -1662,10 +1662,10 @@ func TestSizeIntentsPaymentEndings(t *testing.T) {
 		t.Fatalf("capped rescale overshoot: %v, sized %t, x %d", err, sized, x)
 	}
 
-	// A short quote, then an error: not sized, with the closest quote.
-	p, x, sized, err = sizeIntentsPayment(990_000, target, 3, script(bps(-100), 0))
-	if err != nil || sized || x != 990_000 || p.MinAtomsOut != bps(-100) {
-		t.Fatalf("short then error: %v, sized %t, x %d", err, sized, x)
+	// A short quote, then an error: the error, not a short quote that would
+	// read as an amount that cannot be priced.
+	if _, _, _, err = sizeIntentsPayment(990_000, target, 3, script(bps(-100), 0)); !errors.Is(err, errQuote) {
+		t.Fatalf("error after a short quote = %v", err)
 	}
 }
 

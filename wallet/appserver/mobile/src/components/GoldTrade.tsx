@@ -11,7 +11,7 @@ import { AMOUNT_PATTERN, GoldToken, PayOption, goldTradeToken, tradeAmount, trad
 import {
   BUY_PRESETS, DASH, Form, HeldBefore, HoldLine, NoFeeCoin as NoFeeCoinModel, ProgressModel, SALE_PARTS, activationTicker, buyProgress,
   sellActivateLabels, dollars, getAbout, leastTip, newRung, salePartLabel, sellProgress, sellResult, statusLine, gasText,
-  useBuyResult, useBuySeries, useSellSeries, weightText
+  useBuyResult, useBuySeries, useSellSeries, heldText
 } from '@caribou/shared/goldSeries'
 import { holdingArt } from '@caribou/shared/goldView'
 import { useNav } from '../nav'
@@ -244,8 +244,8 @@ function Custody ({ pay, get }: { pay: IntentsAsset | null, get: IntentsAsset | 
 
 // Commit is a check step's foot: the password when one is needed, the
 // form's status, and the slider that sends the swap.
-function Commit ({ f, payTicker, slide, busyLabel, confirm, unsizedAgain = false }: {
-  f: Form, payTicker: string, slide: string, busyLabel: string, confirm: () => void, unsizedAgain?: boolean
+function Commit ({ f, payTicker, slide, figure, busyLabel, confirm, unsizedAgain = false }: {
+  f: Form, payTicker: string, slide: string, figure: string, busyLabel: string, confirm: () => void, unsizedAgain?: boolean
 }) {
   const s = statusLine(f, payTicker, unsizedAgain)
   return (
@@ -258,7 +258,7 @@ function Commit ({ f, payTicker, slide, busyLabel, confirm, unsizedAgain = false
       )}
       {f.execErr && <div role='alert' className='err-box'>{f.execErr}</div>}
       {f.requirePW && <PasswordField value={f.pw} onChange={f.setPW} placeholder={t('App password')} disabled={f.executing} />}
-      <SlideToConfirm label={slide} busyLabel={busyLabel} onCommit={confirm} disabled={!f.canExecute} busy={f.executing} />
+      <SlideToConfirm label={slide} busyLabel={busyLabel} onCommit={confirm} disabled={!f.canExecute} busy={f.executing} resetKey={figure} />
     </div>
   )
 }
@@ -364,7 +364,7 @@ function BuySeries ({ tok, retry }: { tok: GoldToken, retry: () => void }) {
         </ChipRow>
         {grams > 0 && (
           <Holding grams={s.held + grams} rung={newRung(s.held, s.held + grams)} label={t("Then you'd hold")}
-            value={weightText(s.held + grams, unit, tok)} />
+            value={heldText(s.held + grams, unit, tok)} />
         )}
         {s.retry && <p role='alert' className='warn fs14 mt16'>{s.retry}</p>}
       </Flow>
@@ -401,7 +401,7 @@ function BuySeries ({ tok, retry }: { tok: GoldToken, retry: () => void }) {
 
   return (
     <Flow title={t('Buy gold')} step={3} onBack={() => setStep('pay')} busy={f.executing}
-      foot={<Commit f={f} payTicker={check.payTicker} slide={check.slide} busyLabel={t('Buying gold')} confirm={s.confirm} unsizedAgain={s.unsizedAgain} />}>
+      foot={<Commit f={f} payTicker={check.payTicker} slide={check.slide} figure={check.figure} busyLabel={t('Buying gold')} confirm={s.confirm} unsizedAgain={s.unsizedAgain} />}>
       <div className='gold-card'>
         <span className='lbl'>{t('You pay')}</span>
         <div className={`gold-big mt4 ${check.pay !== null ? 'mono' : ''}`}>{check.pay ?? DASH}</div>
@@ -583,7 +583,7 @@ function SellSeries ({ tok, retry }: { tok: GoldToken, retry: () => void }) {
 
   return (
     <Flow title={t('Sell gold')} step={3} onBack={() => setStep('paid')} busy={f.executing}
-      foot={<Commit f={f} payTicker={GOLD_BUY_TICKER} slide={check.slide} busyLabel={t('Selling gold')} confirm={s.confirm} />}>
+      foot={<Commit f={f} payTicker={GOLD_BUY_TICKER} slide={check.slide} figure={check.figure} busyLabel={t('Selling gold')} confirm={s.confirm} />}>
       <div className='gold-card'>
         <span className='lbl'>{t('You sell')}</span>
         <div className='gold-big mono metal mt4'>{check.sell}</div>

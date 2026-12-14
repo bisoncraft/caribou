@@ -12,14 +12,14 @@ import { FeedEntry, TxSource, classFeed, loadClassFeed, mergeSwaps, upsertSwap }
 import { IntentsSwap, StateSuccess, fetchSwaps, stateLabel, swapIsActive } from './intents'
 import { txAmountSign, txShowsAmount, txStatus, txTitle } from './tx'
 import {
-  GOLD_BUY_TICKER, GoldHolding, GoldHoldingRow, GoldViewMode, Measure, ObservationLine, WeightUnit, defaultMode,
-  formatArea, formatPercent, formatUsd, formatUsdApprox, formatWeight, formatWeightColumn, formatWeightNum, goalName,
+  GOLD_BUY_TICKER, GoldHolding, GoldHoldingRow, GoldViewMode, Headline, Measure, ObservationLine, WeightUnit, defaultMode,
+  formatArea, formatProgress, formatUsd, formatUsdApprox, formatWeight, formatWeightColumn, formatWeightNum, goalName,
   goldContent, goldHolding, goldSellable, gramsFromAtomic, gramsFromUsd, kindFine, kindShort, leafCaption, leafFine,
   leafTally, leafView, observationLine, observationPages, observationSetKey, observations, rungOnceLine, rungShort,
   solidCaption, solidHeadline, solidKinds, solidView, unitName, usdFromGrams, weightUnit
 } from './gold'
 import { GoldScene, leafNextScene, leafScene, solidNextScene, solidScene } from './goldArt'
-import { buyRate, goldPositions, goldTradeToken, isGoldAsset, isGoldTicker, usdForGrams, useSendFee } from './goldTrade'
+import { buyRate, goldPositions, goldTradeToken, isGoldAsset, isGoldTicker, parseAmount, readStored, usdForGrams, useSendFee, writeStored } from './goldTrade'
 import { cannotPayFee } from './swap'
 
 // Areas are metric until the ladder gets locale variants.
@@ -165,13 +165,13 @@ export function useCrossedRung (grams: number): number | null {
   const [crossed, setCrossed] = useState<number | null>(null)
   const reached = leafView(grams).reached
   useEffect(() => {
-    const stored = State.fetchLocal(State.goldRungLK)
+    const stored = readStored(State.goldRungLK)
     if (typeof stored !== 'number') {
-      State.storeLocal(State.goldRungLK, reached)
+      writeStored(State.goldRungLK, reached)
       return
     }
     if (reached > stored) {
-      State.storeLocal(State.goldRungLK, reached)
+      writeStored(State.goldRungLK, reached)
       setCrossed(reached)
     }
   }, [reached])
@@ -224,7 +224,7 @@ export interface ComparisonChip {
 export interface Comparison {
   mode: GoldViewMode
   label: string
-  headline: { num: string, label: string }
+  headline: Headline
   scene: GoldScene
   caption: string
   fine: string
@@ -255,7 +255,7 @@ export function useComparison (grams: number, unit: WeightUnit, priced: boolean)
     toGoNote: priced && buyRate() > 0 ? tvar('to go, about {{ usd }}', { usd: formatUsdApprox(usdForGrams(g), 'ceil') }) : t('to go')
   })
   const nextOf = (n: { pct: number, toGoGrams: number }, name: string, scene: GoldScene | null) => scene
-    ? { name: capitalize(name), pct: n.pct, scene, ...toGo(n.toGoGrams), progressLabel: tvar('gold_leaf_under', { pct: formatPercent(n.pct), goal: name }) }
+    ? { name: capitalize(name), pct: n.pct, scene, ...toGo(n.toGoGrams), progressLabel: tvar('gold_leaf_under', { pct: formatProgress(n.pct), goal: name }) }
     : null
 
   if (mode === 'leaf') {
@@ -428,7 +428,9 @@ export function useGoldFeed (unit: WeightUnit): GoldFeedRow[] {
       const next = await loadClassFeed(isGoldTicker, isGoldAsset, known, ACTIVITY_ROWS, ACTIVITY_BATCH, () => g === gen.current)
       if (g === gen.current) setSources(next)
     }
+    let live = true
     fetchSwaps().then(fetched => {
+      if (!live) return
       const merged = mergeSwaps(swapsRef.current, fetched)
       setSwaps(merged)
       load(merged)
@@ -447,7 +449,11 @@ export function useGoldFeed (unit: WeightUnit): GoldFeedRow[] {
       window.clearTimeout(debounce)
       debounce = window.setTimeout(() => { load(swapsRef.current) }, 300)
     })
+    // Unmounting retires the load in progress, so its remaining history
+    // batches are not fetched.
     return () => {
+      live = false
+      gen.current++
       window.clearTimeout(debounce)
       app.unregisterNoteFeed(noteK)
     }
@@ -486,13 +492,19 @@ export function goldPrices (): GoldPrices | null {
 export const emptyIntro = (): string => t('Gold in Caribou is PAX Gold or Tether Gold, held on Ethereum. Each token stands for one troy ounce of gold that its issuer keeps in a vault, and any fraction of an ounce can be bought.')
 export const emptyFeeNote = (): string => t('Gold is kept on Ethereum, so selling it later takes a little ETH for the network fee.')
 
+// calcUsd reads the calculator's dollar amount as the trade dialogs read an
+// amount, with a comma or a point for decimals, or 0.
+export function calcUsd (usdText: string): number {
+  return parseAmount(usdText)
+}
+
 // calcGrams is the weight a dollar amount typed into the calculator buys at
 // today's price, or 0.
 export function calcGrams (usdText: string): number {
   const content = goldContent(GOLD_BUY_TICKER)
   const rate = buyRate()
-  const usd = Number(usdText.replace(/[^0-9.]/g, ''))
-  return content && rate > 0 && Number.isFinite(usd) && usd > 0 ? gramsFromUsd(usd, rate, content) : 0
+  const usd = calcUsd(usdText)
+  return content && rate > 0 && usd > 0 ? gramsFromUsd(usd, rate, content) : 0
 }
 
 // CalcResult is what the calculator's weight would be: the weight in the
@@ -503,7 +515,7 @@ export interface CalcResult {
   unitLabel: string
   alt: string
   label: string
-  headline: { num: string, label: string }
+  headline: Headline
   caption: string
   next: string
   scene: GoldScene
@@ -526,7 +538,7 @@ export function calcResult (grams: number, unit: WeightUnit): CalcResult {
     label: leaf ? t('Beaten into gold leaf') : t('In solid gold'),
     headline: leaf ? { num: formatArea(lv.areaM2, MEASURE), label: '' } : solidHeadline(sv),
     caption: leaf ? leafCaption(lv) : solidCaption(sv),
-    next: goal ? tvar('Next: {{ goal }}, {{ pct }} there.', { goal: goalName(goal), pct: formatPercent(goal.pct) }) : '',
+    next: goal ? tvar('Next: {{ goal }}, {{ pct }} there.', { goal: goalName(goal), pct: formatProgress(goal.pct) }) : '',
     scene: leaf ? leafScene(lv) : solidScene(sv),
     fine: leaf ? leafFine(lv) : kindFine(sv.kindIndex),
     lines: (observationPages(observations(grams))[0] ?? []).map(o => observationLine(o, MEASURE))

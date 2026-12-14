@@ -355,6 +355,10 @@ export default function Swap ({ ticker }: { ticker?: string }) {
           onCommit={execute}
           disabled={!canExecute}
           busy={executing}
+          // The amount sold and the minimum received are the figures the
+          // swap is held to; a refresh that changes either drops a slide in
+          // progress.
+          resetKey={preview ? `${preview.atomsIn}:${preview.minAtomsOut}` : ''}
         />
         <div className='swap-by' aria-live='polite'>
           <QuoteCountdown at={nextRefreshAt} busy={previewing} />

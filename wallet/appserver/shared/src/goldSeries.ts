@@ -16,13 +16,13 @@ import { useSwapRecord } from './useSwapProgress'
 import { trustlineGate } from './trustline'
 import {
   GOLD_BUY_TICKER, GoldHolding, WeightUnit, atomicStepGrams, balanceFraction, BalanceFraction, buyAtoms, defaultMode, formatInt,
-  formatPercent, formatUsd, formatUsdApprox, formatWeight, goalName, gramsFromAtomic, gramsFromUsd, leafView,
+  formatDollars, formatHeldWeight, formatPercent, formatProgress, formatUsd, formatUsdApprox, formatWeight, goalName, gramsFromAtomic, gramsFromUsd, leafView,
   sellAtoms, solidView, unitName, usdPerUnit
 } from './gold'
 import {
   FEE_SHARE_SHOWN, PRICING_ALLOWANCE_BPS, aboutTime, GoldToken, PayOption, TradeStage, buyRate,
   feeShare, feeUSD, goalQuickAmount, goldTradeToken, heldGold, isCash, otherFunds, paidInOptions, parseAmount,
-  payOptions, plainWeight, refusalText, tradeAmount, tradeStage, useGoldUnit, useSendFee
+  payOptions, plainWeight, readStored, refusalText, tradeAmount, tradeStage, useGoldUnit, useSendFee, writeStored
 } from './goldTrade'
 
 export type Form = ReturnType<typeof useSwapForm>
@@ -75,6 +75,12 @@ export function weightText (grams: number, unit: WeightUnit, tok: GoldToken, rou
   return formatWeight(grams, unit, rounding, atomicStepGrams(tok.cFactor, tok.content))
 }
 
+// heldText formats a holding, before or after a trade, as the Gold view's
+// headline does, rounded down to the token's atomic step.
+export function heldText (grams: number, unit: WeightUnit, tok: GoldToken): string {
+  return formatHeldWeight(grams, unit, atomicStepGrams(tok.cFactor, tok.content))
+}
+
 export function gramsOf (atoms: number, tok: GoldToken): number {
   return gramsFromAtomic(atoms, tok.cFactor, tok.content)
 }
@@ -93,7 +99,7 @@ export function perUnit (unit: WeightUnit): string {
 }
 
 export function dollars (v: number): string {
-  return formatUsd(v, 'nearest').replace(/\.00$/, '')
+  return formatDollars(v)
 }
 
 // likelyAmount is the amount a sale is likely to pay: Cash to the cent,
@@ -130,7 +136,7 @@ export interface HoldLine {
 export function holdLine (h: GoldHolding, unit: WeightUnit): HoldLine | null {
   if (!(h.grams > 0)) return null
   return {
-    weight: formatWeight(h.grams, unit, 'floor', h.stepGrams),
+    weight: formatHeldWeight(h.grams, unit, h.stepGrams),
     usd: h.unpriced.length === 0 && h.usd > 0 ? formatUsd(h.usd, 'floor') : ''
   }
 }
@@ -143,7 +149,7 @@ export function holdLine (h: GoldHolding, unit: WeightUnit): HoldLine | null {
 // earlier holding reached, or null. The highest rung reached is stored by the
 // Gold view; the holding before the trade counts too.
 export function newRung (beforeGrams: number, afterGrams: number): number | null {
-  const stored = State.fetchLocal(State.goldRungLK)
+  const stored = readStored(State.goldRungLK)
   const before = Math.max(typeof stored === 'number' ? stored : -1, leafView(beforeGrams).reached)
   const after = leafView(afterGrams).reached
   return after > before ? after : null
@@ -153,8 +159,8 @@ export function newRung (beforeGrams: number, afterGrams: number): number | null
 // not mark again a rung celebrated by a purchase.
 export function storeRungReached (grams: number): void {
   const reached = leafView(grams).reached
-  const stored = State.fetchLocal(State.goldRungLK)
-  if (typeof stored !== 'number' || reached > stored) State.storeLocal(State.goldRungLK, reached)
+  const stored = readStored(State.goldRungLK)
+  if (typeof stored !== 'number' || reached > stored) writeStored(State.goldRungLK, reached)
 }
 
 /*
@@ -363,9 +369,9 @@ export function useBuyResult (swap: IntentsSwap, tok: GoldToken, unit: WeightUni
     after,
     bought: tvar('You bought {{ weight }} for {{ amount }}', { weight: weightText(got, unit, tok), amount: paidText(swap) }),
     hold: usd > 0
-      ? tvar('You hold {{ weight }} · {{ usd }}', { weight: weightText(after, unit, tok), usd: formatUsd(usd, 'floor') })
-      : tvar('You hold {{ weight }}', { weight: weightText(after, unit, tok) }),
-    next: next ? tvar('Next: {{ goal }}, {{ pct }} there.', { goal: goalName(next), pct: formatPercent(next.pct) }) : ''
+      ? tvar('You hold {{ weight }} · {{ usd }}', { weight: heldText(after, unit, tok), usd: formatUsd(usd, 'floor') })
+      : tvar('You hold {{ weight }}', { weight: heldText(after, unit, tok) }),
+    next: next ? tvar('Next: {{ goal }}, {{ pct }} there.', { goal: goalName(next), pct: formatProgress(next.pct) }) : ''
   }
 }
 
@@ -385,7 +391,7 @@ export function sellResult (swap: IntentsSwap, tok: GoldToken, unit: WeightUnit,
   const getTicker = get?.unitInfo.conventional.unit ?? swap.destAsset
   const soldGrams = gramsOf(swap.atomsIn, tok)
   const after = Math.max(0, before.grams - soldGrams)
-  const weight = formatWeight(after, unit, 'floor', before.stepGrams)
+  const weight = formatHeldWeight(after, unit, before.stepGrams)
   const rate = buyRate()
   return {
     got: tvar('You got {{ amount }}', { amount: get ? tradeAmount(swap.atomsOut, swap.destAssetID, getTicker, 'floor') : `${swap.amountOut} ${getTicker}` }),
@@ -431,6 +437,10 @@ export interface BuyCheck {
   // for a dollar entry. slide is the same for a slider.
   confirm: string
   slide: string
+  // figure keys the payment and minimum shown, changing when a refresh
+  // changes either, so a confirm control can drop a gesture begun on the
+  // figures before.
+  figure: string
 }
 
 // useBuySeries holds the Buy gold series: the entry, the payment chosen, the
@@ -536,13 +546,15 @@ export function useBuySeries (tok: GoldToken) {
   const payUI = f.sellAsset ? unitInfoFor(f.sellAsset) : undefined
   const minGrams = p ? gramsOf(p.minAtomsOut, tok) : 0
   const likelyGrams = p ? gramsOf(p.atomsOut, tok) : 0
-  const payConv = p && f.sellAsset ? p.atomsIn / Math.pow(10, f.sellAsset.atomDecimals) : 0
+  // A sized purchase sends the sized payment, so that is the one shown.
+  const payAtoms = p ? (f.targetMode ? f.sizedAtomsIn : p.atomsIn) : 0
+  const payConv = p && f.sellAsset ? payAtoms / Math.pow(10, f.sellAsset.atomDecimals) : 0
   const payUsd = payConv * (f.sellAsset ? usdRate(f.sellAsset) : 0)
   const networkUsd = f.depositFee !== null && f.sellID !== null ? feeUSD(f.sellID, f.depositFee) : 0
   const share = p ? feeShare(payUsd, likelyGrams / tok.content.gramsPerToken * rate, networkUsd) : 0
   const fixedWeight = weightText(gramsOf(target ?? 0, tok), unit, tok)
   const check: BuyCheck = {
-    pay: p && payUI && f.sellID !== null ? tradeAmount(p.atomsIn, f.sellID, payTicker, 'ceil', payUI) : null,
+    pay: p && payUI && f.sellID !== null ? tradeAmount(payAtoms, f.sellID, payTicker, 'ceil', payUI) : null,
     payUsd: payUsd > 0 ? formatUsd(payUsd, 'ceil') : '',
     least: p ? tvar('{{ weight }} of gold', { weight: weightText(minGrams, unit, tok) }) : null,
     likely: p && p.atomsOut > p.minAtomsOut ? weightText(likelyGrams, unit, tok) : null,
@@ -554,7 +566,8 @@ export function useBuySeries (tok: GoldToken) {
     share: share > FEE_SHARE_SHOWN && f.formStatus === 'ready' ? tvar('Fees and pricing take about {{ pct }} of this purchase.', { pct: formatPercent(share * 100) }) : '',
     payTicker,
     confirm: dollarsMode ? tvar('Pay {{ usd }} for gold', { usd: dollars(amount) }) : tvar('Buy {{ weight }} of gold', { weight: fixedWeight }),
-    slide: dollarsMode ? tvar('Slide to pay {{ usd }}', { usd: dollars(amount) }) : tvar('Slide to buy {{ weight }}', { weight: fixedWeight })
+    slide: dollarsMode ? tvar('Slide to pay {{ usd }}', { usd: dollars(amount) }) : tvar('Slide to buy {{ weight }}', { weight: fixedWeight }),
+    figure: p ? `${payAtoms}:${p.minAtomsOut}` : ''
   }
 
   return {
@@ -641,6 +654,8 @@ export interface SellCheck {
   share: string
   confirm: string
   slide: string
+  // figure keys the sale and minimum shown, as BuyCheck's does.
+  figure: string
 }
 
 // NoFeeCoin is the first step's replacement when the wallet has no coin for a
@@ -773,7 +788,7 @@ export function useSellSeries (tok: GoldToken, resume?: SellResume) {
   const overLine = over ? t("That's more than you have to sell.") : ''
   const afterLine = atoms > 0 && !over
     ? {
-        weight: formatWeight(afterGrams, unit, 'floor', holding.stepGrams),
+        weight: formatHeldWeight(afterGrams, unit, holding.stepGrams),
         usd: rate > 0 && holding.unpriced.length === 0 ? formatUsd(Math.max(0, holding.usd - saleUsd), 'floor') : ''
       }
     : null
@@ -810,10 +825,11 @@ export function useSellSeries (tok: GoldToken, resume?: SellResume) {
       ? tvar('about {{ usd }}, paid in {{ ticker }}', { usd: formatUsd(networkUsd, 'ceil'), ticker: feeCoin })
       : networkFeeText(f),
     serviceFee: f.feeBps,
-    after: formatWeight(afterGrams, unit, 'floor', holding.stepGrams),
+    after: formatHeldWeight(afterGrams, unit, holding.stepGrams),
     share: share > FEE_SHARE_SHOWN && f.formStatus === 'ready' ? tvar('Fees and pricing take about {{ pct }} of this sale.', { pct: formatPercent(share * 100) }) : '',
     confirm: tvar('Sell {{ weight }} of gold', { weight }),
-    slide: tvar('Slide to sell {{ weight }}', { weight })
+    slide: tvar('Slide to sell {{ weight }}', { weight }),
+    figure: p ? `${f.sellAtoms}:${p.minAtomsOut}` : ''
   }
 
   return {

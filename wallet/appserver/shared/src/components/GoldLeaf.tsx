@@ -15,6 +15,12 @@ interface GoldLeafProps {
 // GLINT_MS is how long the glint takes to cross the drawing.
 const GLINT_MS = 1100
 
+// MAX_PIXEL_RATIO caps the ratio the drawing and its offscreen caches are
+// drawn at. Each cached canvas grows with the square of the ratio, and a
+// phone at 3x keeps several, two or three drawings on screen at once; the
+// gold texture reads the same at 2x.
+const MAX_PIXEL_RATIO = 2
+
 function pixelRatio (): number {
   return window.devicePixelRatio || 1
 }
@@ -35,17 +41,17 @@ function usePixelRatio (): number {
 
 /*
  * GoldLeaf draws a gold view scene (see goldArt.ts) on a canvas at the
- * display's pixel ratio. The drawing is decorative: the caption beside it
- * carries its meaning, so the canvas is hidden from assistive technology.
- * The glint runs when the scene changes, not when the size or pixel ratio
- * does, and never under prefers-reduced-motion.
+ * display's pixel ratio, up to MAX_PIXEL_RATIO. The drawing is decorative:
+ * the caption beside it carries its meaning, so the canvas is hidden from
+ * assistive technology. The glint runs when the scene changes, not when the
+ * size or pixel ratio does, and never under prefers-reduced-motion.
  */
 export default function GoldLeaf ({ scene, width, height, glint = true }: GoldLeafProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const artistRef = useRef<GoldArtist | null>(null)
   // glintedKey is the scene the glint last ran for.
   const glintedKey = useRef<string | null>(null)
-  const q = usePixelRatio()
+  const q = Math.min(usePixelRatio(), MAX_PIXEL_RATIO)
   const key = sceneKey(scene)
 
   // The scene is compared by its key, so a new object with the same values

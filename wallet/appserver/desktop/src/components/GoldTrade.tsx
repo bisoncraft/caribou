@@ -12,7 +12,7 @@ import { AMOUNT_PATTERN, GoldToken, PayOption, goldTokenReady, goldTradeToken, t
 import {
   BUY_PRESETS, DASH, Form, HeldBefore, HoldLine, NoFeeCoin as NoFeeCoinModel, ProgressModel, SALE_PARTS, SellResume, StageState,
   activationTicker, buyProgress, sellActivateLabels, dollars, getAbout, goldActivateLabels, leastTip, newRung, salePartLabel,
-  sellProgress, sellResult, statusLine, gasText, useBuyResult, useBuySeries, useSellSeries, weightText
+  sellProgress, sellResult, statusLine, gasText, useBuyResult, useBuySeries, useSellSeries, heldText
 } from '@caribou/shared/goldSeries'
 import { holdingArt } from '@caribou/shared/goldView'
 import AssetLogo from './AssetLogo'
@@ -225,8 +225,8 @@ function Password ({ f }: { f: Form }) {
   if (!f.requirePW) return null
   return (
     <div className="mt-3">
-      <label className="fs12 grey">{t('App password')}</label>
-      <PasswordInput value={f.pw} onChange={e => f.setPW(e.target.value)} disabled={f.executing} />
+      <label htmlFor="gold-trade-pw" className="fs12 grey">{t('App password')}</label>
+      <PasswordInput id="gold-trade-pw" value={f.pw} onChange={e => f.setPW(e.target.value)} disabled={f.executing} />
     </div>
   )
 }
@@ -368,7 +368,7 @@ function BuySeries ({ tok, retry }: { tok: GoldToken, retry: () => void }) {
         </div>
         {grams > 0 && (
           <Holding grams={s.held + grams} rung={newRung(s.held, s.held + grams)} label={t("Then you'd hold")}
-            value={weightText(s.held + grams, unit, tok)} />
+            value={heldText(s.held + grams, unit, tok)} />
         )}
         {s.retry && <p role="alert" className="warncolor fs14 mt-3 mb-0">{s.retry}</p>}
         {s.price && <p className="fs13 grey mt-3 mb-0">{s.price}</p>}

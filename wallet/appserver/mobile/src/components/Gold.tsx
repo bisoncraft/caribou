@@ -6,13 +6,13 @@ import GoldLeaf from '@caribou/shared/components/GoldLeaf'
 import { IntentsSwap } from '@caribou/shared/intents'
 import { WalletTransaction } from '@caribou/shared/registry'
 import {
-  GOLD_BUY_TICKER, GoldHolding, GoldViewMode, ObservationLine, WeightUnit, WeightUnitID, chipUnits, formatPercent,
-  formatUsd, formatWeightColumn, formatWeightNum, unitName, unitPluralName, unitRemark, weightUnits
+  GOLD_BUY_TICKER, GoldHolding, GoldViewMode, ObservationLine, WeightUnit, WeightUnitID, chipUnits, formatDollars, formatShare,
+  formatHeldNum, formatProgress, formatUsd, formatWeightColumn, unitName, unitPluralName, unitRemark, weightUnits
 } from '@caribou/shared/gold'
-import { goldTokenReady, useGoldUnit } from '@caribou/shared/goldTrade'
+import { AMOUNT_PATTERN, goldTokenReady, useGoldUnit } from '@caribou/shared/goldTrade'
 import { goldActivateLabels } from '@caribou/shared/goldSeries'
 import {
-  CALC_PRESETS, ComparisonChip, GoldFeedRow, GoldScreen, TickerRow, calcGrams, calcResult, emptyFeeNote, emptyIntro,
+  CALC_PRESETS, ComparisonChip, GoldFeedRow, GoldScreen, TickerRow, calcGrams, calcResult, calcUsd, emptyFeeNote, emptyIntro,
   goldPrices, noFeeNote, sellNote, unpricedNote, useComparison, useGoldFeed, useGoldScreen, useObservationPage
 } from '@caribou/shared/goldView'
 import { useNav } from '../nav'
@@ -88,7 +88,7 @@ function GoldHeld ({ screen, unit, setUnit }: HeldProps) {
   const { holding, priced, rows, canSell, share, noFeeAsset } = screen
   const [moreOpen, setMoreOpen] = useState(false)
   const { buy, sheet } = useBuyGold()
-  const hero = formatWeightNum(holding.grams, unit, 'floor', holding.stepGrams)
+  const hero = formatHeldNum(holding.grams, unit, holding.stepGrams)
 
   return (
     <>
@@ -105,7 +105,7 @@ function GoldHeld ({ screen, unit, setUnit }: HeldProps) {
         {priced && (
           <div className='mono fs15 mt4'>
             <span className='demi'>{formatUsd(holding.usd, 'floor')}</span>
-            {share !== null && <span className='grey'> · {tvar('{{ pct }} of portfolio', { pct: `${share.toFixed(1)}%` })}</span>}
+            {share !== null && <span className='grey'> · {tvar('{{ pct }} of portfolio', { pct: formatShare(share) })}</span>}
           </div>
         )}
         <div className='btn-row mt16'>
@@ -154,7 +154,7 @@ function MoreUnits ({ holding, unit, setUnit, onClose }: MoreUnitsProps) {
               <div className='t1'>{unitPluralName(u)}</div>
               <div className='t2'>{unitRemark(u)}</div>
             </div>
-            <span className='mono metal demi'>{formatWeightNum(holding.grams, u, 'floor', holding.stepGrams).text}</span>
+            <span className='mono metal demi'>{formatHeldNum(holding.grams, u, holding.stepGrams).text}</span>
           </button>
         ))}
       </div>
@@ -177,6 +177,7 @@ function Comparison ({ grams, unit, priced }: ComparisonProps) {
     <section aria-label={c.label} className='gold-card mt12'>
       <span className='lbl'>{c.label}</span>
       <div className='gold-hero mt4'>
+        {c.headline.before && <span className='gold-unit'>{c.headline.before}</span>}
         <span className='gold-num-lg'>{c.headline.num}</span>
         {c.headline.label && <span className='gold-unit'>{c.headline.label}</span>}
       </div>
@@ -200,7 +201,7 @@ function Comparison ({ grams, unit, priced }: ComparisonProps) {
               <span className='lbl'>{t('Next')}</span>
               <div className='fs15 demi mt4'>
                 {c.next.name}
-                <span className='grey gold-normal'> · {tvar('{{ pct }} there', { pct: formatPercent(c.next.pct) })}</span>
+                <span className='grey gold-normal'> · {tvar('{{ pct }} there', { pct: formatProgress(c.next.pct) })}</span>
               </div>
               <div role='img' aria-label={c.next.progressLabel} className='gold-progress mt8'>
                 <div className='gold-progress-fill' style={{ width: `${c.next.pct}%` }} />
@@ -370,7 +371,7 @@ function GoldEmpty ({ unit }: { unit: WeightUnit }) {
 
 function Calculator ({ unit }: { unit: WeightUnit }) {
   const [usdText, setUsdText] = useState('100')
-  const usd = Number(usdText.replace(/[^0-9.]/g, ''))
+  const usd = calcUsd(usdText)
   const grams = calcGrams(usdText)
   return (
     <section aria-label={t('What an amount of gold would be')} className='gold-card mt12'>
@@ -378,14 +379,14 @@ function Calculator ({ unit }: { unit: WeightUnit }) {
         <label htmlFor='gold-calc-usd' className='fs15 demi'>{t('What would')}</label>
         <span className='gold-calc-field'>
           <span className='grey mono'>$</span>
-          <input id='gold-calc-usd' type='text' inputMode='decimal' className='mono' value={usdText} onChange={e => setUsdText(e.target.value)} />
+          <input id='gold-calc-usd' type='text' inputMode='decimal' className='mono' value={usdText} onChange={e => { if (AMOUNT_PATTERN.test(e.target.value)) setUsdText(e.target.value) }} />
         </span>
         <span className='fs15 demi'>{t('of gold be?')}</span>
       </div>
       <ChipRow className='pills gold-pills'>
         {CALC_PRESETS.map(p => (
           <button key={p} type='button' aria-pressed={usd === p} className={usd === p ? 'fp on' : 'fp'} onClick={() => setUsdText(String(p))}>
-            {formatUsd(p, 'nearest').replace(/\.00$/, '')}
+            {formatDollars(p)}
           </button>
         ))}
       </ChipRow>
@@ -405,6 +406,7 @@ function CalcResult ({ grams, unit }: { grams: number, unit: WeightUnit }) {
       <div className='mono fs15 grey'>{r.alt}</div>
       <span className='lbl mt16'>{r.label}</span>
       <div className='gold-hero mt4'>
+        {r.headline.before && <span className='gold-unit'>{r.headline.before}</span>}
         <span className='gold-num-lg'>{r.headline.num}</span>
         {r.headline.label && <span className='gold-unit'>{r.headline.label}</span>}
       </div>

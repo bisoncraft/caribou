@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { SlideToConfirm } from './ui'
+import { SlideToConfirm, releaseCommits } from './ui'
 
 // jsdom does no layout. The track reports a fixed width, giving the thumb
 // 300px of travel (360 - 52 thumb - 2 * 4 inset); the commit threshold is
@@ -54,6 +54,46 @@ async function settle () {
 }
 
 describe('SlideToConfirm', () => {
+  it('drops a drag when the figures it confirms change', () => {
+    const onCommit = vi.fn()
+    const view = (figure: string) => <SlideToConfirm label='Slide to send' busyLabel='Sending...' onCommit={onCommit} resetKey={figure} />
+    const { rerender } = render(view('3000000:1000'))
+    const thumb = screen.getByRole('slider')
+    fireEvent.pointerDown(thumb, { clientX: 0, pointerId: 1 })
+    fireEvent.pointerMove(thumb, { clientX: 0.9 * TRAVEL, pointerId: 1 })
+    // A refresh raises the payment under the thumb.
+    rerender(view('3100000:1000'))
+    expect(pos(thumb)).toBe(0)
+    fireEvent.pointerMove(thumb, { clientX: TRAVEL, pointerId: 1 })
+    fireEvent.pointerUp(thumb, { clientX: TRAVEL, pointerId: 1 })
+    expect(onCommit).not.toHaveBeenCalled()
+    // A new slide on the figures shown commits.
+    drag(thumb, 0.9 * TRAVEL)
+    expect(onCommit).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses a release whose drag began on other figures', () => {
+    // The reset effect normally drops such a drag first; the release checks
+    // the key itself for one handled before the effect runs.
+    expect(releaseCommits('3000000:1000', '3100000:1000', 0.9 * TRAVEL, TRAVEL, false)).toBe(false)
+    expect(releaseCommits('3000000:1000', '3000000:1000', 0.9 * TRAVEL, TRAVEL, false)).toBe(true)
+    expect(releaseCommits(undefined, undefined, 0.9 * TRAVEL, TRAVEL, false)).toBe(true)
+    expect(releaseCommits('3000000:1000', '3000000:1000', 0.8 * TRAVEL, TRAVEL, false)).toBe(false)
+    expect(releaseCommits('3000000:1000', '3000000:1000', TRAVEL, TRAVEL, true)).toBe(false)
+  })
+
+  it('keeps a drag through a render with the same figures', () => {
+    const onCommit = vi.fn()
+    const view = (label: string) => <SlideToConfirm label={label} busyLabel='Sending...' onCommit={onCommit} resetKey='3000000:1000' />
+    const { rerender } = render(view('Slide to send'))
+    const thumb = screen.getByRole('slider')
+    fireEvent.pointerDown(thumb, { clientX: 0, pointerId: 1 })
+    fireEvent.pointerMove(thumb, { clientX: 0.9 * TRAVEL, pointerId: 1 })
+    rerender(view('Slide to send now'))
+    fireEvent.pointerUp(thumb, { clientX: 0.9 * TRAVEL, pointerId: 1 })
+    expect(onCommit).toHaveBeenCalledTimes(1)
+  })
+
   it('springs back without committing below the threshold', () => {
     const { thumb, onCommit } = renderSlider()
     drag(thumb, 0.8 * TRAVEL)

@@ -318,6 +318,18 @@ interface SlideToConfirmProps {
   disabled?: boolean
   // busy holds the thumb at the end with a spinner while the action runs.
   busy?: boolean
+  // resetKey names the figures being confirmed. A change cancels a drag in
+  // progress and returns the thumb.
+  resetKey?: string
+}
+
+// releaseCommits decides whether a drag released at x, of travel t, commits:
+// the control is live, the drag ended past the threshold, and it began on the
+// figures still shown (dragKey, the resetKey at pointerdown, equals
+// resetKey). The reset for changed figures runs as an effect, and a release
+// can be handled before it does.
+export function releaseCommits (dragKey: string | undefined, resetKey: string | undefined, x: number, t: number, inert: boolean): boolean {
+  return !inert && dragKey === resetKey && t > 0 && x >= t * COMMIT_AT
 }
 
 // SlideToConfirm is a deliberate-confirmation control for actions that move
@@ -327,12 +339,13 @@ interface SlideToConfirmProps {
 // assistive technology and keyboards: arrow keys step it, and reaching the end
 // commits. It returns to the start whenever it is not busy and not held (for
 // example after a failed attempt).
-export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy }: SlideToConfirmProps) {
+export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, resetKey }: SlideToConfirmProps) {
   const trackRef = useRef<HTMLDivElement | null>(null)
   const [x, setX] = useState(0)
   const [dragging, setDragging] = useState(false)
   const xRef = useRef(0)
-  const dragRef = useRef<{ startX: number, from: number, moved: boolean } | null>(null)
+  // key is the resetKey the drag began on.
+  const dragRef = useRef<{ startX: number, from: number, moved: boolean, key?: string } | null>(null)
   const nudgeRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const inert = Boolean(disabled || busy)
 
@@ -346,6 +359,20 @@ export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy }: 
   const mountedRef = useRef(true)
   const busyRef = useRef(busy)
   busyRef.current = busy
+  // A change of resetKey, the figures being confirmed, cancels a drag in
+  // progress and returns the thumb. The release itself also compares the
+  // key the drag began on with the current one, so a release handled before
+  // this effect runs cannot confirm figures that changed under the thumb.
+  const keyRef = useRef(resetKey)
+  useEffect(() => {
+    if (keyRef.current === resetKey) return
+    keyRef.current = resetKey
+    if (busyRef.current) return
+    clearTimeout(nudgeRef.current)
+    dragRef.current = null
+    setDragging(false)
+    move(0)
+  }, [resetKey])
   useEffect(() => {
     mountedRef.current = true
     return () => { mountedRef.current = false; clearTimeout(nudgeRef.current) }
@@ -362,7 +389,7 @@ export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy }: 
     if (inert) return
     clearTimeout(nudgeRef.current)
     e.currentTarget.setPointerCapture(e.pointerId)
-    dragRef.current = { startX: e.clientX, from: xRef.current, moved: false }
+    dragRef.current = { startX: e.clientX, from: xRef.current, moved: false, key: resetKey }
     setDragging(true)
   }
 
@@ -384,7 +411,7 @@ export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy }: 
       // A tap: nudge as a hint that the thumb slides.
       move(12)
       nudgeRef.current = setTimeout(() => move(0), 160)
-    } else if (!disabled && !busy && t > 0 && xRef.current >= t * COMMIT_AT) {
+    } else if (releaseCommits(d.key, resetKey, xRef.current, t, Boolean(disabled || busy))) {
       commit()
     } else {
       move(0)
@@ -399,6 +426,11 @@ export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy }: 
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLSpanElement>) => {
     if (inert) return
+    // Figures changed and the reset has not run yet: start over from them.
+    if (keyRef.current !== resetKey) {
+      move(0)
+      return
+    }
     const t = travel()
     if (t <= 0) return
     const step = t * KEY_STEP / 100

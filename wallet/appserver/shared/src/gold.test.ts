@@ -12,7 +12,11 @@ import {
   defaultMode,
   formatArea,
   formatCount,
+  formatHeldNum,
   formatLength,
+  formatPercent,
+  formatProgress,
+  formatShare,
   formatSig,
   formatApprox,
   formatUsd,
@@ -335,6 +339,23 @@ describe('formatting', () => {
     expect(formatWeightNum(paxg(1e9), ozt, 'floor').text).toBe('1.000')
   })
 
+  it('keeps two decimals of a large holding', () => {
+    expect(formatHeldNum(123.456789 * GRAMS_PER_TROY_OUNCE, ozt).text).toBe('123.45')
+    expect(formatHeldNum(4.66551, gram).text).toBe('4.665')
+    expect(formatHeldNum(xaut(214000), ozt).text).toBe('0.2140')
+  })
+
+  it('formats a share of the portfolio to one decimal', () => {
+    expect(formatPercent(12.345, 'en-US', 1)).toBe('12.3%')
+    expect(formatPercent(12.345, 'de-DE', 1)).toBe('12,3\u00a0%')
+    expect(formatShare(12.345, 'en-US')).toBe('12.3%')
+    // A share that rounds to 0.0% but is not zero.
+    expect(formatShare(0.0004, 'en-US')).toBe('less than 0.1%')
+    expect(formatShare(0.049, 'en-US')).toBe('less than 0.1%')
+    expect(formatShare(0.05, 'en-US')).toBe('0.1%')
+    expect(formatShare(0, 'en-US')).toBe('0.0%')
+  })
+
   it('chooses the notation, unit or branch after rounding', () => {
     expect(formatSig(9.9996e-6, 4, 'nearest').text).toBe('0.00001000')
     expect(formatArea(0.09999, 'metric')).toBe('0.1 m²')
@@ -491,7 +512,7 @@ describe('rung bands', () => {
     expect(leafCaption(at(1.1))).toBe('A golden door, and then some.')
     expect(leafCaption(at(1.5))).toBe('A golden door, 1.5 times over.')
     expect(leafCaption(at(2.02))).toBe('A golden door, 2 times over.')
-    expect(leafCaption(at(0.001))).toBe('1% of the way to a golden door.')
+    expect(leafCaption(at(0.001))).toBe('less than 1% of the way to a golden door.')
   })
 
   it('counts a rung reached at exactly its area', () => {
@@ -499,10 +520,13 @@ describe('rung bands', () => {
     expect(leafView(rungGrams(rungs[door]) * 0.9999).reached).toBe(door - 1)
   })
 
-  it('reads no gold as 0% and any gold as at least 1%', () => {
+  it('reads no gold as 0% and a fraction of a percent as less than 1%', () => {
     expect(underPercent(0)).toBe(0)
     expect(underPercent(-0.5)).toBe(0)
-    expect(underPercent(1e-12)).toBe(1)
+    expect(formatProgress(underPercent(1e-12))).toBe('less than 1%')
+    expect(formatProgress(progressPercent(1e-12))).toBe('less than 1%')
+    expect(formatProgress(underPercent(0.0101))).toBe('1%')
+    expect(formatProgress(0)).toBe('0%')
     expect(leafView(0).pct).toBe(0)
     expect(leafCaption(leafView(0))).toBe('0% of the way to one gilded fingernail.')
     expect(solidView(0).pct).toBe(0)
@@ -551,6 +575,21 @@ describe('solid gold', () => {
     expect(solidCaption(solidView(60))).toBe('A gold ring for every finger and toe.')
     expect(solidCaption(solidView(12 * OZ))).toBe('A gold coin for every month of the year.')
     expect(solidCaption(solidView(33))).toBe('With nothing left over.')
+  })
+
+  it('measures progress toward the next kind as the drawing fills it', () => {
+    // 999 g is 0.999 of a bar, drawn 99.9% full.
+    expect(solidView(999).next).toMatchObject({ kind: 'bar', count: 1, pct: 99 })
+    // 154 g is drawn as 4.95 of 5 coins, the fifth 95% full.
+    const sv = solidView(154)
+    expect(sv.next).toMatchObject({ kind: 'coin', count: 5, pct: 95 })
+    expect(sv.next.art.count).toBeCloseTo(4.951, 3)
+  })
+
+  it('sets the words of "less than 1%" apart from the figure', () => {
+    // 0.01 g is 0.3% of a 3 g ring.
+    expect(solidHeadline(solidView(0.01))).toEqual({ before: 'less than', num: '1%', label: 'of a gold ring' })
+    expect(solidHeadline(solidView(1.5))).toEqual({ num: '50%', label: 'of a gold ring' })
   })
 
   it('reads a percentage of the first object when the holder picks a larger kind', () => {

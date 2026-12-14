@@ -64,6 +64,13 @@ describe('holdLine', () => {
   it('is null with nothing held', () => {
     expect(holdLine(holding({}), grams)).toBeNull()
   })
+
+  it('keeps two decimals of a large holding, as the Gold view does', () => {
+    const ozt = weightUnit('ozt')
+    const g = 123.456789 * ozt.grams
+    expect(holdLine(holding({ grams: g, usd: 0, stepGrams: 0.000031, unpriced: ['XAUT'] }), ozt)?.weight).toBe('123.45 oz t')
+    expect(holdLine(holding({ grams: 1234.5678, usd: 0, stepGrams: 0.001, unpriced: ['XAUT'] }), grams)?.weight).toBe('1,234.56 g')
+  })
 })
 
 describe('salePartLabel', () => {

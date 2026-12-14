@@ -182,7 +182,7 @@ beforeEach(() => {
   })
   vi.mocked(postJSON).mockImplementation(async (path: string, body?: any) => {
     switch (path) {
-      case '/api/feestate': return { ok: true, feeState: { send: body.assetID === btcID ? 500 : 140_000 } }
+      case '/api/feestate': return { ok: true, feeState: { rate: 10, send: body.assetID === btcID ? 500 : 140_000 } }
       case '/api/intents/preview':
         previewBodies.push(body)
         return previewReply(body)

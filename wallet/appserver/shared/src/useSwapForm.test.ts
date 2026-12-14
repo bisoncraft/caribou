@@ -70,7 +70,7 @@ beforeEach(() => {
   ])
   vi.mocked(getJSON).mockResolvedValue({ ok: true, assets: catalog })
   vi.mocked(postJSON).mockImplementation(async (path: string) => {
-    if (path === '/api/feestate') return { ok: true, feeState: { send: 1000 } }
+    if (path === '/api/feestate') return { ok: true, feeState: { rate: 10, send: 1000 } }
     return { ok: false }
   })
 })
@@ -174,7 +174,7 @@ describe('useSwapForm quoting', () => {
     const second = deferred<any>()
     const pending = [first, second]
     vi.mocked(postJSON).mockImplementation(async (path: string) => {
-      if (path === '/api/feestate') return { ok: true, feeState: { send: 1000 } }
+      if (path === '/api/feestate') return { ok: true, feeState: { rate: 10, send: 1000 } }
       if (path === '/api/intents/preview') return pending.shift()?.promise
       return { ok: false }
     })
@@ -240,7 +240,7 @@ describe('useSwapForm execute', () => {
   it('posts the accepted bound and hands over the swap record', async () => {
     const swap = { depositAddress: 'dep1' }
     vi.mocked(postJSON).mockImplementation(async (path: string) => {
-      if (path === '/api/feestate') return { ok: true, feeState: { send: 1000 } }
+      if (path === '/api/feestate') return { ok: true, feeState: { rate: 10, send: 1000 } }
       if (path === '/api/intents/preview') return { ok: true, preview: previewFor(6e9) }
       if (path === '/api/intents/execute') return { ok: true, swap }
       return { ok: false }
@@ -267,7 +267,7 @@ describe('useSwapForm execute', () => {
 
   it('cannot execute an amount over the balance even with a quote', async () => {
     vi.mocked(postJSON).mockImplementation(async (path: string) => {
-      if (path === '/api/feestate') return { ok: true, feeState: { send: 1000 } }
+      if (path === '/api/feestate') return { ok: true, feeState: { rate: 10, send: 1000 } }
       if (path === '/api/intents/preview') return { ok: true, preview: previewFor(6e9) }
       return { ok: false }
     })
@@ -282,7 +282,7 @@ describe('useSwapForm execute', () => {
   it('requires the password when sends require one', async () => {
     app.appSettings = { sendRequiresPassword: true, autoLockMinutes: 0 }
     vi.mocked(postJSON).mockImplementation(async (path: string) => {
-      if (path === '/api/feestate') return { ok: true, feeState: { send: 1000 } }
+      if (path === '/api/feestate') return { ok: true, feeState: { rate: 10, send: 1000 } }
       if (path === '/api/intents/preview') return { ok: true, preview: previewFor(6e9) }
       return { ok: false }
     })
@@ -320,7 +320,7 @@ describe('useSwapForm deposit fee', () => {
     act(() => result.current.setMax())
     expect(result.current.amount).toBe('0.5')
 
-    fee.resolve({ ok: true, feeState: { send: 1000 } })
+    fee.resolve({ ok: true, feeState: { rate: 10, send: 1000 } })
     await flush()
     expect(result.current.overBalance).toBe(true)
     expect(result.current.formStatus).toBe('balance')
@@ -329,7 +329,7 @@ describe('useSwapForm deposit fee', () => {
   it('reports a failed estimate and retries on request', async () => {
     let fail = true
     vi.mocked(postJSON).mockImplementation(async (path: string) => {
-      if (path === '/api/feestate') return fail ? { ok: false, msg: 'no fee rate' } : { ok: true, feeState: { send: 1000 } }
+      if (path === '/api/feestate') return fail ? { ok: false, msg: 'no fee rate' } : { ok: true, feeState: { rate: 10, send: 1000 } }
       if (path === '/api/intents/preview') return { ok: true, preview: previewFor(6e9) }
       return { ok: false }
     })
@@ -348,12 +348,48 @@ describe('useSwapForm deposit fee', () => {
     expect(result.current.canExecute).toBe(true)
   })
 
+  it('reads a zero fee rate as no estimate', async () => {
+    vi.mocked(postJSON).mockImplementation(async (path: string) => {
+      if (path === '/api/feestate') return { ok: true, feeState: { rate: 0, send: 0 } }
+      if (path === '/api/intents/preview') return { ok: true, preview: previewFor(6e9) }
+      return { ok: false }
+    })
+    const { result } = await renderForm()
+    act(() => result.current.amountChanged('sell', 'asset')(typed('0.5')))
+    await act(async () => { vi.advanceTimersByTime(350) })
+    await flush()
+    // The whole balance is not spendable on a fee read as zero.
+    expect(result.current.depositFee).toBeNull()
+    expect(result.current.depositFeeErr).toBe('Could not estimate the network fee.')
+    expect(result.current.formStatus).toBe('fee')
+    expect(result.current.canExecute).toBe(false)
+  })
+
+  it('keeps an earlier estimate when a later one has a zero rate', async () => {
+    let rate = 10
+    vi.mocked(postJSON).mockImplementation(async (path: string) => {
+      if (path === '/api/feestate') return { ok: true, feeState: { rate, send: rate > 0 ? 1000 : 0 } }
+      if (path === '/api/intents/preview') return { ok: true, preview: previewFor(6e9) }
+      return { ok: false }
+    })
+    const { result } = await renderForm()
+    act(() => result.current.amountChanged('sell', 'asset')(typed('0.1')))
+    await act(async () => { vi.advanceTimersByTime(350) })
+    await flush()
+    expect(result.current.depositFee).toBe(1000)
+    rate = 0
+    await act(async () => { vi.advanceTimersByTime(10000) })
+    await flush()
+    expect(result.current.depositFee).toBe(1000)
+    expect(result.current.depositFeeErr).toBe('Could not estimate the network fee.')
+  })
+
   it('keeps the last estimate across a change of view', async () => {
     let calls = 0
     vi.mocked(postJSON).mockImplementation(async (path: string) => {
       if (path === '/api/feestate') {
         calls++
-        return calls === 1 ? { ok: true, feeState: { send: 1000 } } : new Promise(() => {})
+        return calls === 1 ? { ok: true, feeState: { rate: 10, send: 1000 } } : new Promise(() => {})
       }
       if (path === '/api/intents/preview') return { ok: true, preview: previewFor(6e9) }
       return { ok: false }
@@ -432,7 +468,7 @@ describe('useSwapForm target mode', () => {
 
   function mockPreviews (previews: IntentsPreview[], swap = { depositAddress: 'dep1' }) {
     vi.mocked(postJSON).mockImplementation(async (path: string) => {
-      if (path === '/api/feestate') return { ok: true, feeState: { send: 1000 } }
+      if (path === '/api/feestate') return { ok: true, feeState: { rate: 10, send: 1000 } }
       if (path === '/api/intents/preview') return { ok: true, preview: previews.length > 1 ? previews.shift() : previews[0] }
       if (path === '/api/intents/execute') return { ok: true, swap }
       return { ok: false }
@@ -542,7 +578,7 @@ describe('useSwapForm target mode', () => {
     expect(previewCalls()[3][1]).toEqual({ originAssetID: 2, destAssetID: 60, targetMinAtomsOut: target, slippageBps: 50 })
   })
 
-  it('never hints from an unsized or failed preview', async () => {
+  it('never hints from an unsized preview, and keeps the hint through a failed request', async () => {
     const responses: any[] = [
       { ok: true, preview: sized(target + 1e5) },
       { ok: true, preview: sized(target - 5e7, 3e6, { sizingFailed: true }) },
@@ -550,7 +586,7 @@ describe('useSwapForm target mode', () => {
       { ok: false, msg: 'Amount is too low for bridge' }
     ]
     vi.mocked(postJSON).mockImplementation(async (path: string) => {
-      if (path === '/api/feestate') return { ok: true, feeState: { send: 1000 } }
+      if (path === '/api/feestate') return { ok: true, feeState: { rate: 10, send: 1000 } }
       if (path === '/api/intents/preview') return responses.shift() ?? { ok: true, preview: sized(target + 1e5) }
       return { ok: false }
     })
@@ -562,8 +598,83 @@ describe('useSwapForm target mode', () => {
       await flush()
     }
     const hints = previewCalls().map(c => (c[1] as { hintAtomsIn?: number }).hintAtomsIn)
-    // sized → hint; unsized → none; sized → hint; failed → none.
-    expect(hints).toEqual([undefined, 3e6, undefined, 3e6, undefined])
+    // sized → hint; unsized → none; sized → hint; a failed request on the
+    // same basis leaves the hint.
+    expect(hints).toEqual([undefined, 3e6, undefined, 3e6, 3e6])
+  })
+
+  it('keeps a sized preview that outlasts the refresh interval', async () => {
+    vi.mocked(postJSON).mockImplementation(async (path: string) => {
+      if (path === '/api/feestate') return { ok: true, feeState: { rate: 10, send: 1000 } }
+      if (path === '/api/intents/preview') {
+        return new Promise(resolve => setTimeout(() => resolve({ ok: true, preview: sized(target + 1e5) }), 12000))
+      }
+      return { ok: false }
+    })
+    const { result } = await renderForm({ targetMinAtomsOut: target })
+    await act(async () => { vi.advanceTimersByTime(350) })
+    // The tick at 10 s finds the request still out and leaves it be.
+    await act(async () => { vi.advanceTimersByTime(12000) })
+    await flush()
+    expect(previewCalls()).toHaveLength(1)
+    expect(result.current.sizedAtomsIn).toBe(3e6)
+    expect(result.current.formStatus).toBe('ready')
+
+    // With nothing in flight the next tick refreshes, from the hint.
+    await act(async () => { vi.advanceTimersByTime(10000) })
+    expect(previewCalls()).toHaveLength(2)
+    expect(previewCalls()[1][1]).toMatchObject({ targetMinAtomsOut: target, hintAtomsIn: 3e6 })
+  })
+
+  it('discards a response for a target that has since changed', async () => {
+    const slow = deferred<any>()
+    const answers: Array<Promise<any> | any> = [slow.promise, { ok: true, preview: sized(target / 2 + 1e5, 1.5e6) }]
+    vi.mocked(postJSON).mockImplementation(async (path: string) => {
+      if (path === '/api/feestate') return { ok: true, feeState: { rate: 10, send: 1000 } }
+      if (path === '/api/intents/preview') return answers.shift() ?? { ok: true, preview: sized(target / 2 + 1e5, 1.5e6) }
+      return { ok: false }
+    })
+    const onExecuted = vi.fn()
+    const { result, rerender } = renderHook(
+      ({ t }: { t: number }) => useSwapForm({ liveView: 'form', onExecuted, targetMinAtomsOut: t }),
+      { initialProps: { t: target } }
+    )
+    await flush()
+    await act(async () => { vi.advanceTimersByTime(350) })
+    rerender({ t: target / 2 })
+    await act(async () => { vi.advanceTimersByTime(350) })
+    await flush()
+    slow.resolve({ ok: true, preview: sized(target + 1e5, 4e6) })
+    await flush()
+    expect(result.current.target).toBe(target / 2)
+    expect(result.current.sizedAtomsIn).toBe(1.5e6)
+    expect(result.current.preview?.minAtomsOut).toBe(target / 2 + 1e5)
+
+    // The old target's payment is not passed as the new target's hint.
+    await act(async () => { vi.advanceTimersByTime(10000) })
+    expect(previewCalls()[2][1]).toMatchObject({ targetMinAtomsOut: target / 2, hintAtomsIn: 1.5e6 })
+  })
+
+  it('keeps the hint from a response superseded on the same target', async () => {
+    const slow = deferred<any>()
+    const answers: Array<Promise<any> | any> = [slow.promise, { ok: false, msg: 'busy' }]
+    vi.mocked(postJSON).mockImplementation(async (path: string) => {
+      if (path === '/api/feestate') return { ok: true, feeState: { rate: 10, send: 1000 } }
+      if (path === '/api/intents/preview') return answers.shift() ?? { ok: true, preview: sized(target + 1e5) }
+      return { ok: false }
+    })
+    const { result } = await renderForm({ targetMinAtomsOut: target })
+    await act(async () => { vi.advanceTimersByTime(350) })
+    // A retry supersedes the first request and fails.
+    await act(async () => { await result.current.fetchPreview() })
+    expect(result.current.formStatus).toBe('retry')
+    slow.resolve({ ok: true, preview: sized(target + 1e5, 3.2e6) })
+    await flush()
+    // The superseded response is not shown, but its payment seeds the next
+    // refresh.
+    expect(result.current.preview).toBeNull()
+    await act(async () => { vi.advanceTimersByTime(10000) })
+    expect(previewCalls()[2][1]).toMatchObject({ targetMinAtomsOut: target, hintAtomsIn: 3.2e6 })
   })
 
   it('executes the sized payment with the target as the floor', async () => {
@@ -596,7 +707,7 @@ describe('useSwapForm network fee for a token payment', () => {
       makeAsset(2, 'ltc', { unitInfo: makeUnitInfo('LTC'), wallet: makeWallet(2) })
     ])
     vi.mocked(postJSON).mockImplementation(async (path: string) => {
-      if (path === '/api/feestate') return { ok: true, feeState: { send: 1000 } }
+      if (path === '/api/feestate') return { ok: true, feeState: { rate: 10, send: 1000 } }
       if (path === '/api/intents/preview') return { ok: true, preview: previewFor(6e9) }
       return { ok: false }
     })
@@ -652,7 +763,7 @@ describe('useSwapForm fee gate for a gold dialog', () => {
     expect(result.current.formStatus).toBe('fee')
     expect(result.current.canExecute).toBe(false)
 
-    fee.resolve({ ok: true, feeState: { send: 1000 } })
+    fee.resolve({ ok: true, feeState: { rate: 10, send: 1000 } })
     await flush()
     expect(result.current.formStatus).toBe('ready')
     expect(result.current.canExecute).toBe(true)
@@ -664,7 +775,7 @@ describe('useSwapForm without the new options', () => {
   // have, for both directions.
   it('sends the same preview bodies as before', async () => {
     vi.mocked(postJSON).mockImplementation(async (path: string) => {
-      if (path === '/api/feestate') return { ok: true, feeState: { send: 1000 } }
+      if (path === '/api/feestate') return { ok: true, feeState: { rate: 10, send: 1000 } }
       if (path === '/api/intents/preview') return { ok: true, preview: previewFor(6e9) }
       return { ok: false }
     })

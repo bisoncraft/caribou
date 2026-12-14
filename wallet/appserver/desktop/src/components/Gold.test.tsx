@@ -5,6 +5,7 @@ import State from '@caribou/shared/state'
 import { loadLocale } from '@caribou/shared/intl'
 import { SupportedAsset } from '@caribou/shared/registry'
 import { goldEnglishStrings, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { postJSON } from '@caribou/shared/http'
 import Gold from './Gold'
 
 const english = goldEnglishStrings()
@@ -206,5 +207,53 @@ describe('Gold view', async () => {
       for (const u of Object.values(app.balanceUpdaters)) u()
     })
     expect(screen.getByRole('button', { name: /Show others/ })).toHaveTextContent('2 of')
+  })
+
+  it('reads a decimal comma in the calculator as the trade dialogs do', async () => {
+    await setup({})
+    const input = screen.getByLabelText('What would')
+    fireEvent.change(input, { target: { value: '100,00' } })
+    // $100 of gold, not $10,000.
+    expect(screen.getByText('0.02740')).toBeInTheDocument()
+    // A character an amount does not take is refused.
+    fireEvent.change(input, { target: { value: '$5' } })
+    expect(input).toHaveValue('100,00')
+  })
+
+  it('marks the chosen unit among the More units', async () => {
+    await setup({ xautAtoms: 214000 })
+    fireEvent.click(screen.getByRole('button', { name: 'More units' }))
+    const more = screen.getByRole('region', { name: 'More units' })
+    fireEvent.click(within(more).getByRole('button', { name: /^tolas/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'More units' }))
+    const pressed = within(screen.getByRole('region', { name: 'More units' })).getAllByRole('button').filter(b => b.getAttribute('aria-pressed') === 'true')
+    expect(pressed.map(b => b.textContent?.startsWith('tolas'))).toEqual([true])
+  })
+
+  it('stops loading the activity history when the view closes', async () => {
+    const pending: Array<{ ticker: string, resolve: (v: unknown) => void }> = []
+    const history = vi.mocked(postJSON)
+    const calls = () => history.mock.calls.filter(c => c[0] === '/api/txhistoryticker').length
+    history.mockImplementation(async (path: string, body?: any) => {
+      if (path === '/api/locale') return english
+      if (path === '/api/txhistoryticker') return new Promise(resolve => { pending.push({ ticker: body.ticker, resolve }) })
+      return { ok: true }
+    })
+    try {
+      const { unmount } = await setup({ xautAtoms: 214000 })
+      const before = calls()
+      expect(before).toBeGreaterThan(0)
+      unmount()
+      // Each first batch has more behind it.
+      await act(async () => {
+        for (const p of pending.splice(0)) {
+          const assetID = p.ticker === 'XAUT' ? xautID : paxgID
+          p.resolve({ ok: true, txs: [{ id: `${p.ticker}-1`, assetID, type: 2, amount: 1, fees: 0, timestamp: 1 }], moreAvailable: true })
+        }
+      })
+      expect(calls()).toBe(before)
+    } finally {
+      history.mockImplementation(async (path: string) => path === '/api/locale' ? english : { ok: true, txs: [], moreAvailable: false })
+    }
   })
 })

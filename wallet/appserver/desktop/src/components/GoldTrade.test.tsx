@@ -193,7 +193,7 @@ beforeEach(() => {
   vi.mocked(postJSON).mockImplementation(async (path: string, body?: any) => {
     switch (path) {
       // About $0.50 for a bitcoin send and $0.42 in ETH for the rest.
-      case '/api/feestate': return { ok: true, feeState: { send: body.assetID === btcID ? 500 : 140_000 } }
+      case '/api/feestate': return { ok: true, feeState: { rate: 10, send: body.assetID === btcID ? 500 : 140_000 } }
       case '/api/intents/preview':
         previewBodies.push(body)
         return previewReply(body)
@@ -498,6 +498,22 @@ describe('Buy gold', () => {
     // The request keeps the exact atoms.
     expect(executeBodies[0].value).toBe(107_390_001)
     expect(screen.getByText('107.40 USDC sent')).toBeInTheDocument()
+  })
+
+  it('shows the sized payment, the one sent, on the check step', async () => {
+    setup()
+    previewReply = body => ({ ok: true, preview: preview({ atomsIn: 107_000_000, atomsOut: body.targetMinAtomsOut + 200, minAtomsOut: body.targetMinAtomsOut, sized: true, sizedAtomsIn: 107_390_000 }) })
+    await show(<BuyGold />)
+    type('grams', '0.913')
+    click('Continue')
+    fireEvent.click(screen.getByRole('radio', { name: /USD Coin/ }))
+    click('Continue')
+    await settle()
+    expect(screen.getByText('107.39 USDC')).toBeInTheDocument()
+    expect(screen.queryByText('107.00 USDC')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /^Buy / }))
+    await settle()
+    expect(executeBodies[0].value).toBe(107_390_000)
   })
 
   it('pays a dollar entry as exact input, named by its dollars', async () => {

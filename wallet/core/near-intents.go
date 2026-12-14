@@ -1369,9 +1369,12 @@ type IntentsPreview struct {
 	// Sized marks a preview from IntentsPreviewSized: core chose the
 	// payment, SizedAtomsIn, for a target minimum output. SizedAtomsIn is
 	// the exact-input amount, in origin wallet atoms, to execute with.
-	// SizingFailed reports that no quote within the sizing limit reached
-	// the target; the quote fields then describe the closest quote, whose
-	// MinAtomsOut is below the target.
+	// SizingFailed reports that no payment could be sized for the target:
+	// no quote within the sizing limit reached it, or the only one that did
+	// was the first payment, overshooting by an unbounded amount. The quote
+	// fields then describe the closest quote below the target, or that
+	// first payment's quote when none fell short, whose MinAtomsOut is at
+	// least the target.
 	Sized        bool   `json:"sized,omitempty"`
 	SizedAtomsIn uint64 `json:"sizedAtomsIn,omitempty"`
 	SizingFailed bool   `json:"sizingFailed,omitempty"`
@@ -1635,25 +1638,24 @@ func withinIntentsOvershoot(minOut, target uint64) bool {
 // through the last two quotes. The search stops early on a quote within the
 // overshoot band, on a rescale that repeats a quoted payment, on a rescale
 // that could not undercut the cheapest sufficient payment found, and on a
-// quote error (an error on the first quote is returned).
+// quote error, which is returned: a search cut short by a rate limit or a
+// timeout reports that cause rather than an amount that cannot be priced.
 //
 // The result is the cheapest sufficient payment, with sized true, when its
 // guaranteed minimum is within the overshoot band, or when it came from a
-// rescale and no quote errored. For quotes affine in the payment
+// rescale. For quotes affine in the payment
 // (proportional pricing less a fixed cost per swap) a rescaled payment's
 // overshoot is bounded by quote drift and the headroom: the third quote
 // solves the affine case exactly. Pricing far from affine, such as output
 // rising faster than the payment, is not bounded this way, and the check
 // screen shows the payment either way. A sufficient payment outside the
-// band is never returned as sized when a quote errored, or when it is the
-// first payment, whose overshoot is bounded by nothing (a hint from an
-// older price, a stale estimate). Those cases return the error if a quote
-// errored, else sized false with the quote of the highest guaranteed
-// minimum below the target (the first payment's own quote when none fell
-// short). With no sufficient payment, a quote error after the first quote
-// also returns sized false with that closest quote. A quote that does not
-// grow with the payment cannot loop past maxQuotes or displace a cheaper
-// sufficient round.
+// band is never returned as sized when it is the first payment, whose
+// overshoot is bounded by nothing (a hint from an older price, a stale
+// estimate). That case, and a search with no sufficient payment, return
+// sized false with the quote of the highest guaranteed minimum below the
+// target (the first payment's own quote when none fell short). A quote that
+// does not grow with the payment cannot loop past maxQuotes or displace a
+// cheaper sufficient round.
 func sizeIntentsPayment(start, target uint64, maxQuotes int, quote func(atomsIn uint64) (*IntentsPreview, error)) (preview *IntentsPreview, atomsIn uint64, sized bool, err error) {
 	if target == 0 || start == 0 || maxQuotes < 1 {
 		return nil, 0, false, errors.New("nothing to size")
@@ -1664,7 +1666,6 @@ func sizeIntentsPayment(start, target uint64, maxQuotes int, quote func(atomsIn 
 		rescaled bool
 	}
 	var best, closest *round
-	var quoteErr error
 	quoted := make(map[uint64]bool, maxQuotes)
 	var prevX, prevMin uint64
 	havePrev := false
@@ -1672,11 +1673,7 @@ func sizeIntentsPayment(start, target uint64, maxQuotes int, quote func(atomsIn 
 	for i := 0; i < maxQuotes; i++ {
 		p, err := quote(x)
 		if err != nil {
-			if best == nil && closest == nil {
-				return nil, 0, false, err
-			}
-			quoteErr = err
-			break
+			return nil, 0, false, err
 		}
 		quoted[x] = true
 		if p.MinAtomsOut >= target {
@@ -1700,8 +1697,6 @@ func sizeIntentsPayment(start, target uint64, maxQuotes int, quote func(atomsIn 
 		switch {
 		case withinIntentsOvershoot(best.preview.MinAtomsOut, target):
 			return best.preview, best.atomsIn, true, nil
-		case quoteErr != nil:
-			return nil, 0, false, quoteErr
 		case best.rescaled:
 			return best.preview, best.atomsIn, true, nil
 		}

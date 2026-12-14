@@ -84,12 +84,22 @@ export function useSwapForm ({ liveView, ticker, onExecuted, pin, targetMinAtoms
   const [previewErr, setPreviewErr] = useState('')
   const [previewing, setPreviewing] = useState(false)
   const previewSeq = useRef(0)
-  // sizingHint is the payment the last current, successfully sized preview
-  // chose, with the basis it was sized on. A target-mode request passes it
-  // to core as the first payment to try only while that basis (target,
-  // both assets, slippage) is unchanged. A failed, unsized or superseded
-  // preview never sets it, and a failed or unsized one clears it.
+  // inFlight is the sequence number of the preview request awaiting its
+  // response, or 0. A sized preview runs several quotes and can outlast the
+  // refresh interval, so a refresh tick skips while the newest request is
+  // still out rather than superseding it.
+  const inFlight = useRef(0)
+  // sizingHint is the payment the last successfully sized preview on the
+  // current basis chose, with that basis. A target-mode request passes it
+  // to core as the first payment to try only while the basis (target, both
+  // assets, slippage) is unchanged. A response on a basis that has since
+  // changed never sets it; one superseded on the same basis, as by a retry,
+  // still does. A sized response that failed to reach the target, or an
+  // unsized one, clears it; a failed request leaves it, since it says
+  // nothing about the price.
   const sizingHint = useRef<{ target: number, sellID: number, buyID: number, slippageBps: number, atomsIn: number } | null>(null)
+  // sizingBasis is the current basis, read when a response lands.
+  const sizingBasis = useRef({ target: 0, sellID: null as number | null, buyID: null as number | null, slippageBps: 0 })
   // nextRefreshAt is when the periodic refresh next fires (ms since the
   // epoch), or 0 when no refresh is scheduled. It backs countdown labels.
   const [nextRefreshAt, setNextRefreshAt] = useState(0)
@@ -135,6 +145,7 @@ export function useSwapForm ({ liveView, ticker, onExecuted, pin, targetMinAtoms
   const buyAvail = availableAtoms(buyID)
   // The amount a preview quotes: the target in target mode, else the entry.
   const quoteAtoms = targetMode ? target : editAtoms
+  sizingBasis.current = { target, sellID, buyID, slippageBps }
 
   // Projected origin-chain network fee for the deposit transaction, in the
   // fee asset's atoms (the parent chain's for tokens), or null until the
@@ -160,8 +171,19 @@ export function useSwapForm ({ liveView, ticker, onExecuted, pin, targetMinAtoms
         setDepositFeeErr(r.msg || r.errMsg || t('Could not estimate the network fee.'))
         return
       }
+      // A zero rate means the wallet has no estimate, and the send fee
+      // figured from it is not the deposit's real fee (zero, or an L2's
+      // L1 part alone). It is handled as a failed estimate: the error is
+      // reported and an earlier estimate for this asset stays. A wallet
+      // whose fee is truly zero, such as HyperWallet (FeeRate returns 0),
+      // would stay on the 'fee' status; Hypercore is not in the swap
+      // catalog.
+      if (!r.feeState || !(r.feeState.rate > 0)) {
+        setDepositFeeErr(t('Could not estimate the network fee.'))
+        return
+      }
       setDepositFeeErr('')
-      setDepositFee(r.feeState?.send ?? 0)
+      setDepositFee(r.feeState.send ?? 0)
     }
     fetchFee()
     const ticker = window.setInterval(fetchFee, previewRefreshMS)
@@ -295,6 +317,7 @@ export function useSwapForm ({ liveView, ticker, onExecuted, pin, targetMinAtoms
   const fetchPreview = async () => {
     if (sellID === null || buyID === null || quoteAtoms === 0) return
     const seq = ++previewSeq.current
+    inFlight.current = seq
     setPreviewing(true)
     const hint = sizingHint.current
     const hintAtomsIn = hint && hint.target === target && hint.sellID === sellID && hint.buyID === buyID &&
@@ -316,14 +339,18 @@ export function useSwapForm ({ liveView, ticker, onExecuted, pin, targetMinAtoms
           slippageBps,
           exactOutput
         })
+    if (inFlight.current === seq) inFlight.current = 0
+    const b = sizingBasis.current
+    if (targetMode && b.target === target && b.sellID === sellID && b.buyID === buyID && b.slippageBps === slippageBps) {
+      if (r.ok) {
+        const p: IntentsPreview | undefined = r.preview
+        sizingHint.current = p?.sized && !p.sizingFailed && p.sizedAtomsIn
+          ? { target, sellID, buyID, slippageBps, atomsIn: p.sizedAtomsIn }
+          : null
+      }
+    }
     if (seq !== previewSeq.current) return // superseded
     setPreviewing(false)
-    if (targetMode) {
-      const p: IntentsPreview | undefined = r.ok ? r.preview : undefined
-      sizingHint.current = p?.sized && !p.sizingFailed && p.sizedAtomsIn
-        ? { target, sellID, buyID, slippageBps, atomsIn: p.sizedAtomsIn }
-        : null
-    }
     if (!r.ok) {
       setPreview(null)
       setPreviewErr(r.msg || r.errMsg || t('quote failed'))
@@ -359,6 +386,7 @@ export function useSwapForm ({ liveView, ticker, onExecuted, pin, targetMinAtoms
     setNextRefreshAt(Date.now() + previewRefreshMS)
     const ticker = window.setInterval(() => {
       setNextRefreshAt(Date.now() + previewRefreshMS)
+      if (inFlight.current !== 0 && inFlight.current === previewSeq.current) return
       fetchPreview()
     }, previewRefreshMS)
     return () => window.clearInterval(ticker)

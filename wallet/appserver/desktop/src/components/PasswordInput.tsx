@@ -7,9 +7,11 @@ interface PasswordInputParams {
   placeholder?: string
   disabled?: boolean
   autoFocus?: boolean
+  // id names the input, for a label's htmlFor.
+  id?: string
 }
 
-export default function PasswordInput ({ onChange, placeholder, value, disabled, autoFocus }: PasswordInputParams) {
+export default function PasswordInput ({ onChange, placeholder, value, disabled, autoFocus, id }: PasswordInputParams) {
   const [showPW, setShowPW] = useState(false)
 
   const showPWClicked = () => {
@@ -21,6 +23,7 @@ export default function PasswordInput ({ onChange, placeholder, value, disabled,
     <div className={`d-flex align-items-center form-input-bg br5 ${disabled ? 'is-disabled' : ''}`}>
       <span className="ico-key fs16 p-2"></span>
       <input
+        id={id}
         type={showPW ? 'text' : 'password'}
         onChange={onChange}
         placeholder={placeholder || t('password')}

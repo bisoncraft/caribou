@@ -8,8 +8,11 @@ import { cannotPayFee } from './swap'
 import { leafView, rungName, weightUnit } from './gold'
 import {
   GOAL_FEE_SHARE, aboutTime, refusalText, tradeAmount, feeShare, goalQuickAmount, otherFunds, paidInOptions, parseAmount, payOptions,
-  plainWeight, tradeStage
+  plainWeight, tradeStage, useGoldUnit
 } from './goldTrade'
+import { newRung } from './goldSeries'
+import State from './state'
+import { act, renderHook } from '@testing-library/react'
 
 const english = goldEnglishStrings()
 
@@ -263,5 +266,31 @@ describe('refusalText', () => {
     expect(refusalText('HTTP status 400 from /v0/quote: {"message":"Amount is too low for bridge, try at least 1264000"}'))
       .toBe("That's less than the smallest amount the swap service takes. Try a larger amount.")
     expect(refusalText('route unavailable')).toBe("The swap service can't do this one right now: route unavailable")
+  })
+})
+
+describe('stored preferences', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    localStorage.clear()
+  })
+
+  it('reads a stored unit that does not parse, or is not a unit, as troy ounces', () => {
+    localStorage.setItem(State.goldUnitLK, '{not json')
+    expect(renderHook(() => useGoldUnit()).result.current[0].id).toBe('ozt')
+    localStorage.setItem(State.goldUnitLK, '5')
+    expect(renderHook(() => useGoldUnit()).result.current[0].id).toBe('ozt')
+  })
+
+  it('changes the unit when the write fails', () => {
+    const { result } = renderHook(() => useGoldUnit())
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('QuotaExceededError') })
+    act(() => result.current[1]('g'))
+    expect(result.current[0].id).toBe('g')
+  })
+
+  it('reads a stored rung that does not parse as none', () => {
+    localStorage.setItem(State.goldRungLK, '{not json')
+    expect(newRung(0, 1000)).toBe(leafView(1000).reached)
   })
 })

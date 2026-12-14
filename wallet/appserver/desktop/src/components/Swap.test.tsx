@@ -45,7 +45,7 @@ beforeEach(() => {
   app.prepareTickerAssets()
   vi.mocked(getJSON).mockImplementation(async (path: string) => path === '/api/intents/assets' ? { ok: true, assets: catalog } : { ok: true, swaps: [] })
   vi.mocked(postJSON).mockImplementation(async (path: string) => {
-    if (path === '/api/feestate') return { ok: true, feeState: { send: 140_000 } }
+    if (path === '/api/feestate') return { ok: true, feeState: { rate: 10, send: 140_000 } }
     return { ok: false, msg: 'no quote' }
   })
 })

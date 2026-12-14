@@ -57,12 +57,37 @@ export function usdForGrams (grams: number): number {
   return content && rate > 0 ? usdFromGrams(grams, rate, content) : 0
 }
 
-// useGoldUnit is the chosen weight unit, stored beside the theme.
+// readStored is a stored gold preference, or null when nothing is stored or
+// the stored text does not parse.
+export function readStored (k: string): unknown {
+  try {
+    return State.fetchLocal(k)
+  } catch {
+    return null
+  }
+}
+
+// writeStored stores a gold preference. A failed write (storage full or
+// blocked) is dropped: the choice holds for this visit and is not
+// remembered.
+export function writeStored (k: string, v: unknown): void {
+  try {
+    State.storeLocal(k, v)
+  } catch {
+    // Not remembered.
+  }
+}
+
+// useGoldUnit is the chosen weight unit, stored beside the theme. A stored
+// value that is not a unit reads as the default unit.
 export function useGoldUnit (): [WeightUnit, (id: WeightUnitID) => void] {
-  const [id, setID] = useState<WeightUnitID>(() => weightUnit(State.fetchLocal(State.goldUnitLK) ?? DEFAULT_WEIGHT_UNIT).id)
+  const [id, setID] = useState<WeightUnitID>(() => {
+    const stored = readStored(State.goldUnitLK)
+    return weightUnit(typeof stored === 'string' ? stored : DEFAULT_WEIGHT_UNIT).id
+  })
   const choose = (next: WeightUnitID) => {
-    State.storeLocal(State.goldUnitLK, next)
     setID(next)
+    writeStored(State.goldUnitLK, next)
   }
   return [weightUnit(id), choose]
 }
@@ -103,14 +128,15 @@ export function goldTokenReady (): boolean {
 
 // useSendFee is a wallet's standard send fee in the fee asset's atoms (the
 // parent chain's for a token), fetched once per asset, or null until it
-// arrives or when the wallet cannot estimate one.
+// arrives or when the wallet cannot estimate one. A zero rate is the
+// wallet's report of no estimate.
 export function useSendFee (assetID: number | null): number | null {
   const [fee, setFee] = useState<{ assetID: number, atoms: number } | null>(null)
   useEffect(() => {
     if (assetID === null || !app.wallet(assetID)) return
     let stale = false
     postJSON('/api/feestate', { assetID }).then(r => {
-      if (!stale && r.ok && r.feeState) setFee({ assetID, atoms: r.feeState.send ?? 0 })
+      if (!stale && r.ok && r.feeState?.rate > 0) setFee({ assetID, atoms: r.feeState.send ?? 0 })
     })
     return () => { stale = true }
   }, [assetID])
