@@ -352,16 +352,24 @@ func TestSendL1FeeExpiry(t *testing.T) {
 	}
 }
 
-// tPollNode records bestHeader calls and counts provider probes.
+// tPollNode records bestHeader calls and counts provider probes. A non-nil
+// probeBlock stalls every probe until it is closed or ctx is canceled.
 type tPollNode struct {
 	*testNode
-	polls  chan struct{}
-	probes atomic.Int32
-	hdr    *types.Header
+	polls      chan struct{}
+	probes     atomic.Int32
+	probeBlock chan struct{}
+	hdr        *types.Header
 }
 
-func (n *tPollNode) probeFailedProviders(context.Context) {
+func (n *tPollNode) probeFailedProviders(ctx context.Context) {
 	n.probes.Add(1)
+	if n.probeBlock != nil {
+		select {
+		case <-n.probeBlock:
+		case <-ctx.Done():
+		}
+	}
 }
 
 func (n *tPollNode) bestHeader(context.Context) (*types.Header, error) {
@@ -456,6 +464,18 @@ func (m *monitorTest) settle() {
 	m.drain()
 }
 
+// expectProbes waits for the probe count to reach n.
+func (m *monitorTest) expectProbes(n int32, what string) {
+	m.t.Helper()
+	deadline := time.Now().Add(monitorTestSoon)
+	for m.pn.probes.Load() < n {
+		if time.Now().After(deadline) {
+			m.t.Fatalf("probes %s = %d, want %d", what, m.pn.probes.Load(), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func (m *monitorTest) setPendingTx(pending bool) {
 	m.eth.nonceMtx.Lock()
 	defer m.eth.nonceMtx.Unlock()
@@ -473,10 +493,8 @@ func TestMonitorBlocks(t *testing.T) {
 
 	m.eth.Alert()
 	m.expectPoll("after Alert")
-	// Each poll gives failed providers a chance to recover first.
-	if m.pn.probes.Load() == 0 {
-		t.Fatal("poll did not probe failed providers")
-	}
+	// Each poll gives failed providers a chance to recover.
+	m.expectProbes(1, "after the first poll")
 	m.expectPoll("at the active interval")
 	// The loop is serial, so the second poll's start means the first poll's
 	// header has been applied.
@@ -517,4 +535,25 @@ func TestMonitorBlocksStartsActiveWithPendingWork(t *testing.T) {
 	m.setPendingTx(true)
 	m.start()
 	m.expectPoll("at startup with a pending tx")
+}
+
+func TestMonitorBlocksProbesBesideThePoll(t *testing.T) {
+	m := newMonitorTest(t)
+	m.pn.probeBlock = make(chan struct{})
+	m.start()
+
+	// A probe that never returns delays no poll, and no second probe starts
+	// while it runs.
+	m.eth.Alert()
+	m.expectPoll("after Alert with a stalled probe")
+	m.expectProbes(1, "after the first poll")
+	m.expectPoll("at the active interval with a stalled probe")
+	m.expectPoll("at the active interval with a stalled probe, again")
+	if got := m.pn.probes.Load(); got != 1 {
+		t.Fatalf("probes with one stalled = %d, want 1", got)
+	}
+
+	// Once the probe returns, the next poll starts another.
+	close(m.pn.probeBlock)
+	m.expectProbes(2, "after the stalled probe returned")
 }

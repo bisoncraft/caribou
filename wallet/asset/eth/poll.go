@@ -6,6 +6,7 @@ package eth
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bisoncraft/caribou/util"
@@ -168,7 +169,29 @@ func (w *baseWallet) holdIfPending() {
 // monitorBlocks polls for a new tip on the schedule set by eth.poll until ctx
 // is canceled. Pending work found at startup or after any poll keeps the
 // wallet active.
+//
+// Each poll also gives failed providers a chance to recover. The probe runs
+// beside the poll, never on it: a probe of a stalled provider can take the
+// full request timeout, and on the poll goroutine it would delay the header
+// fetch and hold back a wake request. One probe runs at a time, so a slow
+// one skips polls instead of stacking up, and the loop returns only once it
+// has finished.
 func (eth *ETHWallet) monitorBlocks(ctx context.Context) {
+	var probing atomic.Bool
+	var probes sync.WaitGroup
+	defer probes.Wait()
+	probe := func() {
+		if !probing.CompareAndSwap(false, true) {
+			return
+		}
+		probes.Add(1)
+		go func() {
+			defer probes.Done()
+			defer probing.Store(false)
+			eth.node.probeFailedProviders(ctx)
+		}()
+	}
+
 	eth.holdIfPending()
 	timer := time.NewTimer(eth.poll.interval())
 	defer timer.Stop()
@@ -179,6 +202,7 @@ func (eth *ETHWallet) monitorBlocks(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		}
+		probe()
 		eth.pollTip(ctx)
 		eth.holdIfPending()
 		// Reset after every poll, whatever woke the loop, so that an early
@@ -187,12 +211,11 @@ func (eth *ETHWallet) monitorBlocks(ctx context.Context) {
 	}
 }
 
-// pollTip returns recovered providers to service, then fetches the latest
-// header and applies it. The node bounds each request to a provider. A
-// deadline over the whole poll would expire while one provider stalls, and
-// every provider tried after it would fail and be quarantined.
+// pollTip fetches the latest header and applies it. The node bounds each
+// request to a provider. A deadline over the whole poll would expire while
+// one provider stalls, and every provider tried after it would fail and be
+// quarantined.
 func (eth *ETHWallet) pollTip(ctx context.Context) {
-	eth.node.probeFailedProviders(ctx)
 	hdr, err := eth.node.bestHeader(ctx)
 	if err != nil {
 		if ctx.Err() == nil {

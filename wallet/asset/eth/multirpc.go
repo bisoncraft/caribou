@@ -1076,16 +1076,23 @@ func (m *multiRPCClient) addressBalance(ctx context.Context, addr common.Address
 // failures, so without a probe such a provider would never recover. The probe
 // also keeps a provider that has fallen behind the chain quarantined, since
 // bestHeader fails on a stale header.
+//
+// Probes run one after another and each may take up to defaultRequestTimeout,
+// so the caller must not run this on a path that healthy providers wait on.
 func (m *multiRPCClient) probeFailedProviders(ctx context.Context) {
 	for _, p := range m.providerList() {
+		if ctx.Err() != nil {
+			return
+		}
 		if !p.quarantineExpired() {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(ctx, defaultRequestTimeout)
-		if _, err := p.bestHeader(ctx, m.log); err != nil && ctx.Err() == nil {
+		probeCtx, cancel := context.WithTimeout(ctx, defaultRequestTimeout)
+		_, err := p.bestHeader(probeCtx, m.log)
+		cancel()
+		if err != nil && ctx.Err() == nil {
 			m.log.Debugf("Provider %s is still failing: %v", p, err)
 		}
-		cancel()
 	}
 }
 
