@@ -697,13 +697,23 @@ func newWallet(assetCFG *asset.WalletConfig, logger util.Logger, net util.Networ
 			"https://gateway.tenderly.co/public/sepolia", // Tenderly - verified working
 		}
 	case util.Mainnet:
+		// Mobile keeps only the first two entries (providers_mobile.go).
+		// dRPC's public tier rate-limits after a few calls and refuses
+		// blocks from about 128 deep, so it follows Tenderly.
 		defaultProviders = []string{
-			// Verified working (2025-12-26)
-			"https://eth.api.onfinality.io/public",   // OnFinality - verified working
-			"https://eth-mainnet.public.blastapi.io", // Blast API - verified working
-			"https://ethereum-rpc.publicnode.com",    // PublicNode - verified working
-			// Verified working (2026-09-01)
-			"https://eth.drpc.org", // dRPC - verified working
+			// Verified working (2026-12-04), including blocks by hash 250
+			// deep.
+			"https://ethereum-rpc.publicnode.com", // PublicNode
+			// Verified working (2026-12-04), including blocks by hash 250
+			// deep.
+			"https://gateway.tenderly.co/public/mainnet", // Tenderly
+			// Verified working (2026-12-04). The public tier refuses
+			// blocks from about 128 deep.
+			"https://eth.drpc.org", // dRPC
+			// Verified working (2026-12-16), including blocks by hash 250
+			// deep, although its operator announced a shutdown for
+			// 2025-10-31.
+			"https://eth-mainnet.public.blastapi.io", // Blast API
 		}
 	}
 
