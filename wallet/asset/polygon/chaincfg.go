@@ -5,7 +5,6 @@ package polygon
 
 import (
 	"fmt"
-	"os/user"
 	"path/filepath"
 
 	"github.com/bisoncraft/caribou/util"
@@ -53,12 +52,11 @@ func NetworkCompatibilityData(net util.Network) (c eth.CompatibilityData, err er
 
 // simnetDataDir returns the data directory for Polygon simnet.
 func simnetDataDir() (string, error) {
-	u, err := user.Current()
+	home, err := eth.HarnessHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("error getting current user: %w", err)
+		return "", err
 	}
-
-	return filepath.Join(u.HomeDir, "dextest", "polygon"), nil
+	return filepath.Join(home, "dextest", "polygon"), nil
 }
 
 // ChainConfig returns the core configuration for the blockchain.

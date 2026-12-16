@@ -63,14 +63,27 @@ func NetworkCompatibilityData(net util.Network) (c CompatibilityData, err error)
 	return ReadSimnetCompatibilityData(tDir, common.HexToAddress("18d65fb8d60c1199bb1ad381be47aa692b482605"), common.Address{})
 }
 
-// simnetDataDir returns the data directory for Ethereum simnet.
-func simnetDataDir() (string, error) {
+// HarnessHomeDir returns the directory holding the simnet harness data
+// (dextest): the home directory named by HOME, so that a harness run under
+// another HOME is found, or the account's home directory when HOME is unset.
+func HarnessHomeDir() (string, error) {
+	if dir, err := os.UserHomeDir(); err == nil {
+		return dir, nil
+	}
 	u, err := user.Current()
 	if err != nil {
 		return "", fmt.Errorf("error getting current user: %w", err)
 	}
+	return u.HomeDir, nil
+}
 
-	return filepath.Join(u.HomeDir, "dextest", "eth"), nil
+// simnetDataDir returns the data directory for Ethereum simnet.
+func simnetDataDir() (string, error) {
+	home, err := HarnessHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "dextest", "eth"), nil
 }
 
 // ReadSimnetCompatibilityData reads simnet compatibility data from the harness
