@@ -3,7 +3,7 @@ import t, { tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import Doc from '@caribou/shared/doc'
 import { postJSON } from '@caribou/shared/http'
-import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
+import { useForceUpdate, useCoreSubscriptions, useAlertWallets } from '@caribou/shared/hooks'
 import { ApprovalStatus, CoreNote, WalletNote, WalletTransaction } from '@caribou/shared/registry'
 import { AssetVariant, networkAsset, networkID } from '@caribou/shared/assets'
 import { TxRowItem, variantForTx } from '@caribou/shared/tx'
@@ -44,6 +44,7 @@ export default function AssetScreen ({ ticker }: { ticker: string }) {
   const ta = app.tickerMap?.[ticker]
   const assetIDs = ta ? ta.variants.filter(v => app.wallet(v.assetID)).map(v => v.assetID) : []
   const assetIDsKey = assetIDs.join(',')
+  useAlertWallets(assetIDs)
 
   // A multi-network ticker uses the ticker endpoint, which the master txdb
   // serves merged and time-ordered. A single-network ticker uses the

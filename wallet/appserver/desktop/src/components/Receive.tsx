@@ -3,7 +3,7 @@ import t, { tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import Doc from '@caribou/shared/doc'
 import { postJSON } from '@caribou/shared/http'
-import { useFlash } from '@caribou/shared/hooks'
+import { useFlash, useAlertWallets } from '@caribou/shared/hooks'
 import { TickerAsset, AssetVariant, networkAsset, isVariantActive, compareByFiatValue } from '@caribou/shared/assets'
 import { trustlineGate, minDepositNote, useReceiveUpdates } from '@caribou/shared/trustline'
 import { useReceiveOptions, receiveOptionLabel, receiveOptionNote, ReceiveOptionKind } from '@caribou/shared/receivers'
@@ -84,6 +84,10 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
   // Wallet state lives on app.user and changes under us (trust-line notes,
   // balances); re-render when the selected variant's does.
   useReceiveUpdates(variant)
+  // A user here is usually waiting on a deposit, which a wallet polling at
+  // its idle rate is slow to show. Only a network with a wallet is alerted,
+  // so a wallet set up from this view is alerted once it exists.
+  useAlertWallets(variant && app.wallet(variant.assetID) ? [variant.assetID] : [])
   // The forms of the deposit address to choose between (a unified address,
   // its shielded receiver and its transparent receiver), empty for a wallet
   // that offers no choice.
