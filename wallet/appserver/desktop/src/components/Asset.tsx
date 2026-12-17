@@ -3,7 +3,7 @@ import t, { tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import Doc from '@caribou/shared/doc'
 import { postJSON } from '@caribou/shared/http'
-import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
+import { useForceUpdate, useCoreSubscriptions, useAlertWallets } from '@caribou/shared/hooks'
 import { ApprovalStatus, CoreNote, WalletNote, WalletTransaction } from '@caribou/shared/registry'
 import { AssetVariant, networkAsset, networkID } from '@caribou/shared/assets'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
@@ -46,6 +46,7 @@ export default function Asset ({ ticker }: AssetParams) {
   const walletVariants = ta ? ta.variants.filter(v => app.wallet(v.assetID)) : []
   const assetIDs = walletVariants.map(v => v.assetID)
   const assetIDsKey = assetIDs.join(',')
+  useAlertWallets(assetIDs)
 
   // fetchHistory pulls one batch of transactions, resuming after last when
   // given. A multi-network ticker uses the ticker endpoint, which the master

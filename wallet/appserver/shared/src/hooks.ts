@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect, useRef, DependencyList } from 'react'
 import app from './application'
+import { postJSON } from './http'
 import { CoreNote } from './registry'
 
 // useForceUpdate returns a stable callback that triggers a re-render. It backs
@@ -57,4 +58,45 @@ export function useCoreSubscriptions (listeners: {
     }
     return () => unregister.forEach(u => u())
   }, deps)
+}
+
+// alertRepeatMS is how often a view repeats its wallet alert. It is under the
+// five minutes a wallet stays active after an alert (activeHold in
+// wallet/asset/eth/poll.go), so the wallet does not fall idle between
+// repeats.
+export const alertRepeatMS = 4 * 60 * 1000
+
+// alertSpanMS is how long a view keeps alerting after it opens. A view left
+// open longer, such as a forgotten window, stops holding its wallets active.
+export const alertSpanMS = 60 * 60 * 1000
+
+// useAlertWallets tells the wallets of assetIDs that the user is viewing them
+// (/api/alertwallet), so that a wallet that polls its network less often while
+// idle refreshes now and polls at its active rate. The alert is sent when the
+// view opens and whenever its set of assets changes, then repeated every
+// alertRepeatMS until alertSpanMS have passed. Wallets without such a
+// schedule ignore it.
+//
+// Each alert makes the wallet poll immediately, so alerts must follow a change
+// of view and never a note: a pending transaction emits a note on every new
+// block, and an alert per note would poll at the block rate.
+export function useAlertWallets (assetIDs: number[]): void {
+  const key = assetIDs.join(',')
+  useEffect(() => {
+    if (!key) return
+    const ids = key.split(',').map(Number)
+    const send = () => {
+      for (const assetID of ids) postJSON('/api/alertwallet', { assetID })
+    }
+    send()
+    const opened = Date.now()
+    const timer = setInterval(() => {
+      if (Date.now() - opened >= alertSpanMS) {
+        clearInterval(timer)
+        return
+      }
+      send()
+    }, alertRepeatMS)
+    return () => clearInterval(timer)
+  }, [key])
 }

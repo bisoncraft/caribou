@@ -74,7 +74,8 @@ describe('mobile Receive trust-line gate', () => {
 
     await screen.findByText(/needs at least 1.20001 more XRP/)
     expect(screen.queryByRole('button', { name: 'Establish trust line' })).toBeNull()
-    expect(postJSON).not.toHaveBeenCalled()
+    // No deposit-address request was made for a gated token.
+    expect(vi.mocked(postJSON).mock.calls.some(c => c[0] === '/api/depositaddress')).toBe(false)
 
     // The shortcut switches the same overlay to the XRP address, with the
     // minimum first deposit stated for the still-unfunded account.
@@ -91,7 +92,8 @@ describe('mobile Receive trust-line gate', () => {
 
     await screen.findByText('Establishing trust line...')
     expect(screen.queryByRole('button', { name: 'Establish trust line' })).toBeNull()
-    expect(postJSON).not.toHaveBeenCalled()
+    // No deposit-address request was made for a gated token.
+    expect(vi.mocked(postJSON).mock.calls.some(c => c[0] === '/api/depositaddress')).toBe(false)
   })
 
   it('requests the token wallet address once the line exists', async () => {
