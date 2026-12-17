@@ -50,6 +50,10 @@ const (
 	newAddrErr
 	insufficientRedeemFundsErr
 	relayRedemptionLotSizeTooSmallErr
+	// intentsUnavailableErr is returned when the cross-chain swap engine is
+	// not running this session. The frontend shows no swaps for it, unlike
+	// other failures to read them.
+	intentsUnavailableErr
 )
 
 // Error is an error code and a wrapped error.

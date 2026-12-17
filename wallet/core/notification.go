@@ -24,6 +24,7 @@ const (
 	NoteTypeLogin        = "login"
 	NoteTypeWalletNote   = "walletnote"
 	NoteTypeBridge       = "bridge"
+	NoteTypeHistory      = "history"
 )
 
 var noteChanCounter uint64
@@ -370,5 +371,24 @@ func newWalletNote(n asset.WalletNotification) *WalletNote {
 	return &WalletNote{
 		Notification: db.NewNotification(NoteTypeWalletNote, TopicWalletNotification, "", "", db.Data),
 		Payload:      n,
+	}
+}
+
+// HistoryChangedNote tells the user interface that stored transaction history
+// changed on the listed networks. A history view reloads what it shows when it
+// covers one of them. Notes are limited to about one per historyNoteInterval,
+// so one note can stand for several changes. Networks is never empty; network
+// 0 is Bitcoin, so it is not omitted.
+type HistoryChangedNote struct {
+	db.Notification
+	Networks []uint32 `json:"networks"`
+}
+
+const TopicHistoryChanged Topic = "HistoryChanged"
+
+func newHistoryChangedNote(networks []uint32) *HistoryChangedNote {
+	return &HistoryChangedNote{
+		Notification: db.NewNotification(NoteTypeHistory, TopicHistoryChanged, "", "", db.Data),
+		Networks:     networks,
 	}
 }

@@ -100,6 +100,11 @@ type TxDB struct {
 	// a unique index without seeing the other's entry. Queries take no lock.
 	writeMtx sync.Mutex
 
+	// onChange is called with the network of each store or removal that
+	// changed the txs table, once writeMtx is released. Set once before any
+	// wallet writes.
+	onChange func(network uint32)
+
 	networkTimeIndex  StoreIndex
 	timeIndex         StoreIndex
 	assetTimeIndex    StoreIndex
@@ -115,6 +120,23 @@ type TxDB struct {
 // stored (i.e. before wallets connect).
 func (db *TxDB) SetTickerResolver(f func(assetID uint32) string) {
 	db.assetTicker = f
+}
+
+// SetChangeHandler installs f to be called with the network of each successful
+// store, batch store or removal of a transaction, once the write lock is
+// released, so a history view can refresh whichever wallet wrote. Every row a
+// write touches is on that network: keys are network-scoped, and a store that
+// replaces another row through a unique index replaces one on its own network.
+// f runs on the writing wallet's goroutine and must not block. It must be
+// called before any transactions are stored (i.e. before wallets connect).
+func (db *TxDB) SetChangeHandler(f func(network uint32)) {
+	db.onChange = f
+}
+
+func (db *TxDB) changed(network uint32) {
+	if db.onChange != nil {
+		db.onChange(network)
+	}
 }
 
 // New opens the master transaction database at path using the build-selected
@@ -472,6 +494,14 @@ func (db *TxDB) tickerFor(wt *WalletTransaction) string {
 }
 
 func (db *TxDB) storeTx(network uint32, wt *WalletTransaction) error {
+	if err := db.storeTxLocked(network, wt); err != nil {
+		return err
+	}
+	db.changed(network)
+	return nil
+}
+
+func (db *TxDB) storeTxLocked(network uint32, wt *WalletTransaction) error {
 	db.writeMtx.Lock()
 	defer db.writeMtx.Unlock()
 	key := txKey(network, wt.ID)
@@ -492,6 +522,14 @@ func (db *TxDB) storeTxs(network uint32, wts []*WalletTransaction) error {
 	if len(wts) == 0 {
 		return nil
 	}
+	if err := db.storeTxsLocked(network, wts); err != nil {
+		return err
+	}
+	db.changed(network)
+	return nil
+}
+
+func (db *TxDB) storeTxsLocked(network uint32, wts []*WalletTransaction) error {
 	db.writeMtx.Lock()
 	defer db.writeMtx.Unlock()
 	now := uint64(db.now().Unix())
@@ -525,13 +563,25 @@ func (db *TxDB) getTx(network uint32, id string) (*WalletTransaction, error) {
 }
 
 func (db *TxDB) removeTx(network uint32, id string) error {
+	removed, err := db.removeTxLocked(network, id)
+	if err != nil {
+		return err
+	}
+	if removed {
+		db.changed(network)
+	}
+	return nil
+}
+
+// removeTxLocked deletes the transaction, reporting whether one was stored.
+func (db *TxDB) removeTxLocked(network uint32, id string) (bool, error) {
 	db.writeMtx.Lock()
 	defer db.writeMtx.Unlock()
 	err := db.txs.Delete(txKey(network, id))
 	if errors.Is(err, ErrKeyNotFound) {
-		return nil
+		return false, nil
 	}
-	return err
+	return err == nil, err
 }
 
 // iterOpts converts the read paths' computed direction and seek position into

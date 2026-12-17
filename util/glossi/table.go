@@ -385,7 +385,7 @@ func (t *Table) Iterate(prefixI KV, f func(kvstore.StoreIter) error, opts ...kvs
 		data := tb.Bucket(dataBucketKey)
 		index := tb.Bucket(indexBucketKey)
 		c := data.Cursor()
-		return walk(c, prefix, o.Seek, o.Reverse, func(key, val []byte) error {
+		return walk(c, prefix, o.Seek, o.After, o.Reverse, func(key, val []byte) error {
 			value, idxKeys, err := decodeDatum(val)
 			if err != nil {
 				return err

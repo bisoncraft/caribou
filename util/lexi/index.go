@@ -297,6 +297,16 @@ func (i *Iter) Entry(f func(idxB []byte) error) error {
 	return f(k[PrefixSize : len(k)-KeyIDSize])
 }
 
+// Position returns a copy of the entry's full position: for an index, the
+// entry followed by its KeyID, as Seeker returns it; for a table, the primary
+// key.
+func (i *Iter) Position() []byte {
+	if !i.isIndex {
+		return CloneBytes(i.k)
+	}
+	return CloneBytes(i.item.Key()[PrefixSize:])
+}
+
 // CrossIndex returns the entry another of the table's indexes generated for
 // this iteration entry's datum, letting a scan of one index consult a second
 // index's value without decoding the datum. The bytes are in that index's
@@ -403,6 +413,11 @@ func (db *DB) iterate(base []byte, table *Table, io kvstore.IterationOpts, isInd
 	if io.Reverse {
 		iterFunc = reverseIteratePrefix
 	}
+	if io.After != nil {
+		iterFunc = func(txn *badger.Txn, prefix, after []byte, f func(iter *badger.Iterator) error, iterOpts ...badgerIterationOption) error {
+			return iterateAfter(txn, prefix, after, io.Reverse, f, iterOpts...)
+		}
+	}
 	viewUpdate := db.View
 	if io.Update {
 		viewUpdate = db.Update
@@ -416,6 +431,9 @@ func (db *DB) iterate(base []byte, table *Table, io kvstore.IterationOpts, isInd
 	var seek []byte
 	if len(io.Seek) > 0 {
 		seek = joined(io.Seek)
+	}
+	if io.After != nil {
+		seek = joined(io.After)
 	}
 	return viewUpdate(func(txn *badger.Txn) error {
 		return iterFunc(txn, joined(prefix), seek, func(iter *badger.Iterator) error {
@@ -482,7 +500,17 @@ func iteratePrefix(txn *badger.Txn, prefix, seek []byte, f func(iter *badger.Ite
 	return nil
 }
 
-// https://github.com/dgraph-io/badger/issues/436#issuecomment-1073008604
+// maxKeySize is the longest key Badger accepts (badger/v4 txn.go).
+const maxKeySize = 65000
+
+// seekLast positions a reverse iterator on the greatest key with the prefix.
+// It first seeks to the prefix's increment, which lands on the greatest key
+// with the prefix unless a key equal to the increment exists. In that case
+// the iterator holds that key but Valid reports false for it, since it lacks
+// the prefix, so it cannot be stepped past. The fallback, also used for a
+// prefix of only 0xff bytes, which has no increment, seeks to the prefix
+// followed by 0xff bytes past Badger's longest key, which sorts above every
+// key with the prefix and below every greater key without it.
 func seekLast(it *badger.Iterator, prefix []byte) {
 	tweaked := make([]byte, len(prefix))
 	copy(tweaked, prefix)
@@ -496,10 +524,63 @@ func seekLast(it *badger.Iterator, prefix []byte) {
 		}
 	}
 	tweaked = tweaked[0:n]
-	it.Seek(tweaked)
-	if it.Valid() && bytes.Equal(tweaked, it.Item().Key()) {
-		it.Next()
+	if n > 0 || len(prefix) == 0 {
+		it.Seek(tweaked)
+		if it.Valid() || len(prefix) == 0 {
+			return
+		}
 	}
+	// A prefix of only 0xff bytes has no increment: an empty seek would land
+	// on the prefix itself in reverse and miss every key extending it.
+	last := bytes.Repeat([]byte{0xff}, max(maxKeySize+1, len(prefix)+1))
+	copy(last, prefix)
+	it.Seek(last)
+}
+
+// iterateAfter iterates the keys with the prefix that lie strictly after the
+// key after: above it going forward, below it in reverse. after is an exact
+// key, not a prefix, and need not exist.
+func iterateAfter(txn *badger.Txn, prefix, after []byte, reverse bool, f func(iter *badger.Iterator) error, iterOpts ...badgerIterationOption) error {
+	inPrefix := bytes.HasPrefix(after, prefix)
+	below := !inPrefix && bytes.Compare(after, prefix) < 0 // after sorts before every prefixed key
+	if !inPrefix && below == reverse {
+		// Forward from above the prefix's range, or in reverse from below it,
+		// there is nothing to visit.
+		return nil
+	}
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.Reverse = reverse
+	for i := range iterOpts {
+		iterOpts[i](&opts)
+	}
+	iter := txn.NewIterator(opts)
+	defer iter.Close()
+
+	switch {
+	case !inPrefix && reverse:
+		// Every prefixed key is below after.
+		seekLast(iter, prefix)
+	case !inPrefix:
+		// Every prefixed key is above after.
+		iter.Rewind()
+	default:
+		// Seek lands on after itself when it exists, which is skipped, or on
+		// the nearest key past it in the iteration's direction.
+		iter.Seek(after)
+		if iter.ValidForPrefix(prefix) && bytes.Equal(iter.Item().Key(), after) {
+			iter.Next()
+		}
+	}
+	for ; iter.ValidForPrefix(prefix); iter.Next() {
+		if err := f(iter); err != nil {
+			if errors.Is(err, ErrEndIteration) {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func reverseIteratePrefix(txn *badger.Txn, prefix, seek []byte, f func(iter *badger.Iterator) error, iterOpts ...badgerIterationOption) error {

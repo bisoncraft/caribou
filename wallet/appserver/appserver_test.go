@@ -63,6 +63,13 @@ func (c *tCoin) Confirmations(context.Context) (uint32, error) {
 
 type TCore struct {
 	clientCore // This is here so we don't have to implement core methods we're not testing
+	// feedDB serves TxFeed for feedAssets, the assets with a wallet.
+	feedDB     *txdb.TxDB
+	feedAssets []uint32
+	feedTypes  []txdb.TransactionType
+	feedCalls  int
+	// intentsSwapsErr is the error IntentsSwaps returns.
+	intentsSwapsErr error
 	tMasternodes
 	receivers            *asset.AddressReceivers
 	receiversErr         error
@@ -336,6 +343,15 @@ func (c *TCore) TxHistory(assetID uint32, req *txdb.TxHistoryRequest) (*txdb.TxH
 
 func (c *TCore) TxHistoryByTicker(ticker string, req *txdb.TxHistoryRequest) (*txdb.TxHistoryResponse, error) {
 	return nil, nil
+}
+
+func (c *TCore) IntentsSwaps() ([]*core.IntentsSwap, error) {
+	return nil, c.intentsSwapsErr
+}
+
+func (c *TCore) TxFeed(types []txdb.TransactionType, cursor string, n int) (*txdb.FeedResponse, error) {
+	c.feedTypes, c.feedCalls = types, c.feedCalls+1
+	return c.feedDB.Feed(&txdb.FeedRequest{Assets: c.feedAssets, Types: types, Cursor: cursor, N: n})
 }
 
 func (c *TCore) FundsMixingStats(assetID uint32) (*asset.FundsMixingStats, error) {

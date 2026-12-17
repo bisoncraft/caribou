@@ -1583,6 +1583,39 @@ func (s *AppServer) apiTxHistoryByTicker(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+// apiTxFeed handles the '/txfeed' API request: one page of the transaction
+// history of every asset that has a wallet, across all networks, newest first.
+// A missing or null types includes all types; an empty types returns nothing.
+// cursor is the previous page's cursor, or empty for the first page.
+func (s *AppServer) apiTxFeed(w http.ResponseWriter, r *http.Request) {
+	var form struct {
+		N      int                    `json:"n"`
+		Types  []txdb.TransactionType `json:"types"`
+		Cursor string                 `json:"cursor"`
+	}
+	if !readPost(w, r, &form) {
+		return
+	}
+	resp, err := s.core.TxFeed(form.Types, form.Cursor, form.N)
+	if err != nil {
+		s.writeAPIError(w, fmt.Errorf("error getting transaction feed: %w", err))
+		return
+	}
+	writeJSON(w, &struct {
+		OK         bool           `json:"ok"`
+		Txs        []*txdb.FeedTx `json:"txs"`
+		Cursor     string         `json:"cursor"`
+		CursorTime uint64         `json:"cursorTime"`
+		More       bool           `json:"more"`
+	}{
+		OK:         true,
+		Txs:        resp.Txs,
+		Cursor:     resp.Cursor,
+		CursorTime: resp.CursorTime,
+		More:       resp.More,
+	})
+}
+
 func (s *AppServer) apiTakeAction(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		AssetID  uint32           `json:"assetID"`

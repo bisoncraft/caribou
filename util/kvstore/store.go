@@ -148,4 +148,10 @@ type StoreIter interface {
 	// named index returns ErrKeyNotFound; a name matching no index on the
 	// table is an error.
 	CrossIndex(name string) ([]byte, error)
+	// Position returns a copy of the entry's full position in the index or
+	// table being iterated: for an index, the entry with the suffix the
+	// engine appends to keep it unique, which is what Seeker returns for
+	// the row; for a table, the primary key. Positions order exactly as the
+	// iteration does, and WithAfter resumes after one.
+	Position() []byte
 }
