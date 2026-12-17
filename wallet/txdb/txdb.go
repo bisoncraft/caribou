@@ -87,6 +87,19 @@ type TxDB struct {
 	// Set once at construction, before any wallet writes.
 	assetTicker func(assetID uint32) string
 
+	// now is the clock store times come from. Tests replace it.
+	now func() time.Time
+
+	// writeMtx serializes every write to the txs table: storeTx, storeTxs and
+	// removeTx. A store of a transaction without a timestamp reads the time
+	// it was last ordered at and commits with it, and the lock keeps another
+	// write from landing in between: a removal there would be undone by the
+	// store bringing the row back at its old time. The lock also makes a
+	// store's unique-index check and its commit one step, which Badger alone
+	// does not: two overlapping transactions can each store the same value in
+	// a unique index without seeing the other's entry. Queries take no lock.
+	writeMtx sync.Mutex
+
 	networkTimeIndex  StoreIndex
 	timeIndex         StoreIndex
 	assetTimeIndex    StoreIndex
@@ -128,7 +141,7 @@ func newTxDB(store Store, log util.Logger) (*TxDB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error opening txs table: %w", err)
 	}
-	db := &TxDB{store: store, txs: txs, log: log}
+	db := &TxDB{store: store, txs: txs, log: log, now: time.Now}
 
 	for _, spec := range []struct {
 		name string
@@ -172,14 +185,40 @@ func (db *TxDB) NetworkTxDB(network uint32) NetworkTxDB {
 	return &networkTxDB{db: db, network: network}
 }
 
-// effectiveTime returns the time used to order a transaction: its on-chain
-// Timestamp when known, otherwise the provided fallback (store time), so that
-// pending transactions still sort sensibly.
-func effectiveTime(wt *WalletTransaction, fallback uint64) uint64 {
-	if wt.Timestamp > 0 {
-		return wt.Timestamp
+// lastEffTime returns the effective time the stored transaction at key is
+// ordered by, read from its time index entry, and false when no transaction is
+// stored at key. A transaction without a timestamp is stored again at this
+// time, so it keeps its place as it is updated (a pending transaction gaining
+// confirmations, or one that loses its block in a reorganization and keeps its
+// block time until it is mined again). A stored transaction without a time
+// entry, or with an entry that is not exactly a time, is an error. The caller
+// must hold writeMtx.
+func (db *TxDB) lastEffTime(key []byte) (uint64, bool, error) {
+	entry, err := db.timeIndex.EntryForKey(key)
+	if err != nil {
+		if errors.Is(err, ErrKeyNotFound) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("error reading stored time: %w", err)
 	}
-	return fallback
+	if len(entry) != 8 {
+		return 0, false, fmt.Errorf("stored time entry has %d bytes, want 8", len(entry))
+	}
+	return binary.BigEndian.Uint64(entry), true, nil
+}
+
+// storeTime returns the effective time to store wt under key: its timestamp
+// when it has one, otherwise the time it is already stored at, otherwise now.
+// The caller must hold writeMtx.
+func (db *TxDB) storeTime(key []byte, wt *WalletTransaction, now uint64) (uint64, error) {
+	if wt.Timestamp > 0 {
+		return wt.Timestamp, nil
+	}
+	t, found, err := db.lastEffTime(key)
+	if err != nil || !found {
+		return now, err
+	}
+	return t, nil
 }
 
 // txRecord is the value inserted into the txs table: the transaction plus the
@@ -301,7 +340,8 @@ func indexNetworkTime(kI, vI KV) ([]byte, error) {
 }
 
 // indexTime orders all transactions, across networks, by effective time.
-// Entry: effTime(8).
+// Entry: effTime(8). lastEffTime reads a stored transaction's time back from
+// this entry, so effTime must stay first.
 func indexTime(_, vI KV) ([]byte, error) {
 	rec, err := txRecordV(vI)
 	if err != nil {
@@ -432,23 +472,43 @@ func (db *TxDB) tickerFor(wt *WalletTransaction) string {
 }
 
 func (db *TxDB) storeTx(network uint32, wt *WalletTransaction) error {
-	effTime := effectiveTime(wt, uint64(time.Now().Unix()))
+	db.writeMtx.Lock()
+	defer db.writeMtx.Unlock()
+	key := txKey(network, wt.ID)
+	effTime, err := db.storeTime(key, wt, uint64(db.now().Unix()))
+	if err != nil {
+		return err
+	}
 	rec := newTxRecord(wt, network, effTime, db.tickerFor(wt))
-	return db.txs.Set(txKey(network, wt.ID), rec, WithReplace())
+	return db.txs.Set(key, rec, WithReplace())
 }
 
 // storeTxs writes many transactions in a single batch, collapsing what would
 // be one fsync per tx on mobile (bbolt) into one. Used by bulk paths such as
-// an initial history sync or a migration.
+// an initial history sync or a migration. A transaction that appears more than
+// once is stored as its last copy; a copy without a timestamp takes the time
+// an earlier copy in the batch set, which the stored entries do not show yet.
 func (db *TxDB) storeTxs(network uint32, wts []*WalletTransaction) error {
 	if len(wts) == 0 {
 		return nil
 	}
-	now := uint64(time.Now().Unix())
+	db.writeMtx.Lock()
+	defer db.writeMtx.Unlock()
+	now := uint64(db.now().Unix())
+	batchTimes := make(map[string]uint64, len(wts))
 	entries := make([]BatchEntry, len(wts))
 	for i, wt := range wts {
-		rec := newTxRecord(wt, network, effectiveTime(wt, now), db.tickerFor(wt))
-		entries[i] = BatchEntry{K: txKey(network, wt.ID), V: rec}
+		key := txKey(network, wt.ID)
+		effTime, seen := batchTimes[string(key)]
+		if wt.Timestamp > 0 || !seen {
+			var err error
+			if effTime, err = db.storeTime(key, wt, now); err != nil {
+				return err
+			}
+		}
+		batchTimes[string(key)] = effTime
+		rec := newTxRecord(wt, network, effTime, db.tickerFor(wt))
+		entries[i] = BatchEntry{K: key, V: rec}
 	}
 	return db.txs.SetBatch(entries, WithReplace())
 }
@@ -465,6 +525,8 @@ func (db *TxDB) getTx(network uint32, id string) (*WalletTransaction, error) {
 }
 
 func (db *TxDB) removeTx(network uint32, id string) error {
+	db.writeMtx.Lock()
+	defer db.writeMtx.Unlock()
 	err := db.txs.Delete(txKey(network, id))
 	if errors.Is(err, ErrKeyNotFound) {
 		return nil

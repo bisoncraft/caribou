@@ -187,12 +187,35 @@ func (idx *Index) UseDefaultIterationOptions(optss ...kvstore.IterationOption) {
 // iteration started from it visits that row first in either direction. A key
 // with no row, or a row that generated no entry in this index, returns
 // ErrKeyNotFound.
-func (idx *Index) Seeker(k KV) (seek []byte, err error) {
+func (idx *Index) Seeker(k KV) ([]byte, error) {
+	seek, err := idx.storedEntry(k)
+	if errors.Is(err, ErrNotIndexed) {
+		return nil, fmt.Errorf("no entry for key %v in index %s: %w", k, idx.name, ErrKeyNotFound)
+	}
+	return seek, err
+}
+
+// EntryForKey returns the entry this index's function generated for the row
+// at k, without the KeyID suffix, as a copy. A key with no row returns
+// ErrKeyNotFound; a row that generated no entry in this index returns
+// ErrNotIndexed.
+func (idx *Index) EntryForKey(k KV) ([]byte, error) {
+	seek, err := idx.storedEntry(k)
+	if err != nil {
+		return nil, err
+	}
+	return CloneBytes(seek[:len(seek)-KeyIDSize]), nil
+}
+
+// storedEntry returns the row's entry in this index, in index space with the
+// KeyID suffix, as a copy. A key with no row returns ErrKeyNotFound; a row
+// that generated no entry in this index returns ErrNotIndexed.
+func (idx *Index) storedEntry(k KV) (seek []byte, err error) {
 	kB, err := kvstore.ParseKV(k)
 	if err != nil {
 		return nil, fmt.Errorf("error marshaling key: %w", err)
 	}
-	return seek, idx.View(func(txn *badger.Txn) error {
+	err = idx.View(func(txn *badger.Txn) error {
 		d, err := idx.table.get(txn, kB)
 		if err != nil {
 			return err
@@ -202,12 +225,13 @@ func (idx *Index) Seeker(k KV) (seek []byte, err error) {
 				return fmt.Errorf("malformed index entry of size %d", len(idxB))
 			}
 			if idx.prefix == keyPrefix(idxB[:PrefixSize]) {
-				seek = idxB[PrefixSize:]
+				seek = CloneBytes(idxB[PrefixSize:])
 				return nil
 			}
 		}
-		return fmt.Errorf("no entry for key %v in index %s: %w", k, idx.name, ErrKeyNotFound)
+		return fmt.Errorf("no entry for key %v in index %s: %w", k, idx.name, ErrNotIndexed)
 	})
+	return seek, err
 }
 
 // Iter is an entry in the Index or Table. The caller can use Iter to access and

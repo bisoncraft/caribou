@@ -161,12 +161,36 @@ func (idx *Index) uniqueConflict(index *bbolt.Bucket, fullKey, k []byte) []byte 
 // with no row, or a row that generated no entry in this index, returns
 // ErrKeyNotFound. The seek is copied out of the transaction, so it remains
 // valid indefinitely.
-func (idx *Index) Seeker(k KV) (seek []byte, err error) {
+func (idx *Index) Seeker(k KV) ([]byte, error) {
+	seek, _, err := idx.storedEntry(k)
+	if errors.Is(err, ErrNotIndexed) {
+		return nil, fmt.Errorf("glossi: no entry for key %v in index %s: %w", k, idx.name, ErrKeyNotFound)
+	}
+	return seek, err
+}
+
+// EntryForKey returns the entry this index's function generated for the row
+// at k, without the primary-key suffix, as a copy. A key with no row returns
+// ErrKeyNotFound; a row that generated no entry in this index returns
+// ErrNotIndexed.
+func (idx *Index) EntryForKey(k KV) ([]byte, error) {
+	seek, kLen, err := idx.storedEntry(k)
+	if err != nil {
+		return nil, err
+	}
+	return seek[:len(seek)-kLen], nil
+}
+
+// storedEntry returns the row's entry in this index, in index space with the
+// primary-key suffix, copied out of the transaction, and the length of that
+// suffix. A key with no row returns ErrKeyNotFound; a row that generated no
+// entry in this index returns ErrNotIndexed.
+func (idx *Index) storedEntry(k KV) (seek []byte, kLen int, err error) {
 	kB, err := kvstore.ParseKV(k)
 	if err != nil {
-		return nil, fmt.Errorf("glossi: error marshaling key: %w", err)
+		return nil, 0, fmt.Errorf("glossi: error marshaling key: %w", err)
 	}
-	return seek, idx.table.db.View(func(tx *bbolt.Tx) error {
+	err = idx.table.db.View(func(tx *bbolt.Tx) error {
 		raw := tx.Bucket(idx.table.name).Bucket(dataBucketKey).Get(kB)
 		if raw == nil {
 			return ErrKeyNotFound
@@ -187,8 +211,9 @@ func (idx *Index) Seeker(k KV) (seek []byte, err error) {
 				return nil
 			}
 		}
-		return fmt.Errorf("glossi: no entry for key %v in index %s: %w", k, idx.name, ErrKeyNotFound)
+		return fmt.Errorf("glossi: no entry for key %v in index %s: %w", k, idx.name, ErrNotIndexed)
 	})
+	return seek, len(kB), err
 }
 
 // Iterate iterates the index in entry order. prefix, if non-empty, constrains
