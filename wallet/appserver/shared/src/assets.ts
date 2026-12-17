@@ -196,6 +196,18 @@ export function isVariantActive (v: AssetVariant): boolean {
   return Boolean(app.user?.assets[v.assetID]?.wallet)
 }
 
+// historyReadable reports whether a ticker's transaction history can be read
+// now, so a page asks for it only then. A multi-network ticker's history is
+// read from the transaction database, which needs a wallet on one of its
+// networks but not a running one. A single-network ticker's history is read
+// through its wallet, which must be running and not disabled. Without that, a
+// page shows no transactions rather than a failed request.
+export function historyReadable (ta: TickerAsset): boolean {
+  if (ta.variants.length > 1) return ta.variants.some(isVariantActive)
+  const w = ta.variants.length === 1 ? app.user?.assets[ta.variants[0].assetID]?.wallet : undefined
+  return Boolean(w && w.running && !w.disabled)
+}
+
 // NetworkAssetRef identifies one asset that settles on a network, carrying just
 // enough to render a logo and label.
 export interface NetworkAssetRef {

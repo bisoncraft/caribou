@@ -1,148 +1,113 @@
 import { useEffect, useRef, useState } from 'react'
 import t from '@caribou/shared/intl'
-import app from '@caribou/shared/application'
 import { useForceUpdate } from '@caribou/shared/hooks'
-import { CoreNote, WalletNote } from '@caribou/shared/registry'
+import { CoreNote } from '@caribou/shared/registry'
 import { TxRowItem } from '@caribou/shared/tx'
-import { IntentsSwap, swapIsActive, fetchSwaps } from '@caribou/shared/intents'
+import { IntentsSwap, swapIsActive } from '@caribou/shared/intents'
 import {
-  ActivityFilter, TxSource, activityFilters, sections, bucketBySection, fetchSources, loadMoreSources,
-  anyMore, mergeFeed, mergeSwaps, upsertSwap
+  ActivityFeed, ActivityFilter, FEED_REFRESH_ROWS, SwapList, activityFilters, sections, bucketBySection, feedEntries, feedTypes, walletSetKey
 } from '@caribou/shared/activity'
-import { Icon, Spinner } from './ui'
+import { watchHistory } from '@caribou/shared/refresh'
+import { Icon, RetryLine, Spinner } from './ui'
 import { TxRow, SwapRow, TxDetailSheet } from './TxRow'
 import RecoverSwapsSheet from './RecoverSwaps'
 
-// Per-ticker fetch batch.
-const BATCH = 20
-// Rows revealed per scroll step. The feed renders the merged list up to this
-// count, growing it as the end of the list scrolls into view.
-const STEP = 20
-// Bound on fetch rounds per scroll step: filters can consume whole batches.
-const MAX_ROUNDS = 10
-// Cap on the per-ticker depth a refetch preserves.
-const MAX_DEPTH = 200
+// Rows each request for more asks for: more than a phone screen holds, so the
+// first page fills it and the end of the list is below the fold. A search
+// asks for FEED_REFRESH_ROWS, the server's most, to scan the history in fewer
+// requests.
+const FEED_ROWS = 25
 
-// Activity is the transaction feed: every active ticker's history merged with
-// cross-chain swap records, newest first, filterable by type and searchable
-// by transaction ID. In-flight swaps pin above the feed. More history loads
-// as the end of the list scrolls into view.
+// Activity is the transaction feed: the history of every asset with a wallet,
+// newest first, with cross-chain swap records among it, filterable by type and
+// searchable by transaction ID. In-flight swaps pin above the feed. More
+// history loads as the end of the list scrolls into view.
 export default function Activity () {
   const redraw = useForceUpdate()
-  const [loading, setLoading] = useState(true)
-  const [loadingMore, setLoadingMore] = useState(false)
   const [filter, setFilter] = useState<ActivityFilter>('all')
   const [query, setQuery] = useState('')
-  const [shown, setShown] = useState(STEP)
-  const [swaps, setSwaps] = useState<IntentsSwap[]>([])
   const [detail, setDetail] = useState<TxRowItem | null>(null)
   const [recovering, setRecovering] = useState(false)
-  const sourcesRef = useRef<Map<string, TxSource>>(new Map())
-  const fetchGenRef = useRef(0)
-  const loadingMoreRef = useRef(false)
+  const feedRef = useRef<ActivityFeed | null>(null)
+  const swapsRef = useRef<SwapList | null>(null)
   const sentinelRef = useRef<HTMLDivElement | null>(null)
 
-  // stalledRef stops automatic loading after a round that adds nothing: a
-  // source that keeps failing still reports more history, and the scroll
-  // sentinel would otherwise re-arm into an endless request loop. A refetch
-  // clears it.
-  const stalledRef = useRef(false)
+  const types = feedTypes(filter, query)
+  const typesRef = useRef(types)
+  typesRef.current = types
 
-  // pageGenRef counts paging resets (filter and search changes). A load
-  // that started before a reset must not apply its stale, larger target.
-  const pageGenRef = useRef(0)
-
-  // fetchInitial (re)loads every source. A refetch triggered by a new
-  // transaction keeps the depth already scrolled into, so the list does not
-  // collapse under the reader.
-  const fetchInitial = async () => {
-    const gen = ++fetchGenRef.current
-    const depth = Math.max(BATCH, ...Array.from(sourcesRef.current.values()).map(src => src.txs.length))
-    const next = await fetchSources(Math.min(depth, MAX_DEPTH))
-    if (gen !== fetchGenRef.current) return // superseded
-    sourcesRef.current = next
-    stalledRef.current = false
-    setLoading(false)
-    redraw()
-  }
-
+  // The note handler is registered before the first request, so a store
+  // after that request reaches this view as a note.
   useEffect(() => {
-    fetchInitial()
-    fetchSwaps().then(fetched => setSwaps(prev => mergeSwaps(prev, fetched)))
-    // Transaction notes arrive in bursts (syncing wallets, rescans), and every
-    // refetch costs one request per active ticker, so a trailing debounce
-    // coalesces a burst into a single refetch.
-    let debounce = 0
-    const noteK = app.registerNoteFeed((n: CoreNote) => {
-      if (n.type === 'intentsswap') {
+    const feed = feedRef.current = new ActivityFeed({ pageRows: FEED_ROWS, onChange: redraw })
+    const swapList = swapsRef.current = new SwapList(redraw)
+    const stop = watchHistory({
+      refresh: () => feed.queue.refresh(),
+      socketOpened: () => { swapList.fetch() },
+      walletSet: walletSetKey,
+      walletSetChanged: () => feed.startOver(typesRef.current),
+      note: (n: CoreNote) => {
+        if (n.type !== 'intentsswap') return
         const s = (n as CoreNote & { swap: IntentsSwap }).swap
-        if (s) setSwaps(prev => upsertSwap(prev, s))
-        return
+        if (s) swapList.upsert(s)
       }
-      if (n.type !== 'walletnote') return
-      if ((n as WalletNote).payload?.route !== 'transaction') return
-      window.clearTimeout(debounce)
-      debounce = window.setTimeout(fetchInitial, 300)
     })
+    swapList.fetch()
     return () => {
-      window.clearTimeout(debounce)
-      app.unregisterNoteFeed(noteK)
+      stop()
+      feed.queue.close()
+      swapList.close()
     }
   }, [])
 
-  const feed = mergeFeed(sourcesRef.current, swaps, filter, query)
-  const hasMore = feed.length > shown || (anyMore(sourcesRef.current) && !stalledRef.current)
+  // A search reads pages of the server's most rows. Set before a start over,
+  // so its first request uses it.
+  const searching = query.trim() !== ''
+  useEffect(() => {
+    if (feedRef.current) feedRef.current.pageRows = searching ? FEED_REFRESH_ROWS : FEED_ROWS
+  }, [searching])
 
-  const loadedCount = () => Array.from(sourcesRef.current.values()).reduce((n, src) => n + src.txs.length, 0)
+  // A change of the types requested starts over: a new filter, or a search
+  // that turns the filter off. A change of the search text alone does not.
+  const typesKey = JSON.stringify(types)
+  useEffect(() => { feedRef.current?.startOver(typesRef.current) }, [typesKey])
 
-  // growFeed reveals the next step of rows, fetching more history first when
-  // the loaded feed cannot fill it.
-  const growFeed = async () => {
-    if (loadingMoreRef.current) return
-    loadingMoreRef.current = true
-    setLoadingMore(true)
-    const target = shown + STEP
-    const gen = fetchGenRef.current
-    const pageGen = pageGenRef.current
-    try {
-      for (let i = 0; i < MAX_ROUNDS && mergeFeed(sourcesRef.current, swaps, filter, query).length < target && anyMore(sourcesRef.current); i++) {
-        const before = loadedCount()
-        await loadMoreSources(sourcesRef.current, BATCH, () => gen === fetchGenRef.current)
-        if (gen !== fetchGenRef.current || pageGen !== pageGenRef.current) break
-        if (loadedCount() === before) {
-          stalledRef.current = true
-          break
-        }
-      }
-    } finally {
-      loadingMoreRef.current = false
-      setLoadingMore(false)
-      if (pageGen === pageGenRef.current) setShown(target)
-    }
+  const feed = feedRef.current
+  const swapList = swapsRef.current
+  const swaps = swapList?.swaps ?? []
+  const entries = feed ? feedEntries(feed, swaps, filter, query) : []
+  const failed = feed?.queue.failed ?? null
+  const swapsFailed = Boolean(swapList?.failed)
+  const loading = !feed?.loaded && !failed
+  const loadingMore = Boolean(feed?.queue.loading)
+  // A failed request stops the automatic loading until a retry.
+  const hasMore = Boolean(feed?.loaded && feed.more) && !failed
+  // The empty text needs both lists: without the swaps it is not known.
+  const knownEmpty = Boolean(feed?.loaded && swapList?.loaded && !feed.more)
+  const retry = () => {
+    if (swapList?.failed) swapList.fetch()
+    if (feed?.queue.failed) feed.queue.retry()
   }
 
-  // Grow the feed when the sentinel below the last row scrolls into view.
-  const growRef = useRef(growFeed)
-  growRef.current = growFeed
+  // Load more when the sentinel below the last row is in view. The observer
+  // asks for nothing while a load runs or has failed; it is made again when
+  // that load ends and after each page, so a sentinel still in view after a
+  // page with few rows to show asks for the next.
   useEffect(() => {
     const el = sentinelRef.current
-    if (!el || !hasMore || loading) return
-    const io = new IntersectionObserver(entries => {
-      if (entries.some(e => e.isIntersecting)) growRef.current()
+    if (!el || !hasMore || !feed || loadingMore) return
+    const io = new IntersectionObserver(obs => {
+      if (feed.queue.loading || feed.queue.failed) return
+      if (obs.some(e => e.isIntersecting)) feed.queue.load()
     }, { rootMargin: '200px' })
     io.observe(el)
     return () => io.disconnect()
-  }, [hasMore, loading, shown, filter, query])
+  }, [hasMore, loadingMore, failed, feed?.cursor, filter, query])
 
-  const resetPaging = () => {
-    pageGenRef.current++
-    setShown(STEP)
-  }
-
-  const buckets = bucketBySection(feed.slice(0, shown))
+  const buckets = bucketBySection(entries)
   const showActive = query.trim() === '' && (filter === 'all' || filter === 'swapped')
   const activeSwaps = showActive ? swaps.filter(swapIsActive) : []
-  const totalItems = loadedCount()
+  const nothingYet = filter === 'all' && query.trim() === '' && swaps.length === 0
 
   return (
     <div className='scroll'>
@@ -155,7 +120,7 @@ export default function Activity () {
             placeholder={t('Search transaction ID')}
             aria-label={t('Search transaction ID')}
             value={query}
-            onChange={e => { setQuery(e.target.value); resetPaging() }}
+            onChange={e => setQuery(e.target.value)}
             autoCapitalize='off'
             autoCorrect='off'
             spellCheck={false}
@@ -168,7 +133,7 @@ export default function Activity () {
               type='button'
               className={filter === f.key ? 'fp on' : 'fp'}
               aria-pressed={filter === f.key}
-              onClick={() => { setFilter(f.key); resetPaging() }}
+              onClick={() => setFilter(f.key)}
             >
               {t(f.label)}
             </button>
@@ -177,10 +142,12 @@ export default function Activity () {
 
         {loading && <div className='empty'><Spinner large /></div>}
 
-        {!loading && feed.length === 0 && activeSwaps.length === 0 && (
+        {(failed || swapsFailed) && <RetryLine onRetry={retry} />}
+
+        {!loading && !failed && knownEmpty && entries.length === 0 && activeSwaps.length === 0 && (
           <div className='empty'>
             <Icon name='bell' className='empty-ico' />
-            <div className='mt12'>{totalItems === 0 ? t('No transactions yet.') : t('No transactions found.')}</div>
+            <div className='mt12'>{nothingYet ? t('No transactions yet.') : t('No transactions found.')}</div>
           </div>
         )}
 

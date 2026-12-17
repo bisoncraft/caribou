@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -178,6 +179,10 @@ type Core struct {
 
 	reFiat chan struct{}
 
+	// historyChanges collects the networks whose stored history changed,
+	// which runHistoryNotes sends as HistoryChangedNotes.
+	historyChanges *historyChanges
+
 	notes chan asset.WalletNotification
 
 	requestedActionMtx sync.RWMutex
@@ -238,6 +243,8 @@ func New(cfg *Config) (*Core, error) {
 	masterTxDB.SetTickerResolver(func(assetID uint32) string {
 		return assetTickerGroup(assetID, txDBLog)
 	})
+	historyChanges := newHistoryChanges()
+	masterTxDB.SetChangeHandler(historyChanges.add)
 	if cfg.TorProxy != "" {
 		host, _, err := net.SplitHostPort(cfg.TorProxy)
 		if err != nil {
@@ -358,6 +365,8 @@ func New(cfg *Config) (*Core, error) {
 		autoDisabledRateSources: make(map[string]time.Time),
 
 		reFiat: make(chan struct{}, 1),
+
+		historyChanges: historyChanges,
 
 		notes:            make(chan asset.WalletNotification, 128),
 		requestedActions: make(map[string]*asset.ActionRequiredNote),
@@ -488,6 +497,15 @@ func (c *Core) Run(ctx context.Context) {
 				return
 			}
 		}
+	}()
+
+	// Transaction history change notes.
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		c.runHistoryNotes(ctx, c.historyChanges, func() <-chan time.Time {
+			return time.After(historyNoteInterval)
+		})
 	}()
 
 	// Cross-chain swap engine (near-intents.go).
@@ -3862,6 +3880,103 @@ func (c *Core) TxHistoryByTicker(ticker string, req *txdb.TxHistoryRequest) (*tx
 		return nil, newError(missingWalletErr, "no wallet found for ticker %s", ticker)
 	}
 	return c.txDB.GetTxsByTicker(ticker, req)
+}
+
+// TxFeed returns one page of the transaction history of every asset that has a
+// wallet, across all networks, newest first. types, when not nil, limits the
+// page to those transaction types; an empty, non-nil types returns nothing.
+// cursor is the previous page's cursor, or empty for the first page. With no
+// wallets the page is empty. See txdb.TxDB.Feed.
+func (c *Core) TxFeed(types []txdb.TransactionType, cursor string, n int) (*txdb.FeedResponse, error) {
+	c.walletMtx.RLock()
+	assets := make([]uint32, 0, len(c.wallets))
+	for assetID := range c.wallets {
+		assets = append(assets, assetID)
+	}
+	c.walletMtx.RUnlock()
+	return c.txDB.Feed(&txdb.FeedRequest{Assets: assets, Types: types, Cursor: cursor, N: n})
+}
+
+// historyChanges collects the networks whose stored history changed since the
+// last HistoryChangedNote. add is the txdb change handler and runs on the
+// writing wallet's goroutine, so it never waits on the notes: mtx is held only
+// to add to the set or to take it, and the signal is dropped when one is
+// already pending. A network added while a signal is pending is taken when
+// that signal is received.
+type historyChanges struct {
+	mtx    sync.Mutex
+	nets   map[uint32]struct{}
+	signal chan struct{} // buffer of one
+}
+
+func newHistoryChanges() *historyChanges {
+	return &historyChanges{nets: make(map[uint32]struct{}), signal: make(chan struct{}, 1)}
+}
+
+// add records a change on network and signals the note loop. The signal is
+// sent under mtx, so the take it wakes waits for the network to be in the set.
+func (h *historyChanges) add(network uint32) {
+	h.mtx.Lock()
+	defer h.mtx.Unlock()
+	h.nets[network] = struct{}{}
+	select {
+	case h.signal <- struct{}{}:
+	default:
+	}
+}
+
+// take returns the networks changed since the last take, sorted, and clears
+// the set.
+func (h *historyChanges) take() []uint32 {
+	h.mtx.Lock()
+	defer h.mtx.Unlock()
+	if len(h.nets) == 0 {
+		return nil
+	}
+	nets := make([]uint32, 0, len(h.nets))
+	for n := range h.nets {
+		nets = append(nets, n)
+	}
+	h.nets = make(map[uint32]struct{})
+	slices.Sort(nets)
+	return nets
+}
+
+// historyNoteInterval is the shortest time between two HistoryChangedNotes.
+const historyNoteInterval = time.Second
+
+// runHistoryNotes sends HistoryChangedNotes for the networks collected in
+// changes until ctx is done. A change with no window open is sent at once and
+// opens a window from window(); changes during the window are held and sent
+// as one note when it ends, which opens another window. A window that ends
+// with nothing held closes, so the next change is again sent at once. A note
+// is sent only for a non-empty set: a signal whose networks an earlier note
+// already took sends nothing.
+func (c *Core) runHistoryNotes(ctx context.Context, changes *historyChanges, window func() <-chan time.Time) {
+	var windowEnd <-chan time.Time // nil while no window is open
+	send := func() bool {
+		nets := changes.take()
+		if len(nets) == 0 {
+			return false
+		}
+		c.notify(newHistoryChangedNote(nets))
+		windowEnd = window()
+		return true
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-changes.signal:
+			if windowEnd == nil {
+				send()
+			}
+		case <-windowEnd:
+			if !send() {
+				windowEnd = nil
+			}
+		}
+	}
 }
 
 // tickerHasWallet reports whether any existing wallet's asset belongs to the

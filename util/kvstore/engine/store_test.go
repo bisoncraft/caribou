@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"bytes"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -631,6 +632,67 @@ func TestSeekerContract(t *testing.T) {
 	}
 	if _, err := idx.Seeker([]byte("x")); !errors.Is(err, kvstore.ErrKeyNotFound) {
 		t.Fatalf("Seeker(unindexed row) err = %v, want ErrKeyNotFound", err)
+	}
+}
+
+// TestEntryForKeyContract pins kvstore.StoreIndex.EntryForKey: it returns
+// exactly what the index function generated for a row, with no part of the
+// engine's suffix, as a copy, and tells a key with no row (ErrKeyNotFound)
+// apart from a row the index function skipped (ErrNotIndexed).
+func TestEntryForKeyContract(t *testing.T) {
+	tbl, err := newTestStore(t).Table("t")
+	if err != nil {
+		t.Fatalf("Table: %v", err)
+	}
+	// The entry is the value up to its first 0x00 byte. A value whose first
+	// byte is 0xff is not indexed.
+	idx, err := tbl.AddIndex("byValue", func(_, v kvstore.KV) ([]byte, error) {
+		b := v.([]byte)
+		if b[0] == 0xff {
+			return nil, kvstore.ErrNotIndexed
+		}
+		if i := bytes.IndexByte(b, 0); i >= 0 {
+			b = b[:i]
+		}
+		return b, nil
+	})
+	if err != nil {
+		t.Fatalf("AddIndex: %v", err)
+	}
+	long := strings.Repeat("k", 40) // a primary key much longer than its entry
+	mustSet(t, tbl, "a", "\x01\x02\x03")
+	mustSet(t, tbl, long, "\x07\x00tail")
+	mustSet(t, tbl, "x", "\xff\x01")
+
+	for _, tt := range []struct {
+		k    string
+		want []byte
+	}{
+		{"a", []byte{1, 2, 3}},
+		{long, []byte{7}},
+	} {
+		got, err := idx.EntryForKey([]byte(tt.k))
+		if err != nil {
+			t.Fatalf("EntryForKey(%.8q): %v", tt.k, err)
+		}
+		if !bytes.Equal(got, tt.want) {
+			t.Fatalf("EntryForKey(%.8q) = %x, want %x", tt.k, got, tt.want)
+		}
+		// The result is a copy: changing it changes nothing stored.
+		got[0] ^= 0xff
+		again, err := idx.EntryForKey([]byte(tt.k))
+		if err != nil || !bytes.Equal(again, tt.want) {
+			t.Fatalf("EntryForKey(%.8q) after changing the result = %x, %v; want %x", tt.k, again, err, tt.want)
+		}
+	}
+
+	_, err = idx.EntryForKey([]byte("nope"))
+	if !errors.Is(err, kvstore.ErrKeyNotFound) || errors.Is(err, kvstore.ErrNotIndexed) {
+		t.Fatalf("EntryForKey(missing key) err = %v, want ErrKeyNotFound only", err)
+	}
+	_, err = idx.EntryForKey([]byte("x"))
+	if !errors.Is(err, kvstore.ErrNotIndexed) || errors.Is(err, kvstore.ErrKeyNotFound) {
+		t.Fatalf("EntryForKey(unindexed row) err = %v, want ErrNotIndexed only", err)
 	}
 }
 

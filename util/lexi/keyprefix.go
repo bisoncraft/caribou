@@ -10,12 +10,7 @@ import (
 	"github.com/dgraph-io/badger/v4"
 )
 
-const (
-	PrefixSize = 2
-	// indexNameSeparator joins a table name and an index name into the
-	// registered name an index's key prefix is stored under.
-	indexNameSeparator = "__idx__"
-)
+const PrefixSize = 2
 
 // keyPrefix is a prefix for a key in the badger DB. Every table and index has
 // a unique keyPrefix. This enables sorting and iteration of data.

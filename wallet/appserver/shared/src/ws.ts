@@ -59,6 +59,9 @@ class MessageSocket {
   // later connect has already installed a replacement; acting on that stale
   // event would null out the live link and arm a retry loop on top of it.
   generation: number
+  // openListeners are called each time a link opens, after the route
+  // handlers. Unlike a route handler, each can be removed on its own.
+  openListeners: Set<() => void>
 
   constructor () {
     this.handlers = {}
@@ -67,6 +70,19 @@ class MessageSocket {
     this.stopped = false
     this.retryTimer = null
     this.generation = 0
+    this.openListeners = new Set()
+  }
+
+  // isOpen reports whether the link is open now.
+  isOpen (): boolean {
+    return Boolean(this.connection) && this.connection?.readyState === window.WebSocket.OPEN
+  }
+
+  // onOpen calls f each time a link opens, until the returned function is
+  // called.
+  onOpen (f: () => void): () => void {
+    this.openListeners.add(f)
+    return () => { this.openListeners.delete(f) }
   }
 
   registerRoute (route: string, handler: NoteReceiver) {
@@ -173,6 +189,7 @@ class MessageSocket {
           reloader()
         }
         forward('open', null, this.handlers)
+        for (const f of Array.from(this.openListeners)) f()
         const queue = this.queue
         this.queue = []
         for (const [route, message] of queue) {

@@ -6,6 +6,8 @@ package lexi
 import (
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 
 	"github.com/bisoncraft/caribou/util/kvstore"
 	"github.com/dgraph-io/badger/v4"
@@ -16,11 +18,50 @@ import (
 // lookup and iteration. Table implements kvstore.StoreTable.
 type Table struct {
 	*DB
-	name                    string
-	prefix                  keyPrefix
-	indexes                 []*Index
+	name   string
+	prefix keyPrefix
+	// indexes is the registered index list, an immutable slice. Registration
+	// publishes a new slice under idxMtx; every write or read that consults
+	// the list loads it once and uses that one snapshot throughout.
+	indexes                 atomic.Pointer[[]*Index]
+	idxMtx                  sync.Mutex
 	defaultSetOptions       kvstore.SetOpts
 	defaultIterationOptions kvstore.IterationOpts
+}
+
+// indexList returns the current snapshot of the table's indexes. The slice
+// must not be modified.
+func (t *Table) indexList() []*Index {
+	if l := t.indexes.Load(); l != nil {
+		return *l
+	}
+	return nil
+}
+
+// publishIndex adds idx to the index list, or puts it in the place of an index
+// already registered under its name. The objects in a published list are never
+// changed, so a snapshot taken before this call stays valid. Changing an
+// index's uniqueness is an error.
+func (t *Table) publishIndex(idx *Index) error {
+	t.idxMtx.Lock()
+	defer t.idxMtx.Unlock()
+	cur := t.indexList()
+	next := make([]*Index, len(cur), len(cur)+1)
+	copy(next, cur)
+	for i, old := range next {
+		if old.name != idx.name {
+			continue
+		}
+		if old.unique != idx.unique {
+			return fmt.Errorf("lexi: index %q on table %q is already registered with unique = %t", idx.name, t.name, old.unique)
+		}
+		next[i] = idx
+		t.indexes.Store(&next)
+		return nil
+	}
+	next = append(next, idx)
+	t.indexes.Store(&next)
+	return nil
 }
 
 // Table constructs a new table in the DB.
@@ -34,6 +75,9 @@ func (db *DB) Table(name string) (kvstore.StoreTable, error) {
 
 // table is Table returning the concrete type, for package-internal use.
 func (db *DB) table(name string) (*Table, error) {
+	if err := kvstore.CheckTableName(name); err != nil {
+		return nil, fmt.Errorf("lexi: %w", err)
+	}
 	p, err := db.prefixForName(name)
 	if err != nil {
 		return nil, err
@@ -140,12 +184,12 @@ func (t *Table) Set(k, v KV, setOpts ...kvstore.SetOption) error {
 	for i := range setOpts {
 		setOpts[i](&opts)
 	}
-	return t.set(k, v, opts)
+	return t.set(k, v, opts, t.indexList())
 }
 
-// set performs one Set with resolved options. Set and SetBatch both funnel
-// through it.
-func (t *Table) set(k, v KV, opts kvstore.SetOpts) error {
+// set performs one Set with resolved options, maintaining the indexes in the
+// snapshot it is given. Set and SetBatch both funnel through it.
+func (t *Table) set(k, v KV, opts kvstore.SetOpts, indexes []*Index) error {
 	kB, err := kvstore.ParseKV(k)
 	if err != nil {
 		return fmt.Errorf("error marshaling key: %w", err)
@@ -168,7 +212,7 @@ func (t *Table) set(k, v KV, opts kvstore.SetOpts) error {
 		// and a datum hoisted out of it would accumulate one copy of every
 		// index entry per attempt, persisting a datum whose index list grows
 		// with the retry count.
-		d := &datum{v: vB, indexes: make([][]byte, 0, len(t.indexes))}
+		d := &datum{v: vB, indexes: make([][]byte, 0, len(indexes))}
 
 		// See if an entry already exists. A new row is assigned a fresh KeyID
 		// and an entry in the KeyID→key map; a replaced row keeps its KeyID,
@@ -199,7 +243,7 @@ func (t *Table) set(k, v KV, opts kvstore.SetOpts) error {
 		}
 
 		// Add to indexes
-		for _, idx := range t.indexes {
+		for _, idx := range indexes {
 			var indexEntry []byte
 			if indexEntry, err = idx.add(txn, k, v, d.keyID); err != nil {
 				// Handle unique index conflicts
@@ -259,10 +303,13 @@ func (t *Table) SetBatch(pairs []kvstore.BatchEntry, setOpts ...kvstore.SetOptio
 	for i := range setOpts {
 		setOpts[i](&opts)
 	}
+	// One snapshot for the whole batch, so every row in it gets entries in the
+	// same indexes.
+	indexes := t.indexList()
 	return t.Update(func(txn *badger.Txn) error {
 		opts.Txn = txn
 		for _, p := range pairs {
-			if err := t.set(p.K, p.V, opts); err != nil {
+			if err := t.set(p.K, p.V, opts, indexes); err != nil {
 				return err
 			}
 		}

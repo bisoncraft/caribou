@@ -49,6 +49,14 @@ type IterationOpts struct {
 	// the iteration's prefix argument: index-entry space for an index, primary
 	// keys for a table.
 	Seek []byte
+	// After starts iteration strictly after a full position, as
+	// StoreIter.Position returns it: forward, at the first entry above it;
+	// reverse, at the first entry below it. The position need not exist. It
+	// is in the same key space as Seek, but unlike Seek it is never treated
+	// as a prefix, so an entry that extends the position is not visited by a
+	// reverse iteration. Seek and After exclude each other: the option
+	// applied last wins.
+	After []byte
 }
 
 // IterationOption is a knob controlling how Iterate runs on a table or index.
@@ -74,5 +82,13 @@ func WithForward() IterationOption {
 
 // WithSeek starts iteration at the specified key.
 func WithSeek(seek []byte) IterationOption {
-	return func(o *IterationOpts) { o.Seek = seek }
+	return func(o *IterationOpts) { o.Seek, o.After = seek, nil }
+}
+
+// WithAfter starts iteration strictly after the full position pos, as
+// StoreIter.Position returns it, in either direction. A pagination cursor
+// built from Position resumes with it exactly, whether or not the entry at pos
+// still exists.
+func WithAfter(pos []byte) IterationOption {
+	return func(o *IterationOpts) { o.After, o.Seek = pos, nil }
 }

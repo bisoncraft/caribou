@@ -3,9 +3,10 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import app from '@caribou/shared/application'
 import State from '@caribou/shared/state'
 import { loadLocale } from '@caribou/shared/intl'
-import { SupportedAsset } from '@caribou/shared/registry'
+import { CoreNote, SupportedAsset } from '@caribou/shared/registry'
 import { goldEnglishStrings, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
-import { postJSON } from '@caribou/shared/http'
+import { getJSON, postJSON } from '@caribou/shared/http'
+import ws from '@caribou/shared/ws'
 import Gold from './Gold'
 
 const english = goldEnglishStrings()
@@ -255,5 +256,159 @@ describe('Gold view', async () => {
     } finally {
       history.mockImplementation(async (path: string) => path === '/api/locale' ? english : { ok: true, txs: [], moreAvailable: false })
     }
+  })
+
+  it('reads the gold history again on a history note, and keeps it with a Retry when that fails', async () => {
+    const history = vi.mocked(postJSON)
+    const calls = () => history.mock.calls.filter(c => c[0] === '/api/txhistoryticker').length
+    let fail = false
+    history.mockImplementation(async (path: string, body?: any) => {
+      if (path === '/api/locale') return english
+      if (path !== '/api/txhistoryticker') return { ok: true }
+      if (fail) return { ok: false }
+      const assetID = body.ticker === 'XAUT' ? xautID : paxgID
+      return { ok: true, txs: [{ id: `${body.ticker}-1`, assetID, networkID: ethID, type: 2, amount: 1e6, fees: 0, timestamp: 1, additionalData: {} }], moreAvailable: false }
+    })
+    try {
+      await setup({ xautAtoms: 214000 })
+      const before = calls()
+      expect(before).toBeGreaterThan(0)
+      expect(screen.getByText('Gold activity')).toBeTruthy()
+      fail = true
+      await act(async () => { app.notify({ type: 'history', networks: [ethID] } as unknown as CoreNote) })
+      expect(calls()).toBeGreaterThan(before)
+      expect(screen.getByText('Could not update the list.')).toBeTruthy()
+      expect(screen.getByText('Gold activity')).toBeTruthy()
+      fail = false
+      await act(async () => { fireEvent.click(screen.getByText('Retry')) })
+      expect(screen.queryByText('Could not update the list.')).toBeNull()
+    } finally {
+      history.mockImplementation(async (path: string) => path === '/api/locale' ? english : { ok: true, txs: [], moreAvailable: false })
+    }
+  })
+
+  describe('activity with the swap list', () => {
+    const history = vi.mocked(postJSON)
+    const swapsGet = vi.mocked(getJSON)
+    const tickerCalls = () => history.mock.calls.filter(c => c[0] === '/api/txhistoryticker').length
+    const swapCalls = () => swapsGet.mock.calls.filter(c => c[0] === '/api/intents/swaps').length
+    const shown = (ticker: string) => screen.queryAllByText(`Received ${ticker}`).length
+    // held keeps the swap requests the test answers by hand.
+    let held: ((v: unknown) => void)[] = []
+
+    beforeEach(() => {
+      held = []
+      history.mockClear()
+      history.mockImplementation(async (path: string, body?: any) => {
+        if (path === '/api/locale') return english
+        if (path !== '/api/txhistoryticker') return { ok: true }
+        const assetID = body.ticker === 'XAUT' ? xautID : paxgID
+        return { ok: true, txs: [{ id: `${body.ticker}-1`, assetID, networkID: ethID, type: 2, amount: 1e6, fees: 0, timestamp: 1, confirmed: true, additionalData: {} }], moreAvailable: false }
+      })
+      swapsGet.mockClear()
+      swapsGet.mockImplementation(async (path: string) => path === '/api/intents/swaps'
+        ? new Promise(resolve => { held.push(resolve) })
+        : { ok: true, swaps: [] })
+    })
+
+    afterEach(() => {
+      history.mockImplementation(async (path: string) => path === '/api/locale' ? english : { ok: true, txs: [], moreAvailable: false })
+      swapsGet.mockImplementation(async () => ({ ok: true, swaps: [] }))
+    })
+
+    const answerSwaps = (v: unknown) => act(async () => { for (const r of held.splice(0)) r(v) })
+
+    it('reads the histories only after the swap list, even after a history note', async () => {
+      await setup({ xautAtoms: 214000, paxgAtoms: 1e9 })
+      await act(async () => { app.notify({ type: 'history', networks: [ethID] } as unknown as CoreNote) })
+      expect(swapCalls()).toBe(1)
+      expect(tickerCalls()).toBe(0)
+      await answerSwaps({ ok: true, swaps: [] })
+      expect(tickerCalls()).toBe(2)
+      expect(shown('XAUT')).toBe(1)
+    })
+
+    it('reads the swaps and then the histories once when the socket opens', async () => {
+      await setup({ xautAtoms: 214000 })
+      await answerSwaps({ ok: true, swaps: [] })
+      const before = tickerCalls()
+      await act(async () => { for (const f of Array.from(ws.openListeners)) f() })
+      expect(swapCalls()).toBe(2)
+      expect(tickerCalls()).toBe(before)
+      await answerSwaps({ ok: true, swaps: [] })
+      expect(tickerCalls()).toBe(2 * before)
+    })
+
+    // buy is a swap of ETH for XAUT in the given state.
+    const buy = (state: string) => {
+      const at = new Date(1000 * 1000).toISOString()
+      return {
+        depositAddress: 'buy',
+        state,
+        originAssetID: ethID,
+        destAssetID: xautID,
+        originAsset: 'ETH',
+        destAsset: 'XAUT',
+        atomsIn: 1e8,
+        amountIn: '0.1',
+        amountOut: '0.1',
+        atomsOut: 100000,
+        recipient: '',
+        refundTo: '',
+        deadline: at,
+        timeEstimate: 0,
+        createdAt: at,
+        updatedAt: at
+      }
+    }
+
+    it('reads the swaps again for a socket opening during the first read of them', async () => {
+      await setup({ xautAtoms: 214000 })
+      // The swap finishes after the first read began; the opening that
+      // follows must not be lost.
+      await act(async () => { for (const f of Array.from(ws.openListeners)) f() })
+      await answerSwaps({ ok: true, swaps: [buy('PROCESSING')] })
+      expect(screen.getByText('Buying gold')).toBeTruthy()
+      // The refresh the opening asked for runs after the pause.
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 1100)) })
+      expect(swapCalls()).toBe(2)
+      await answerSwaps({ ok: true, swaps: [buy('SUCCESS')] })
+      expect(screen.getByText('Bought gold with ETH')).toBeTruthy()
+      expect(screen.queryByText('Buying gold')).toBeNull()
+    })
+
+    it('reads again on a swap note, to refill rows folded into the swap', async () => {
+      await setup({ xautAtoms: 214000 })
+      await answerSwaps({ ok: true, swaps: [] })
+      const before = tickerCalls()
+      await act(async () => {
+        app.notify({ type: 'intentsswap', swap: { depositAddress: 'd', state: 'PROCESSING', originAssetID: ethID, destAssetID: xautID, createdAt: new Date().toISOString() } } as unknown as CoreNote)
+      })
+      expect(tickerCalls()).toBe(before + 2)
+    })
+
+    it('shows no rows and a Retry while the swap list is unknown', async () => {
+      await setup({ xautAtoms: 214000 })
+      await answerSwaps({ ok: false, errMsg: 'network error' })
+      expect(tickerCalls()).toBe(0)
+      expect(shown('XAUT')).toBe(0)
+      expect(screen.getByText('Could not update the list.')).toBeTruthy()
+      await act(async () => { fireEvent.click(screen.getByText('Retry')) })
+      expect(swapCalls()).toBe(2)
+      await answerSwaps({ ok: true, swaps: [] })
+      expect(shown('XAUT')).toBe(1)
+      expect(screen.queryByText('Could not update the list.')).toBeNull()
+    })
+
+    it('starts over when a gold wallet goes away', async () => {
+      await setup({ xautAtoms: 214000, paxgAtoms: 1e9 })
+      await answerSwaps({ ok: true, swaps: [] })
+      expect(shown('XAUT')).toBe(1)
+      delete app.user?.assets[xautID].wallet
+      // A note that changes no gold wallet, with no history note.
+      await act(async () => { app.notify({ type: 'walletstate', wallet: app.user?.assets[ethID].wallet } as unknown as CoreNote) })
+      expect(shown('XAUT')).toBe(0)
+      expect(shown('PAXG')).toBe(1)
+    })
   })
 })

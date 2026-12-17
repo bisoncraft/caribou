@@ -71,9 +71,14 @@ func (t *Table) AddUniqueIndex(name string, f kvstore.IndexFunc) (kvstore.StoreI
 	return idx, nil
 }
 
+// addIndex registers an index on the table. Registering a name the table
+// already has publishes a new Index with the same stored ID in the old one's
+// place, as a wallet that reconnects does; changing its uniqueness is an
+// error. The ID is claimed before the registry lock is taken, so no registry
+// lock is held across a transaction.
 func (t *Table) addIndex(name string, f kvstore.IndexFunc, unique bool) (*Index, error) {
-	if name == "" {
-		return nil, errors.New("glossi: empty index name")
+	if _, err := kvstore.IndexRegistryName(string(t.name), name); err != nil {
+		return nil, fmt.Errorf("glossi: %w", err)
 	}
 	idx := &Index{table: t, name: name, f: f, unique: unique}
 	err := t.db.Update(func(tx *bbolt.Tx) error {
@@ -102,7 +107,9 @@ func (t *Table) addIndex(name string, f kvstore.IndexFunc, unique bool) (*Index,
 	if err != nil {
 		return nil, err
 	}
-	t.indexes = append(t.indexes, idx)
+	if err := t.publishIndex(idx); err != nil {
+		return nil, err
+	}
 	return idx, nil
 }
 
@@ -154,12 +161,36 @@ func (idx *Index) uniqueConflict(index *bbolt.Bucket, fullKey, k []byte) []byte 
 // with no row, or a row that generated no entry in this index, returns
 // ErrKeyNotFound. The seek is copied out of the transaction, so it remains
 // valid indefinitely.
-func (idx *Index) Seeker(k KV) (seek []byte, err error) {
+func (idx *Index) Seeker(k KV) ([]byte, error) {
+	seek, _, err := idx.storedEntry(k)
+	if errors.Is(err, ErrNotIndexed) {
+		return nil, fmt.Errorf("glossi: no entry for key %v in index %s: %w", k, idx.name, ErrKeyNotFound)
+	}
+	return seek, err
+}
+
+// EntryForKey returns the entry this index's function generated for the row
+// at k, without the primary-key suffix, as a copy. A key with no row returns
+// ErrKeyNotFound; a row that generated no entry in this index returns
+// ErrNotIndexed.
+func (idx *Index) EntryForKey(k KV) ([]byte, error) {
+	seek, kLen, err := idx.storedEntry(k)
+	if err != nil {
+		return nil, err
+	}
+	return seek[:len(seek)-kLen], nil
+}
+
+// storedEntry returns the row's entry in this index, in index space with the
+// primary-key suffix, copied out of the transaction, and the length of that
+// suffix. A key with no row returns ErrKeyNotFound; a row that generated no
+// entry in this index returns ErrNotIndexed.
+func (idx *Index) storedEntry(k KV) (seek []byte, kLen int, err error) {
 	kB, err := kvstore.ParseKV(k)
 	if err != nil {
-		return nil, fmt.Errorf("glossi: error marshaling key: %w", err)
+		return nil, 0, fmt.Errorf("glossi: error marshaling key: %w", err)
 	}
-	return seek, idx.table.db.View(func(tx *bbolt.Tx) error {
+	err = idx.table.db.View(func(tx *bbolt.Tx) error {
 		raw := tx.Bucket(idx.table.name).Bucket(dataBucketKey).Get(kB)
 		if raw == nil {
 			return ErrKeyNotFound
@@ -180,8 +211,9 @@ func (idx *Index) Seeker(k KV) (seek []byte, err error) {
 				return nil
 			}
 		}
-		return fmt.Errorf("glossi: no entry for key %v in index %s: %w", k, idx.name, ErrKeyNotFound)
+		return fmt.Errorf("glossi: no entry for key %v in index %s: %w", k, idx.name, ErrNotIndexed)
 	})
+	return seek, len(kB), err
 }
 
 // Iterate iterates the index in entry order. prefix, if non-empty, constrains
@@ -202,6 +234,10 @@ func (idx *Index) Iterate(prefixI KV, f func(kvstore.StoreIter) error, opts ...k
 	if len(o.Seek) > 0 {
 		seek = append([]byte{idx.id}, o.Seek...)
 	}
+	var after []byte
+	if o.After != nil {
+		after = append([]byte{idx.id}, o.After...)
+	}
 	run := idx.table.db.View
 	if o.Update {
 		run = idx.table.db.Update
@@ -211,7 +247,7 @@ func (idx *Index) Iterate(prefixI KV, f func(kvstore.StoreIter) error, opts ...k
 		index := tb.Bucket(indexBucketKey)
 		data := tb.Bucket(dataBucketKey)
 		c := index.Cursor()
-		return walk(c, bound, seek, o.Reverse, func(entryKey, k []byte) error {
+		return walk(c, bound, seek, after, o.Reverse, func(entryKey, k []byte) error {
 			raw := data.Get(k)
 			if raw == nil {
 				return fmt.Errorf("dangling index entry for index %q", idx.name)
@@ -271,7 +307,20 @@ func (i *Iter) Entry(f func(idxB []byte) error) error {
 	if i.entry == nil {
 		return f(i.k)
 	}
+	if len(i.entry) < 1+i.kLen {
+		return fmt.Errorf("glossi: index entry of size %d is shorter than its primary key of %d bytes", len(i.entry), i.kLen)
+	}
 	return f(i.entry[1 : len(i.entry)-i.kLen])
+}
+
+// Position returns a copy of the entry's full position: for an index, the
+// entry followed by the primary key, as Seeker returns it; for a table, the
+// primary key.
+func (i *Iter) Position() []byte {
+	if i.entry == nil {
+		return append([]byte(nil), i.k...)
+	}
+	return append([]byte(nil), i.entry[1:]...)
 }
 
 // CrossIndex returns the entry another of the table's indexes generated for
@@ -283,7 +332,7 @@ func (i *Iter) Entry(f func(idxB []byte) error) error {
 // matching no index on the table is an error.
 func (i *Iter) CrossIndex(name string) ([]byte, error) {
 	var target *Index
-	for _, idx := range i.table.indexes {
+	for _, idx := range i.table.indexList() {
 		if idx.name == name {
 			target = idx
 			break
@@ -326,13 +375,69 @@ func (i *Iter) Delete() error {
 }
 
 // walk iterates a bbolt cursor. bound constrains iteration to keys with that
-// prefix. seek, if non-empty, positions the starting point. For reverse
+// prefix. seek, if non-empty, positions the starting point. after, if non-nil,
+// starts strictly after that key instead (see afterWalk). For reverse
 // iteration the walk proceeds from the greatest matching key downward.
-func walk(c *bbolt.Cursor, bound, seek []byte, reverse bool, f func(key, val []byte) error) error {
+func walk(c *bbolt.Cursor, bound, seek, after []byte, reverse bool, f func(key, val []byte) error) error {
+	if after != nil {
+		return afterWalk(c, bound, after, reverse, f)
+	}
 	if reverse {
 		return reverseWalk(c, bound, seek, f)
 	}
 	return forwardWalk(c, bound, seek, f)
+}
+
+// afterWalk walks the keys with prefix bound that lie strictly after the key
+// after: above it going forward, below it in reverse. after is an exact key,
+// not a prefix, and need not exist.
+func afterWalk(c *bbolt.Cursor, bound, after []byte, reverse bool, f func(key, val []byte) error) error {
+	inBound := len(bound) == 0 || bytes.HasPrefix(after, bound)
+	below := !inBound && bytes.Compare(after, bound) < 0 // after sorts before every bound key
+	var k, v []byte
+	switch {
+	case !reverse && below:
+		// Every bound key is above after.
+		k, v = c.Seek(bound)
+	case !reverse:
+		// Above bound's range, the prefix guard ends the walk at once.
+		if k, v = c.Seek(after); k != nil && bytes.Equal(k, after) {
+			k, v = c.Next()
+		}
+	case below:
+		// No bound key is below after.
+		return nil
+	case !inBound:
+		// Every bound key is below after: start at the greatest of them.
+		return reverseWalk(c, bound, nil, f)
+	default:
+		// The last key below after: step back from the first key at or above
+		// it, or from the end when there is none.
+		if k, _ = c.Seek(after); k == nil {
+			k, v = c.Last()
+		} else {
+			k, v = c.Prev()
+		}
+	}
+	for ; k != nil; k, v = step(c, reverse) {
+		if len(bound) > 0 && !bytes.HasPrefix(k, bound) {
+			break
+		}
+		if err := f(k, v); err != nil {
+			if errors.Is(err, ErrEndIteration) {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func step(c *bbolt.Cursor, reverse bool) ([]byte, []byte) {
+	if reverse {
+		return c.Prev()
+	}
+	return c.Next()
 }
 
 func forwardWalk(c *bbolt.Cursor, bound, seek []byte, f func(key, val []byte) error) error {
