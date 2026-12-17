@@ -7,9 +7,11 @@ import { useEffect, useRef, useState } from 'react'
 import t, { tvar } from './intl'
 import app from './application'
 import State from './state'
-import { CoreNote, WalletNote } from './registry'
-import { FeedEntry, TxSource, classFeed, loadClassFeed, mergeSwaps, upsertSwap } from './activity'
-import { IntentsSwap, StateSuccess, fetchSwaps, stateLabel, swapIsActive } from './intents'
+import { CoreNote } from './registry'
+import { isVariantActive } from './assets'
+import { FeedEntry, SwapList, TxSource, classFeed, loadClassFeed } from './activity'
+import { IntentsSwap, StateSuccess, stateLabel, swapIsActive } from './intents'
+import { RefreshQueue, watchHistory } from './refresh'
 import { txAmountSign, txShowsAmount, txStatus, txTitle } from './tx'
 import {
   GOLD_BUY_TICKER, GoldHolding, GoldHoldingRow, GoldViewMode, Headline, Measure, ObservationLine, WeightUnit, defaultMode,
@@ -411,59 +413,106 @@ function feedRow (entry: FeedEntry): Omit<GoldFeedRow, 'weight'> {
   }
 }
 
+// GoldFeed is the gold activity list. failed is set when the last read of the
+// history or of the swaps failed, which keeps the rows already shown; retry
+// reads them again.
+export interface GoldFeed {
+  rows: GoldFeedRow[]
+  failed: boolean
+  retry: () => void
+}
+
+// goldWalletSet identifies the gold tokens with a wallet, which the list
+// covers.
+function goldWalletSet (): string {
+  const ids: number[] = []
+  for (const ta of (app.tickerList ?? []).filter(isGoldTicker)) {
+    for (const v of ta.variants) if (isVariantActive(v)) ids.push(v.assetID)
+  }
+  return ids.sort((a, b) => a - b).join(',')
+}
+
 // useGoldFeed lists the newest gold transactions and swaps, weighed in the
-// unit with one number of decimals so the column lines up.
-export function useGoldFeed (unit: WeightUnit): GoldFeedRow[] {
-  const [sources, setSources] = useState<Map<string, TxSource>>(new Map())
-  const [swaps, setSwaps] = useState<IntentsSwap[]>([])
-  const swapsRef = useRef<IntentsSwap[]>([])
-  swapsRef.current = swaps
-  const gen = useRef(0)
+// unit with one number of decimals so the column lines up. It reads them
+// again on a history note, on the first opening of the socket, on a swap note
+// and when the page becomes visible, one read at a time (see RefreshQueue). A
+// change of the gold wallets starts it over.
+export function useGoldFeed (unit: WeightUnit): GoldFeed {
+  const [, setTick] = useState(0)
+  const sourcesRef = useRef<Map<string, TxSource>>(new Map())
+  const swapsRef = useRef<SwapList | null>(null)
+  const queueRef = useRef<RefreshQueue | null>(null)
 
   useEffect(() => {
-    // Histories load until five rows survive the folding of swap legs, which
-    // needs the swap list first.
-    const load = async (known: IntentsSwap[]) => {
-      const g = ++gen.current
-      const next = await loadClassFeed(isGoldTicker, isGoldAsset, known, ACTIVITY_ROWS, ACTIVITY_BATCH, () => g === gen.current)
-      if (g === gen.current) setSources(next)
-    }
-    let live = true
-    fetchSwaps().then(fetched => {
-      if (!live) return
-      const merged = mergeSwaps(swapsRef.current, fetched)
-      setSwaps(merged)
-      load(merged)
-    })
-    // Transaction notes arrive in bursts, so a trailing debounce folds a
-    // burst into one refetch, as the Activity view does.
-    let debounce = 0
-    const noteK = app.registerNoteFeed((n: CoreNote) => {
-      if (n.type === 'intentsswap') {
+    const redraw = () => setTick(n => n + 1)
+    const swapList = swapsRef.current = new SwapList(redraw)
+    // The swap list is read before the histories when a read of it was asked
+    // for and not yet applied: the first, and one for each opening of the
+    // socket. A read applies the number asked for when it began, so an
+    // opening during it asks for another, and a failed or discarded read
+    // leaves the list due.
+    let swapReadsAsked = 1
+    let swapReadsApplied = 0
+    const queue = queueRef.current = new RefreshQueue({
+      // The folding of swap legs reads the swap list, so a read takes the
+      // swaps first when they are due, then the histories, which load until
+      // five rows survive the folding.
+      refresh: async isCurrent => {
+        if (swapReadsApplied !== swapReadsAsked) {
+          const asked = swapReadsAsked
+          const ok = await swapList.fetch()
+          if (!isCurrent()) return true
+          if (!ok) return false
+          swapReadsApplied = asked
+        }
+        const next = await loadClassFeed(isGoldTicker, isGoldAsset, swapList.swaps, ACTIVITY_ROWS, ACTIVITY_BATCH, isCurrent)
+        if (!next) return false
+        if (isCurrent()) sourcesRef.current = next
+        return true
+      },
+      load: async () => true
+    }, redraw)
+    const stop = watchHistory({
+      refresh: () => queue.refresh(),
+      socketOpened: () => { swapReadsAsked++ },
+      walletSet: goldWalletSet,
+      walletSetChanged: () => {
+        queue.reset()
+        sourcesRef.current = new Map()
+        queue.refresh()
+        redraw()
+      },
+      note: (n: CoreNote) => {
+        if (n.type !== 'intentsswap') return
         const s = (n as CoreNote & { swap: IntentsSwap }).swap
-        if (s) setSwaps(prev => upsertSwap(prev, s))
-        return
+        if (!s) return
+        swapList.upsert(s)
+        // Rows folded into a swap leave room that a read refills.
+        queue.refresh()
       }
-      if (n.type !== 'walletnote') return
-      if ((n as WalletNote).payload?.route !== 'transaction') return
-      window.clearTimeout(debounce)
-      debounce = window.setTimeout(() => { load(swapsRef.current) }, 300)
     })
-    // Unmounting retires the load in progress, so its remaining history
+    queue.refresh()
+    // Unmounting retires the read in progress, so its remaining history
     // batches are not fetched.
     return () => {
-      live = false
-      gen.current++
-      window.clearTimeout(debounce)
-      app.unregisterNoteFeed(noteK)
+      stop()
+      queue.close()
+      swapList.close()
     }
   }, [])
 
-  const rows = classFeed(sources, swaps, isGoldAsset, ACTIVITY_ROWS).map(feedRow)
+  // Without a swap list, a transaction may be a leg of a swap it cannot be
+  // folded into, so no rows show until one has loaded.
+  const swapList = swapsRef.current
+  const rows = swapList?.loaded ? classFeed(sourcesRef.current, swapList.swaps, isGoldAsset, ACTIVITY_ROWS).map(feedRow) : []
   const weighed = rows.filter(r => r.amount)
   const weights = formatWeightColumn(weighed.map(r => r.amount as GoldAmount), unit, 'floor')
   const weightOf = new Map(weighed.map((r, i) => [r, weights[i]]))
-  return rows.map(r => ({ ...r, weight: r.amount ? `${r.amount.prefix}${weightOf.get(r) ?? ''}` : '' }))
+  return {
+    rows: rows.map(r => ({ ...r, weight: r.amount ? `${r.amount.prefix}${weightOf.get(r) ?? ''}` : '' })),
+    failed: Boolean(queueRef.current?.failed) || Boolean(swapList?.failed),
+    retry: () => queueRef.current?.retry()
+  }
 }
 
 /*

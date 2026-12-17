@@ -16,7 +16,7 @@ import {
   goldPrices, noFeeNote, sellNote, unpricedNote, useComparison, useGoldFeed, useGoldScreen, useObservationPage
 } from '@caribou/shared/goldView'
 import { useNav } from '../nav'
-import { ChipRow, Icon, NavHeader, Sheet } from './ui'
+import { ChipRow, Icon, NavHeader, RetryLine, Sheet } from './ui'
 import AddAssetsSheet from './AddAssetsSheet'
 import { TxDetailSheet } from './TxRow'
 import { NewMark } from './GoldTrade'
@@ -307,9 +307,9 @@ function Holdings ({ rows, unit, priced }: { rows: TickerRow[], unit: WeightUnit
 // opens its detail sheet and a swap its progress screen.
 function GoldActivity ({ unit }: { unit: WeightUnit }) {
   const nav = useNav()
-  const rows = useGoldFeed(unit)
+  const { rows, failed, retry } = useGoldFeed(unit)
   const [detail, setDetail] = useState<{ assetID: number, tx: WalletTransaction } | null>(null)
-  if (rows.length === 0) return null
+  if (rows.length === 0 && !failed) return null
   const open = (r: GoldFeedRow) => {
     if (r.entry.tx) setDetail({ assetID: r.entry.tx.variant.assetID, tx: r.entry.tx.tx })
     else nav.push({ kind: 'swapProgress', depositAddress: (r.entry.swap as IntentsSwap).depositAddress })
@@ -320,6 +320,7 @@ function GoldActivity ({ unit }: { unit: WeightUnit }) {
         <h2 className='lbl'>{t('Gold activity')}</h2>
         <button type='button' className='link' onClick={() => nav.setTab('activity')}>{t('See all activity')}</button>
       </div>
+      {failed && <RetryLine onRetry={retry} />}
       <div className='list'>
         {rows.map(r => (
           <button key={r.key} type='button' className='row tappable' onClick={() => open(r)}>

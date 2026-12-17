@@ -14,6 +14,7 @@ import {
   noFeeNote, sellNote, unpricedNote, useComparison, useGoldFeed, useGoldScreen, useObservationPage
 } from '@caribou/shared/goldView'
 import { openBuyGold, openSellGold } from './GoldTrade'
+import RetryLine from './RetryLine'
 
 // Drawing sizes in CSS pixels: the comparison and the next goal.
 const ART_W = 440
@@ -315,14 +316,15 @@ function openFeedRow (r: GoldFeedRow): void {
 
 // GoldActivity lists the newest gold transactions and swaps.
 function GoldActivity ({ unit }: { unit: WeightUnit }) {
-  const rows = useGoldFeed(unit)
-  if (rows.length === 0) return null
+  const { rows, failed, retry } = useGoldFeed(unit)
+  if (rows.length === 0 && !failed) return null
   return (
     <section aria-label={t('Gold activity')} className="mt-5">
       <div className="d-flex align-items-center justify-content-between mb-2">
         <h2 className="section-label fs11 grey demi m-0">{t('Gold activity')}</h2>
         <button type="button" className="noborder accent-text fs14 p-0" onClick={() => app.loadPage('activity')}>{t('See all activity')}</button>
       </div>
+      {failed && <RetryLine onRetry={retry} />}
       {rows.map(r => (
         <div key={r.key} className="activity-row d-flex align-items-center justify-content-between pointer mb-2" role="button" tabIndex={0}
           onClick={() => openFeedRow(r)} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openFeedRow(r) } }}>

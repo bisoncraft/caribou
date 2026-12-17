@@ -5,15 +5,16 @@ import Doc from '@caribou/shared/doc'
 import { postJSON } from '@caribou/shared/http'
 import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
 import { ApprovalStatus, CoreNote, WalletNote, WalletTransaction } from '@caribou/shared/registry'
-import { AssetVariant, networkAsset, networkID } from '@caribou/shared/assets'
+import { AssetVariant, historyReadable, networkAsset, networkID } from '@caribou/shared/assets'
 import { TxRowItem, variantForTx } from '@caribou/shared/tx'
-import { IntentsSwap, fetchIntentsAssets, fetchSwaps, relateTxToSwaps } from '@caribou/shared/intents'
-import { mergeSwaps, upsertSwap } from '@caribou/shared/activity'
+import { IntentsSwap, fetchIntentsAssets, relateTxToSwaps } from '@caribou/shared/intents'
+import { SwapList } from '@caribou/shared/activity'
+import { RefreshQueue, followsHistoryNotes, historyNetworks, watchHistory } from '@caribou/shared/refresh'
 import { balanceWarningText } from '@caribou/shared/balancewarning'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import NetworkedTokenLogo from '@caribou/shared/components/NetworkedTokenLogo'
 import { useNav } from '../nav'
-import { Icon, NavHeader, Spinner } from './ui'
+import { Icon, NavHeader, RetryLine, Spinner } from './ui'
 import { AssetActions, syncProgress } from './Portfolio'
 import { TxRow, TxDetailSheet } from './TxRow'
 
@@ -34,42 +35,103 @@ function variantTotal (v: AssetVariant): number {
 export default function AssetScreen ({ ticker }: { ticker: string }) {
   const nav = useNav()
   const redraw = useForceUpdate()
-  const [loadingTxns, setLoadingTxns] = useState(true)
-  const [txs, setTxs] = useState<WalletTransaction[]>([])
-  const [swaps, setSwaps] = useState<IntentsSwap[]>([])
   const [swappableIDs, setSwappableIDs] = useState<Set<number> | null>(null)
   const [detail, setDetail] = useState<TxRowItem | null>(null)
-  const fetchGenRef = useRef(0)
+  // The recent transactions, and whether a read since the last change of
+  // asset has been applied.
+  const txsRef = useRef<{ txs: WalletTransaction[], loaded: boolean }>({ txs: [], loaded: false })
 
   const ta = app.tickerMap?.[ticker]
   const assetIDs = ta ? ta.variants.filter(v => app.wallet(v.assetID)).map(v => v.assetID) : []
   const assetIDsKey = assetIDs.join(',')
 
+  const follows = ta ? followsHistoryNotes(ta) : false
+  // readable is whether the history can be read now (see historyReadable).
+  // Reads wait for it; rows already shown stay when it turns false.
+  const readable = ta ? historyReadable(ta) : false
+  const readableRef = useRef(readable)
+  readableRef.current = readable
+  // missedRef is set when a refresh was asked for while the history was not
+  // readable. The refresh runs once it is.
+  const missedRef = useRef(false)
+
   // A multi-network ticker uses the ticker endpoint, which the master txdb
   // serves merged and time-ordered. A single-network ticker uses the
   // per-asset endpoint, which also covers wallets that keep their own history
   // store rather than the master txdb (only xmr today).
-  const fetchTxns = async () => {
-    if (!ta) return
-    const gen = ++fetchGenRef.current
-    const r = ta.variants.length > 1
-      ? await postJSON('/api/txhistoryticker', { ticker: ta.ticker, n: TX_FETCH, past: true })
-      : await postJSON('/api/txhistory', { assetID: ta.variants[0].assetID, n: TX_FETCH, past: true })
-    if (gen !== fetchGenRef.current) return
-    setTxs(r.ok && r.txs ? r.txs : [])
-    setLoadingTxns(false)
+  const fetchTxns = () => {
+    if (!ta) return Promise.resolve({ ok: false })
+    return ta.variants.length > 1
+      ? postJSON('/api/txhistoryticker', { ticker: ta.ticker, n: TX_FETCH, past: true })
+      : postJSON('/api/txhistory', { assetID: ta.variants[0].assetID, n: TX_FETCH, past: true })
   }
   const fetchRef = useRef(fetchTxns)
   fetchRef.current = fetchTxns
 
-  useEffect(() => { setLoadingTxns(true); fetchRef.current() }, [assetIDsKey])
-
+  // One read at a time (see RefreshQueue).
+  const queueRef = useRef<RefreshQueue | null>(null)
+  const swapsRef = useRef<SwapList | null>(null)
   useEffect(() => {
-    fetchSwaps().then(fetched => setSwaps(prev => mergeSwaps(prev, fetched)))
+    const queue = queueRef.current = new RefreshQueue({
+      refresh: async isCurrent => {
+        // Skipped while the history is not readable, without a request. A
+        // skipped step reports the failure already outstanding, so it does
+        // not clear it.
+        if (!readableRef.current) {
+          missedRef.current = true
+          return queueRef.current?.failed !== 'refresh'
+        }
+        missedRef.current = false
+        const r = await fetchRef.current()
+        if (!r.ok) return false
+        if (isCurrent()) txsRef.current = { txs: r.txs ?? [], loaded: true }
+        return true
+      },
+      load: async () => true
+    }, redraw)
+    const swapList = swapsRef.current = new SwapList(redraw)
+    swapList.fetch()
     // Asset IDs with a cross-chain swap route gate the Swap action. null
     // (loading or engine unavailable) stays optimistic.
     fetchIntentsAssets().then(list => { if (list) setSwappableIDs(new Set(list.map(a => a.assetID))) })
+    return () => {
+      queue.close()
+      swapList.close()
+    }
   }, [])
+
+  // A change of asset discards the read in progress and starts over. The
+  // screen follows the history notes of its networks, the first opening of
+  // the socket and the page becoming visible again; the xmr screen follows
+  // none of them (see followsHistoryNotes) and reads on its wallet's
+  // transaction notes instead.
+  useEffect(() => {
+    const queue = queueRef.current
+    if (!queue || !ta) return
+    queue.reset()
+    missedRef.current = false
+    txsRef.current = { txs: [], loaded: false }
+    const stop = follows
+      ? watchHistory({
+        networks: historyNetworks(ta),
+        refresh: () => queue.refresh(),
+        socketOpened: () => { swapsRef.current?.fetch() }
+      })
+      : null
+    redraw()
+    return () => { stop?.() }
+  }, [assetIDsKey, ticker])
+
+  // The first read, and a refresh missed while the history was not readable,
+  // wait until it is: at once, or when the wallet starts running. A note that
+  // leaves it readable starts nothing, and nor does a restart with nothing
+  // missed.
+  useEffect(() => {
+    const queue = queueRef.current
+    if (!queue || !readable || queue.refreshing || queue.pending()) return
+    if (txsRef.current.loaded && !missedRef.current) return
+    queue.refresh()
+  }, [assetIDsKey, ticker, readable])
 
   useCoreSubscriptions({
     onBalance: redraw,
@@ -86,12 +148,12 @@ export default function AssetScreen ({ ticker }: { ticker: string }) {
           const n = note as WalletNote
           if (!assetIDs.includes(n.payload.assetID)) break
           redraw()
-          if (n.payload.route === 'transaction') fetchRef.current()
+          if (n.payload.route === 'transaction' && !follows) queueRef.current?.refresh()
           break
         }
         case 'intentsswap': {
           const s = (note as CoreNote & { swap: IntentsSwap }).swap
-          if (s) setSwaps(prev => upsertSwap(prev, s))
+          if (s) swapsRef.current?.upsert(s)
           break
         }
       }
@@ -117,8 +179,19 @@ export default function AssetScreen ({ ticker }: { ticker: string }) {
   const sync = syncProgress(ta)
   const balance = `${Doc.formatConventionalValue(ta.total, ta.precision)} ${ta.ticker}`
 
+  const swaps = swapsRef.current?.swaps ?? []
+  const failed = queueRef.current?.failed ?? null
+  const loadingTxns = readable && !txsRef.current.loaded && !failed
+  // A failed swap request leaves the transactions right but their swap links
+  // possibly missing or stale. Retry repeats only what failed: a retry for
+  // the swaps alone reads no history.
+  const swapsFailed = Boolean(swapsRef.current?.failed)
+  const retry = () => {
+    if (swapsRef.current?.failed) swapsRef.current.fetch()
+    if (queueRef.current?.failed) queueRef.current.retry()
+  }
   const items: TxRowItem[] = []
-  for (const tx of txs) {
+  for (const tx of txsRef.current.txs) {
     const variant = variantForTx(ta, tx)
     if (variant) items.push({ tx, ta, variant, swapRelation: relateTxToSwaps(swaps, tx) })
   }
@@ -237,10 +310,11 @@ export default function AssetScreen ({ ticker }: { ticker: string }) {
             <h2 className='lbl'>{t('Transactions')}</h2>
             {items.length > 0 && <button type='button' className='link' onClick={() => nav.setTab('activity')}>{t('See all')}</button>}
           </div>
+          {(failed || swapsFailed) && <RetryLine onRetry={retry} />}
           {loadingTxns
             ? <div className='empty'><Spinner /></div>
             : items.length === 0
-              ? <div className='empty'>{t('No transactions yet.')}</div>
+              ? !failed && <div className='empty'>{t('No transactions yet.')}</div>
               : <div className='stack'>{items.slice(0, TX_ROWS).map(item => <TxRow key={`${item.variant.assetID}-${item.tx.id}`} item={item} onOpen={setDetail} showNetwork />)}</div>}
         </div>
       </div>

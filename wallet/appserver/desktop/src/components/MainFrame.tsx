@@ -36,7 +36,7 @@ export default function MainFrame ({ pd }: MainFrameParams) {
           : <Networks />
       case 'asset':
         return pd.pageParts[1]
-          ? <Asset ticker={pd.pageParts[1]} />
+          ? <Asset key={pd.pageParts[1]} ticker={pd.pageParts[1]} />
           : (<div className="flex-center">Unknown page: {pd.pageRoot}</div>)
       default: return (<div className="flex-center">Unknown page: {pd.pageRoot}</div>)
     }
