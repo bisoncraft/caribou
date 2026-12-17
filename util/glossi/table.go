@@ -6,6 +6,8 @@ package glossi
 import (
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 
 	"github.com/bisoncraft/caribou/util"
 	"github.com/bisoncraft/caribou/util/kvstore"
@@ -39,12 +41,51 @@ var (
 // data inserted into the Table generates index entries for use in lookup and
 // ordered iteration. It mirrors lexi.Table and implements kvstore.StoreTable.
 type Table struct {
-	db      *DB
-	name    []byte
-	indexes []*Index
+	db   *DB
+	name []byte
+	// indexes is the registered index list, an immutable slice. Registration
+	// publishes a new slice under idxMtx; every write or read that consults
+	// the list loads it once and uses that one snapshot throughout.
+	indexes atomic.Pointer[[]*Index]
+	idxMtx  sync.Mutex
 
 	defaultSetOptions       kvstore.SetOpts
 	defaultIterationOptions kvstore.IterationOpts
+}
+
+// indexList returns the current snapshot of the table's indexes. The slice
+// must not be modified.
+func (t *Table) indexList() []*Index {
+	if l := t.indexes.Load(); l != nil {
+		return *l
+	}
+	return nil
+}
+
+// publishIndex adds idx to the index list, or puts it in the place of an index
+// already registered under its name. The objects in a published list are never
+// changed, so a snapshot taken before this call stays valid. Changing an
+// index's uniqueness is an error.
+func (t *Table) publishIndex(idx *Index) error {
+	t.idxMtx.Lock()
+	defer t.idxMtx.Unlock()
+	cur := t.indexList()
+	next := make([]*Index, len(cur), len(cur)+1)
+	copy(next, cur)
+	for i, old := range next {
+		if old.name != idx.name {
+			continue
+		}
+		if old.unique != idx.unique {
+			return fmt.Errorf("glossi: index %q on table %q is already registered with unique = %t", idx.name, t.name, old.unique)
+		}
+		next[i] = idx
+		t.indexes.Store(&next)
+		return nil
+	}
+	next = append(next, idx)
+	t.indexes.Store(&next)
+	return nil
 }
 
 // Table constructs (or opens) a Table in the DB.
@@ -58,8 +99,11 @@ func (db *DB) Table(name string) (kvstore.StoreTable, error) {
 
 // table is Table returning the concrete type, for package-internal use.
 func (db *DB) table(name string) (*Table, error) {
-	if name == "" {
-		return nil, errors.New("glossi: empty table name")
+	// The name rule is lexi's, which joins table and index names into one
+	// registered name. glossi applies it too, so a name accepted on one engine
+	// is accepted on the other.
+	if err := kvstore.CheckTableName(name); err != nil {
+		return nil, fmt.Errorf("glossi: %w", err)
 	}
 	t := &Table{db: db, name: []byte(name)}
 	err := db.Update(func(tx *bbolt.Tx) error {
@@ -140,11 +184,12 @@ func (t *Table) Set(k, v KV, opts ...kvstore.SetOption) error {
 	if err != nil {
 		return err
 	}
+	indexes := t.indexList()
 	if tx != nil {
-		return t.setInTx(tx, k, v, kB, vB, o.Replace)
+		return t.setInTx(tx, k, v, kB, vB, o.Replace, indexes)
 	}
 	return t.db.Update(func(tx *bbolt.Tx) error {
-		return t.setInTx(tx, k, v, kB, vB, o.Replace)
+		return t.setInTx(tx, k, v, kB, vB, o.Replace, indexes)
 	})
 }
 
@@ -179,9 +224,12 @@ func (t *Table) SetBatch(entries []kvstore.BatchEntry, opts ...kvstore.SetOption
 	for _, opt := range opts {
 		opt(&o)
 	}
+	// One snapshot for the whole batch, so every row in it gets entries in the
+	// same indexes.
+	indexes := t.indexList()
 	return t.db.Update(func(tx *bbolt.Tx) error {
 		for i, e := range entries {
-			if err := t.setInTx(tx, e.K, e.V, parsed[i].kB, parsed[i].vB, o.Replace); err != nil {
+			if err := t.setInTx(tx, e.K, e.V, parsed[i].kB, parsed[i].vB, o.Replace, indexes); err != nil {
 				return err
 			}
 		}
@@ -194,7 +242,7 @@ func (t *Table) SetBatch(entries []kvstore.BatchEntry, opts ...kvstore.SetOption
 // and v are the caller's original KVs, passed through to index functions
 // (mirroring lexi, whose index functions also see the unparsed values); kB and
 // vB are their parsed encodings, which is what gets stored.
-func (t *Table) setInTx(tx *bbolt.Tx, k, v KV, kB, vB []byte, replace bool) error {
+func (t *Table) setInTx(tx *bbolt.Tx, k, v KV, kB, vB []byte, replace bool, indexes []*Index) error {
 	tb := tx.Bucket(t.name)
 	data := tb.Bucket(dataBucketKey)
 	index := tb.Bucket(indexBucketKey)
@@ -215,8 +263,8 @@ func (t *Table) setInTx(tx *bbolt.Tx, k, v KV, kB, vB []byte, replace bool) erro
 		}
 	}
 
-	idxKeys := make([][]byte, 0, len(t.indexes))
-	for _, idx := range t.indexes {
+	idxKeys := make([][]byte, 0, len(indexes))
+	for _, idx := range indexes {
 		ik, err := idx.entryKey(k, v, kB)
 		if err != nil {
 			if errors.Is(err, ErrNotIndexed) {

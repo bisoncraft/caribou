@@ -35,8 +35,17 @@ type Index struct {
 	defaultIterationOptions kvstore.IterationOpts
 }
 
+// addIndex registers an index on the table. Registering a name the table
+// already has publishes a new Index with the same stored prefix in the old
+// one's place, as a wallet that reconnects does; changing its uniqueness is an
+// error. The prefix is claimed before the registry lock is taken, so no
+// registry lock is held across a transaction.
 func (t *Table) addIndex(name string, f kvstore.IndexFunc, unique bool) (*Index, error) {
-	p, err := t.prefixForName(t.name + indexNameSeparator + name)
+	regName, err := kvstore.IndexRegistryName(t.name, name)
+	if err != nil {
+		return nil, fmt.Errorf("lexi: %w", err)
+	}
+	p, err := t.prefixForName(regName)
 	if err != nil {
 		return nil, err
 	}
@@ -48,7 +57,9 @@ func (t *Table) addIndex(name string, f kvstore.IndexFunc, unique bool) (*Index,
 		f:      f,
 		unique: unique,
 	}
-	t.indexes = append(t.indexes, idx)
+	if err := t.publishIndex(idx); err != nil {
+		return nil, err
+	}
 	return idx, nil
 }
 
@@ -270,7 +281,7 @@ func (i *Iter) Entry(f func(idxB []byte) error) error {
 // on the table is an error.
 func (i *Iter) CrossIndex(name string) ([]byte, error) {
 	var target *Index
-	for _, idx := range i.table.indexes {
+	for _, idx := range i.table.indexList() {
 		if idx.name == name {
 			target = idx
 			break

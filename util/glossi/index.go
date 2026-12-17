@@ -71,9 +71,14 @@ func (t *Table) AddUniqueIndex(name string, f kvstore.IndexFunc) (kvstore.StoreI
 	return idx, nil
 }
 
+// addIndex registers an index on the table. Registering a name the table
+// already has publishes a new Index with the same stored ID in the old one's
+// place, as a wallet that reconnects does; changing its uniqueness is an
+// error. The ID is claimed before the registry lock is taken, so no registry
+// lock is held across a transaction.
 func (t *Table) addIndex(name string, f kvstore.IndexFunc, unique bool) (*Index, error) {
-	if name == "" {
-		return nil, errors.New("glossi: empty index name")
+	if _, err := kvstore.IndexRegistryName(string(t.name), name); err != nil {
+		return nil, fmt.Errorf("glossi: %w", err)
 	}
 	idx := &Index{table: t, name: name, f: f, unique: unique}
 	err := t.db.Update(func(tx *bbolt.Tx) error {
@@ -102,7 +107,9 @@ func (t *Table) addIndex(name string, f kvstore.IndexFunc, unique bool) (*Index,
 	if err != nil {
 		return nil, err
 	}
-	t.indexes = append(t.indexes, idx)
+	if err := t.publishIndex(idx); err != nil {
+		return nil, err
+	}
 	return idx, nil
 }
 
@@ -283,7 +290,7 @@ func (i *Iter) Entry(f func(idxB []byte) error) error {
 // matching no index on the table is an error.
 func (i *Iter) CrossIndex(name string) ([]byte, error) {
 	var target *Index
-	for _, idx := range i.table.indexes {
+	for _, idx := range i.table.indexList() {
 		if idx.name == name {
 			target = idx
 			break

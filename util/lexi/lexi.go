@@ -4,10 +4,12 @@
 package lexi
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -68,6 +70,14 @@ type DB struct {
 	drained  *sync.Cond
 	closed   bool
 	inFlight int
+
+	// prefixMtx serializes prefix claims, and is held through the whole
+	// Update of a claim, retries included. Each claim also reads the prefix
+	// it takes, so Badger rejects a second claim of the same prefix without
+	// this lock; the lock keeps many names opened at once from exhausting
+	// Update's retries on those conflicts. It is separate from closeMtx,
+	// which Update takes.
+	prefixMtx sync.Mutex
 }
 
 // beginUpdate registers an in-flight write, or reports that the database is
@@ -272,32 +282,104 @@ func (db *DB) Update(f func(txn *badger.Txn) error) (err error) {
 // relationship in the DB. Repeated calls to prefixForName with the same name
 // will return the same prefix, including through restarts.
 func (db *DB) prefixForName(name string) (prefix keyPrefix, _ error) {
+	db.prefixMtx.Lock()
+	defer db.prefixMtx.Unlock()
+	err := db.Update(func(txn *badger.Txn) (err error) {
+		// Worked out again on every attempt: a retry follows a conflict with
+		// a claim that has since committed.
+		prefix, err = db.claimPrefix(txn, name)
+		return err
+	})
+	return prefix, err
+}
+
+// claimPrefix returns the prefix registered for name, registering the next
+// free one in txn when there is none. The free prefix's key is read before it
+// is written, which puts it in txn's read set: of two transactions claiming the
+// same prefix, Badger fails the one that commits second with ErrConflict
+// instead of letting both names own it.
+func (db *DB) claimPrefix(txn *badger.Txn, name string) (prefix keyPrefix, _ error) {
 	nameKey := PrefixedKey(nameToPrefixPrefix, []byte(name))
-	return prefix, db.Update(func(txn *badger.Txn) error {
-		it, err := txn.Get(nameKey)
-		if err == nil {
-			return it.Value(func(b []byte) error {
-				prefix = bytesToPrefix(b)
+	it, err := txn.Get(nameKey)
+	if err == nil {
+		err = it.Value(func(b []byte) error {
+			prefix = bytesToPrefix(b)
+			return nil
+		})
+		return prefix, err
+	}
+	if !errors.Is(err, badger.ErrKeyNotFound) {
+		return prefix, fmt.Errorf("error getting name: %w", err)
+	}
+	lastPrefix := lastKeyForPrefix(txn, prefixToNamePrefix)
+	if len(lastPrefix) == 0 {
+		prefix = firstAvailablePrefix
+	} else {
+		last := bytesToPrefix(lastPrefix)
+		if last == (keyPrefix{0xff, 0xff}) {
+			return prefix, fmt.Errorf("no prefix left for %q: prefix %s is taken", name, last)
+		}
+		prefix = incrementPrefix(last)
+	}
+	prefixKey := PrefixedKey(prefixToNamePrefix, prefix[:])
+	switch item, err := txn.Get(prefixKey); {
+	case errors.Is(err, badger.ErrKeyNotFound):
+	case err != nil:
+		return prefix, fmt.Errorf("error checking prefix %s: %w", prefix, err)
+	default:
+		owner, err := item.ValueCopy(nil)
+		if err != nil {
+			return prefix, fmt.Errorf("error reading owner of prefix %s: %w", prefix, err)
+		}
+		return prefix, fmt.Errorf("prefix %s for %q is already registered to %q", prefix, name, owner)
+	}
+	if err := txn.Set(nameKey, prefix[:]); err != nil {
+		return prefix, fmt.Errorf("error setting prefix for table name: %w", err)
+	}
+	if err := txn.Set(prefixKey, []byte(name)); err != nil {
+		return prefix, fmt.Errorf("error setting table name for prefix: %w", err)
+	}
+	return prefix, nil
+}
+
+// PrefixShare is a key prefix that more than one registered name owns. Names
+// sharing a prefix read and write each other's rows or index entries.
+type PrefixShare struct {
+	Prefix [PrefixSize]byte
+	Names  []string
+}
+
+// SharedPrefixes lists every key prefix registered to more than one name, in
+// prefix order with each prefix's names in name order. It reads the
+// name-to-prefix entries in one transaction. The prefix-to-name entries cannot
+// show a share, because they keep only the name written last.
+func (db *DB) SharedPrefixes() ([]PrefixShare, error) {
+	owners := make(map[keyPrefix][]string)
+	err := db.View(func(txn *badger.Txn) error {
+		return iteratePrefix(txn, nameToPrefixPrefix[:], nil, func(iter *badger.Iterator) error {
+			item := iter.Item()
+			name := string(item.Key()[PrefixSize:])
+			return item.Value(func(b []byte) error {
+				if len(b) != PrefixSize {
+					return fmt.Errorf("name %q maps to a prefix of %d bytes", name, len(b))
+				}
+				p := bytesToPrefix(b)
+				owners[p] = append(owners[p], name)
 				return nil
 			})
-		}
-		if !errors.Is(err, badger.ErrKeyNotFound) {
-			return fmt.Errorf("error getting name: %w", err)
-		}
-		lastPrefix := lastKeyForPrefix(txn, prefixToNamePrefix)
-		if len(lastPrefix) == 0 {
-			prefix = firstAvailablePrefix
-		} else {
-			prefix = incrementPrefix(bytesToPrefix(lastPrefix))
-		}
-		if err := txn.Set(PrefixedKey(nameToPrefixPrefix, []byte(name)), prefix[:]); err != nil {
-			return fmt.Errorf("error setting prefix for table name: %w", err)
-		}
-		if err := txn.Set(PrefixedKey(prefixToNamePrefix, prefix[:]), []byte(name)); err != nil {
-			return fmt.Errorf("error setting table name for prefix: %w", err)
-		}
-		return nil
+		})
 	})
+	if err != nil {
+		return nil, err
+	}
+	var shares []PrefixShare
+	for p, names := range owners {
+		if len(names) > 1 {
+			shares = append(shares, PrefixShare{Prefix: p, Names: names})
+		}
+	}
+	slices.SortFunc(shares, func(a, b PrefixShare) int { return bytes.Compare(a.Prefix[:], b.Prefix[:]) })
+	return shares, nil
 }
 
 func (db *DB) nextID() (keyID KeyID, _ error) {
