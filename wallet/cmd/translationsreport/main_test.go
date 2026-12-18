@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bisoncraft/caribou/wallet/appserver/locales"
 )
 
 func TestWriteWorksheetsStopsOnRegistrationError(t *testing.T) {
@@ -52,6 +54,36 @@ func TestWriteWorksheets(t *testing.T) {
 	}
 	if swap || !send {
 		t.Fatalf("pt-BR worksheet: Swap listed %v, Send listed with its English text %v", swap, send)
+	}
+	// The English column is the text: the value, or the key when the value is
+	// "" (a sentence key).
+	english, err := locales.Entries(locales.English)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if english["Send"] != "" {
+		t.Fatalf(`en-US "Send" = %q, wanted "" so this test covers a sentence key`, english["Send"])
+	}
+	var shortKeys int
+	for _, e := range entries {
+		if e.Context != "js" {
+			continue
+		}
+		want, ok := english[e.ID]
+		if !ok {
+			t.Fatalf("worksheet row %q is not an English key", e.ID)
+		}
+		if want == "" {
+			want = e.ID
+		} else {
+			shortKeys++
+		}
+		if e.English != want {
+			t.Fatalf("worksheet row %q has English %q, wanted %q", e.ID, e.English, want)
+		}
+	}
+	if shortKeys == 0 {
+		t.Fatal("no worksheet row with English text distinct from its key")
 	}
 }
 

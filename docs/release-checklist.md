@@ -147,13 +147,12 @@ supported languages are the tags in `languages` in
 Translation takes lead time, so
 it starts once the release's UI strings stop changing on `master`.
 
-The desktop and mobile bundles translate through `t()`, `tvar()`, `tdom()`,
-`tplural()` and `prep()` (`wallet/appserver/shared/src/intl.ts`). Those look
+The desktop and mobile bundles translate through `t()`, `tvar()` and
+`tplural()` (`wallet/appserver/shared/src/intl.ts`). Those look
 keys up in the map that `POST /api/locale` returns, and that map holds only
 the keys defined in English (`wallet/appserver/locales/en-US.json`). A key
 used in code but missing from English displays its own text in every
-language, and `translationsreport` does not see it. `prep()` returns an empty
-string instead, so its missing key shows nothing. `tplural()` never looks up
+language, and `translationsreport` does not see it. `tplural()` never looks up
 the key it is given: it appends the count's plural category in the active
 language (`_zero`, `_one`, `_two`, `_few`, `_many` or `_other`) and falls
 back to the `_other` form.
@@ -162,8 +161,10 @@ back to the `_other` form.
       `shared/src` has an English entry. That includes keys reached through
       label maps: theme, sidebar, activity filter and transaction type
       labels. For a `tplural()` key the entries are the suffixed keys:
-      English needs `_one` and `_other`, and each other language the forms
-      its plural rules use.
+      English supplies every form the UI can reach, and always `_other`.
+      Other languages translate the English key set; forms specific to a
+      language, such as Polish `_few`, wait for plural work that is not
+      scheduled.
 - [ ] Every language translates every English key and every core
       notification. `go run ./wallet/cmd/translationsreport` writes
       `worksheets/<lang>.json` with each language's missing entries.

@@ -298,6 +298,34 @@ var baselinePairs = map[string]map[string]string{
 	},
 }
 
+// shortKey matches a short key: lowercase ASCII words joined by
+// underscores. Any other key is a sentence key, whose text is the key itself.
+var shortKey = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)+$`)
+
+// TestEnglishEntryKinds requires every English entry to be a sentence key
+// with "" as its value, meaning the text is the key, or a short key with its
+// text as the value.
+func TestEnglishEntryKinds(t *testing.T) {
+	english, err := Entries(English)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sentences, shorts int
+	for k, v := range english {
+		switch {
+		case shortKey.MatchString(k) && v == "":
+			t.Errorf("short key %q has no text", k)
+		case shortKey.MatchString(k):
+			shorts++
+		case v != "":
+			t.Errorf("sentence key %q has the value %q; a sentence key's value is \"\" and its text is the key", k, v)
+		default:
+			sentences++
+		}
+	}
+	t.Logf("%d sentence keys, %d short keys", sentences, shorts)
+}
+
 func TestOtherLanguages(t *testing.T) {
 	english, err := Entries(English)
 	if err != nil {

@@ -72,6 +72,14 @@ func TestAPILocale(t *testing.T) {
 				t.Fatalf("%q = %q (present %v), wanted %q", k, got, ok, v)
 			}
 		}
+		// A sentence key is served with "", which the client reads as "the
+		// text is the key"; a short key with its text.
+		if got, ok := dict["Send"]; !ok || got != "" {
+			t.Fatalf(`"Send" = %q (present %v), wanted ""`, got, ok)
+		}
+		if got := dict["language_desc"]; got == "" {
+			t.Fatal(`"language_desc" has no text`)
+		}
 	})
 
 	t.Run("sparse language", func(t *testing.T) {
@@ -97,6 +105,10 @@ func TestAPILocale(t *testing.T) {
 		}
 		if dict["Swap"] != "Troca" {
 			t.Fatalf(`"Swap" = %q, wanted the pt-BR text`, dict["Swap"])
+		}
+		// An untranslated sentence key is served as English serves it.
+		if got, ok := dict["Send"]; !ok || got != "" {
+			t.Fatalf(`"Send" = %q (present %v), wanted "" as in English`, got, ok)
 		}
 	})
 
