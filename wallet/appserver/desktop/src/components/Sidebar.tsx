@@ -4,11 +4,13 @@ import app from '@caribou/shared/application'
 import GoldGlyph from '@caribou/shared/components/GoldGlyph'
 import { applySidebarCollapsed, setSidebarCollapsed, storedSidebarCollapsed } from '../layout'
 
-const navButtons: { page: string, icon: string, label: string, glyph?: ReactElement }[] = [
-  { page: 'portfolio', icon: 'ico-portfolio', label: 'Portfolio' },
-  { page: 'gold', icon: 'd-inline-flex', label: 'Gold', glyph: <GoldGlyph className="d-block" /> },
-  { page: 'activity', icon: 'ico-bell', label: 'Activity' },
-  { page: 'networks', icon: 'ico-network', label: 'Networks' }
+// navButtons are the page buttons. Each label is a thunk called at render, so
+// a language switch changes it.
+const navButtons: { page: string, icon: string, label: () => string, glyph?: ReactElement }[] = [
+  { page: 'portfolio', icon: 'ico-portfolio', label: () => t('Portfolio') },
+  { page: 'gold', icon: 'd-inline-flex', label: () => t('Gold'), glyph: <GoldGlyph className="d-block" /> },
+  { page: 'activity', icon: 'ico-bell', label: () => t('Activity') },
+  { page: 'networks', icon: 'ico-network', label: () => t('Networks') }
 ]
 
 // Minimum expanded width. The content measurement takes over whenever the
@@ -121,10 +123,10 @@ export default function Sidebar () {
       {navButtons.map(({ page: btnPage, icon, label, glyph }) => (
         <button key={btnPage} className={sidebarButtonClass(page, btnPage)}
           ref={el => { btns.current[btnPage] = el }}
-          title={collapsed ? t(label) : undefined}
+          title={collapsed ? label() : undefined}
           onClick={() => app.loadPage(btnPage)}>
           <span className={`${icon} me-3`}>{glyph}</span>
-          <span className="sidebar-label">{t(label)}</span>
+          <span className="sidebar-label">{label()}</span>
         </button>
       ))}
       <button className={sidebarButtonClass(page, '')} title={collapsed ? t('New') : undefined}>

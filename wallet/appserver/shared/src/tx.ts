@@ -28,29 +28,6 @@ export const TxType = {
   DeployContract: 18
 } as const
 
-// English labels indexed by TransactionType value.
-const txTypeLabels: string[] = [
-  'Unknown',
-  'Send',
-  'Receive',
-  'Swap',
-  'Redeem',
-  'Refund',
-  'Split',
-  'Approve Token',
-  'Acceleration',
-  'Self Send',
-  'Revoke Token Approval',
-  'Ticket Purchase',
-  'Ticket Vote',
-  'Ticket Revocation',
-  'Send',
-  'Mix',
-  'Bridge Initiation',
-  'Bridge Completion',
-  'Deploy Contract'
-]
-
 // Types whose balance effect is an increase.
 const incomingTypes = new Set<number>([
   TxType.Receive,
@@ -80,8 +57,31 @@ const outgoingTypes = new Set<number>([
 ])
 
 // txTypeLabel returns the translated display label for a transaction type.
+// Each label is a literal t() call, so the coverage test sees its key.
+// SwapOrSend shows as a send; a type this table does not know shows as
+// Unknown.
 export function txTypeLabel (txType: number): string {
-  return t(txTypeLabels[txType] ?? txTypeLabels[TxType.Unknown])
+  switch (txType) {
+    case TxType.Send: return t('Send')
+    case TxType.Receive: return t('Receive')
+    case TxType.Swap: return t('Swap')
+    case TxType.Redeem: return t('Redeem')
+    case TxType.Refund: return t('Refund')
+    case TxType.Split: return t('Split')
+    case TxType.ApproveToken: return t('Approve Token')
+    case TxType.Acceleration: return t('Acceleration')
+    case TxType.SelfSend: return t('Self Send')
+    case TxType.RevokeTokenApproval: return t('Revoke Token Approval')
+    case TxType.TicketPurchase: return t('Ticket Purchase')
+    case TxType.TicketVote: return t('Ticket Vote')
+    case TxType.TicketRevocation: return t('Ticket Revocation')
+    case TxType.SwapOrSend: return t('Send')
+    case TxType.Mix: return t('Mix')
+    case TxType.InitiateBridge: return t('Bridge Initiation')
+    case TxType.CompleteBridge: return t('Bridge Completion')
+    case TxType.DeployContract: return t('Deploy Contract')
+    default: return t('Unknown')
+  }
 }
 
 // txIsIncoming reports whether the transaction increases the wallet balance.
