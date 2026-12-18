@@ -189,24 +189,28 @@ so a new `t()` call fails the test suite until its entry exists, and an entry
 left behind by a removed call fails it too.
 
 1. **Choose the key.**
-   - A **sentence key** is the English text itself, at most 60 Unicode code
+   - A **sentence key** is the English text itself, at most 40 Unicode code
      points (characters, not bytes). Its value in `en-US.json` is `""`.
    - A **short key** is lowercase ASCII words joined by underscores, matching
      `^[a-z][a-z0-9]*(_[a-z0-9]+)+$`. Its value is the English text and is
-     never empty. Text over 60 code points needs one; shorter text may use
+     never empty. Text over 40 code points needs one; shorter text may use
      one. English text that itself matches the pattern (a snake_case term)
      also needs a separate short key, because as a key it would read as a
      short key.
    - Short keys are named `<area>_<subject>[_<role>]`. The area is the screen
      or module (`swap`, `trade` for the gold buy and sell flows, `recover`,
      `receive`, `receiver`, `send`, `seed`, `trustline`, `balance_warning`,
-     `bridge_custody`, `about_gold`). The role, when there is one, follows the
-     existing keys: `_desc` for text under a control, `_warning`, `_tip`,
-     `_note`, `_hint`, `_intro`, `_disclosure`. `gold_` is reserved for the
+     `bridge_custody`, `about_gold`, `activate`, `lock`, `restore_wallet`,
+     `tx` for the transaction row and detail, `welcome` for the first step of
+     mobile's setup), or `fee` for text shared by the send, swap and gold
+     trade forms. The role, when there is one, follows the existing keys:
+     `_desc` for text under a control, `_warning`, `_tip`, `_note`, `_hint`,
+     `_intro`, `_disclosure`, `_label`, `_status`, `_confirm` for the text
+     of a confirmation, a question or a checkbox. `gold_` is reserved for the
      gold strings `emittableSlugs` in `shared/src/goldTestUtils.ts` lists,
      which `shared/src/gold.test.ts` compares with the English `gold_`
-     entries; a new `gold_` key goes on that list. Other gold flow strings
-     use `trade_` and `about_gold_`.
+     entries; a new `gold_` key goes on that list. Other gold flow strings use
+     `trade_` and `about_gold_`.
    - When a short key's English text changes, the key keeps its name if the
      meaning is the same and takes a new name if the meaning changes, so a
      stale translation falls back to English instead of showing the old
@@ -225,12 +229,14 @@ left behind by a removed call fails it too.
      `"Activate {{ name }}": ""`. Placeholders are written `{{ name }}`, one
      space on each side, and the names passed must be exactly the text's
      placeholders.
-   - `tplural('slug', n, args)` shows the form for the count's plural
-     category in the active language (`slug_one`, `slug_other`, and `_zero`,
-     `_two`, `_few` or `_many` where a language has them), falling back to
-     `slug_other`. The coverage test counts a call as asking for `slug_one`
-     and `slug_other`, each a short key with text. The names passed must equal
-     the union of the placeholders across the forms, and a form may use fewer:
+   - `tplural('slug', n, args)` shows `slug_` followed by the count's plural
+     category in the active language, falling back to `slug_other`. The
+     server sends a language only the keys English has, and English has only
+     `_one` and `_other` forms, so a category English lacks (`_zero`, `_two`,
+     `_few` or `_many`) always shows `slug_other` today. The coverage test
+     counts a call as asking for `slug_one` and `slug_other`, each a short key
+     with text. The names passed must equal the union of the placeholders
+     across the forms, and a form may use fewer:
      `gold_trade_minutes_one` is `about a minute` and
      `gold_trade_minutes_other` is `about {{ n }} minutes`.
 3. **Add the entry** to `wallet/appserver/locales/en-US.json`. The file is
@@ -247,7 +253,7 @@ left behind by a removed call fails it too.
    placeholders against the arguments.
    `go test ./wallet/appserver/locales` checks the entries:
    - each key is a sentence key with `""` or a short key with text, and a
-     sentence key is at most 60 code points;
+     sentence key is at most 40 code points;
    - every placeholder is written `{{ name }}`;
    - English text is not written in capitals: a text with no lowercase letter
      and two or more capitals fails unless `allCaps` in `locales_test.go`

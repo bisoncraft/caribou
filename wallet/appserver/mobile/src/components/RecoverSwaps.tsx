@@ -56,7 +56,7 @@ export default function RecoverSwapsSheet ({ onClose }: { onClose: () => void })
           <li>{t('recover_disclosure')}</li>
           <li>{t('recover_privacy_note')}</li>
           <li>{t('recover_tor_note')}</li>
-          <li>{t('The service is rate-limited, so this can take a while.')}</li>
+          <li>{t('recover_rate_limit_note')}</li>
         </ul>
       </div>
     </Sheet>

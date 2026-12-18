@@ -64,7 +64,7 @@ export default function TxRow ({ item, onSwapHover, swapHighlight }: TxRowProps)
             <button
               type="button"
               className="swap-leg-badge ico-swap fs10 ms-2 p-0 has-tip"
-              aria-label={t('Part of a cross-chain swap — click for details')}
+              aria-label={t('tx_swap_leg_label')}
               onClick={openSwap}
             />
           )}

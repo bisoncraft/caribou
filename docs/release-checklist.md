@@ -168,9 +168,11 @@ back to the `_other` form.
 - [ ] Every language translates every English key and every core
       notification. `go run ./wallet/cmd/translationsreport` writes
       `worksheets/<lang>.json` with each language's missing entries.
-      Changing an English string without changing its key needs a `Version`
-      bump on the `EnUS` entry, which marks the existing translations as
-      missing. Once the `translation` fields are filled in,
+      Changing the English text of a core notification needs a `Version`
+      bump on its `subject` or `template` in `originLocale`
+      (`wallet/core/locale_ntfn.go`): a translation with a lower `Version`
+      is then reported as missing, and the entry `-format` prints for it
+      carries the new `Version`. Once the `translation` fields are filled in,
       `go run ./wallet/cmd/translationsreport -format worksheets/<lang>.json`
       checks every row and prints the entries:
   - `js` entries, printed as JSON members with a comma between each, go in
@@ -181,7 +183,11 @@ back to the `_other` form.
     `wallet/appserver/locales/locales_test.go` holds every translated pair
     as a literal and fails until that literal and its pair count are
     updated with the new entries.
-  - `notifications` entries go in `wallet/core/locale_ntfn.go`.
+  - `notifications` entries go in `wallet/core/locale_ntfn.go`. An entry
+    printed as a topic and field name followed by an `intl.Translation`
+    value, such as `TopicSendError template` after a `Version` bump, is not
+    Go to paste: the value replaces that `subject` or `template` field
+    inside the topic's existing entry in the language's map.
 
 ## 2. Fork the release branch
 

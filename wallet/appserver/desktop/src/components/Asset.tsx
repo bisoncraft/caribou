@@ -279,7 +279,7 @@ export default function Asset ({ ticker }: AssetParams) {
             </button>
             <button
               type="button" className="round-btn p-0 border-0 icon-40 flex-center has-tip ms-2"
-              aria-label={swapAvailable ? t('Swap') : tvar('No swap route is available for {{ ticker }}.', { ticker: ta.ticker })}
+              aria-label={swapAvailable ? t('Swap') : tvar('swap_no_route', { ticker: ta.ticker })}
               disabled={!swapAvailable}
               onClick={() => app.setForm({ form: 'swap', data: {} })}
             >

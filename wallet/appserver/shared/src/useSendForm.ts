@@ -129,7 +129,7 @@ export function useSendForm ({ ticker, onSent }: UseSendFormOptions) {
     if (rr.err) { setAddrReason(rr.err); return }
     const tip = app.wallet(variant.assetID)?.syncStatus?.blocks ?? 0
     setAddrReason(rr.receivers && addressExpired(rr.receivers, tip, Date.now() / 1000)
-      ? t('This address has expired. Ask the recipient for a new one.')
+      ? t('send_address_expired')
       : t('This wallet cannot pay this address.'))
   }, [variant])
 
@@ -167,7 +167,7 @@ export function useSendForm ({ ticker, onSent }: UseSendFormOptions) {
       // there isn't enough gas — say so plainly. Natives surface the raw error.
       const feeTicker = (variant.token ? app.unitInfo(networkID(variant)) : variant.ui).conventional.unit
       setFeeErr(variant.token
-        ? tvar('Not enough {{ ticker }} to cover the network fee.', { ticker: feeTicker })
+        ? tvar('fee_insufficient_balance', { ticker: feeTicker })
         : (r.msg || r.errMsg || tvar('send_fee_estimate_failed', { ticker: feeTicker })))
     }, 350)
     return () => clearTimeout(h)
@@ -199,7 +199,7 @@ export function useSendForm ({ ticker, onSent }: UseSendFormOptions) {
     if (v.bal.available <= 0) {
       setNetErr(prev => ({
         ...prev,
-        [v.assetID]: tvar('No {{ ticker }} balance on {{ network }}.', {
+        [v.assetID]: tvar('send_no_balance', {
           ticker: v.ticker,
           network: networkAsset(v)?.name ?? v.ticker
         })

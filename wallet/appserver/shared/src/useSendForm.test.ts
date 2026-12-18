@@ -3,8 +3,8 @@ import { act, renderHook } from '@testing-library/react'
 import { ChangeEvent } from 'react'
 import app from './application'
 import { postJSON } from './http'
-import { englishStrings, loadTestLocale, makeAsset, makeSyncStatus, makeUnitInfo, makeUser, makeWallet, resetApp } from './testUtils'
-import { traitReceiverLister } from './registry'
+import { englishStrings, loadTestLocale, makeAsset, makeSyncStatus, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
+import { SupportedAsset, traitReceiverLister } from './registry'
 import { useSendForm } from './useSendForm'
 
 vi.mock('./http', () => ({ postJSON: vi.fn() }))
@@ -185,5 +185,42 @@ describe('useSendForm address receivers', () => {
     expect(result.current.addrValid).toBe(false)
     expect(result.current.addrReason).toBe('')
     expect(vi.mocked(postJSON).mock.calls.some(([path]) => path === '/api/addressreceivers')).toBe(false)
+  })
+})
+
+// A token's network fee is paid in its network's coin, so a failed estimate
+// for a token says that coin cannot cover the fee alone, not a swap and its
+// fee.
+describe('useSendForm fee estimate', () => {
+  const ethID = 60
+  const usdcID = 60003
+
+  beforeEach(() => {
+    app.user = makeUser([
+      makeAsset(ethID, 'eth', { unitInfo: makeUnitInfo('ETH', 1e9), wallet: makeWallet(ethID) }),
+      makeAsset(usdcID, 'usdc.eth', {
+        unitInfo: makeUnitInfo('USDC', 1e6),
+        wallet: makeWallet(usdcID, { balance: { available: 500e6, immature: 0, locked: 0, stamp: '', other: {} } }),
+        token: { networkID: ethID, name: 'USD Coin', unitInfo: makeUnitInfo('USDC', 1e6), definition: makeWalletDefinition(), contractAddress: '' }
+      } as Partial<SupportedAsset>)
+    ])
+    app.prepareTickerAssets()
+  })
+
+  it('says the network coin cannot cover the fee of a token send', async () => {
+    vi.mocked(postJSON).mockImplementation(async (path: string) => {
+      switch (path) {
+        case '/api/validateaddress': return { ok: true }
+        case '/api/txfee': return { ok: false, msg: 'insufficient funds for gas' }
+      }
+      return { ok: false }
+    })
+    const { result } = renderHook(() => useSendForm({ ticker: 'USDC', onSent: vi.fn() }))
+    expect(result.current.variant?.assetID).toBe(usdcID)
+    act(() => result.current.setAddress('0xrecipient'))
+    await act(async () => { vi.advanceTimersByTime(350) })
+    act(() => result.current.amountChanged(typed('10')))
+    await act(async () => { vi.advanceTimersByTime(350) })
+    expect(result.current.feeErr).toBe('Not enough ETH to cover the network fee.')
   })
 })

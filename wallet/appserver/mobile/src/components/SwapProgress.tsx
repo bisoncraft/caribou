@@ -173,7 +173,7 @@ export default function SwapProgressScreen ({ depositAddress }: { depositAddress
             <div className='callout swap-outcome'>
               {swap.refundReason
                 ? tvar('Deposit refunded: {{ reason }}', { reason: swap.refundReason })
-                : t('The deposit was refunded to the origin wallet.')}
+                : t('swap_deposit_refunded')}
             </div>
           )}
           {swap.state === StateFailed && (

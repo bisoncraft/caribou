@@ -214,7 +214,7 @@ function BiometricRows ({ b }: { b: CaribouBridge }) {
   return (
     <>
       {canGate && (
-        <SettingRow title={t('Lock after')} desc={t('Ask for biometrics or the device passcode on return.')}>
+        <SettingRow title={t('Lock after')} desc={t('lock_after_desc')}>
           <SelectValue value={gateMin} label={t('Lock after')} onChange={g => save(g, evictMin)} options={gateOptions.map(m => ({ value: m, label: gateLabel(m) }))} />
         </SettingRow>
       )}

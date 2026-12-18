@@ -132,7 +132,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
   if (!ta) {
     body = (
       <div className='body'>
-        <AssetList assets={receivable} onPick={pickAsset} empty={t('Activate an asset first to receive funds.')} />
+        <AssetList assets={receivable} onPick={pickAsset} empty={t('receive_no_assets')} />
       </div>
     )
   } else {
@@ -240,7 +240,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
       <div className='scroll'>{body}</div>
       {picker === 'asset' && (
         <PickerSheet title={t('Choose asset')} onClose={() => setPicker(null)}>
-          <AssetList assets={receivable} onPick={pickAsset} empty={t('Activate an asset first to receive funds.')} />
+          <AssetList assets={receivable} onPick={pickAsset} empty={t('receive_no_assets')} />
         </PickerSheet>
       )}
       {picker === 'network' && ta && (

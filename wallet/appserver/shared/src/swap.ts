@@ -82,7 +82,7 @@ export function screeningDisclosure (): string {
 // network fee, by the fee asset's ticker.
 export function gasShortText (feeAssetID: number | null | undefined): string {
   const ticker = feeAssetID == null ? '' : app.user?.assets[feeAssetID]?.unitInfo.conventional.unit ?? ''
-  return tvar('Not enough {{ ticker }} to cover the network fee.', { ticker })
+  return tvar('fee_insufficient_balance', { ticker })
 }
 
 // chainTicker resolves the settlement network's native ticker for an Intents

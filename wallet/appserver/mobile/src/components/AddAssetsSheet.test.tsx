@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import app from '@caribou/shared/application'
 import { postJSON } from '@caribou/shared/http'
 import { SupportedAsset } from '@caribou/shared/registry'
-import { makeAsset, makeUnitInfo, makeUser, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import AddAssetsSheet from './AddAssetsSheet'
 
 vi.mock('@caribou/shared/http', () => ({
@@ -29,6 +29,11 @@ function usdc (id: number, symbol: string, networkID: number): SupportedAsset {
     token: { networkID, name: 'USD Coin', unitInfo: makeUnitInfo('USDC', 1e6), definition: makeWalletDefinition(), contractAddress: '' }
   } as Partial<SupportedAsset>)
 }
+
+// The wording assertions read the shipped English dictionary.
+beforeAll(async () => {
+  await loadTestLocale(englishStrings())
+})
 
 beforeEach(() => {
   resetApp()

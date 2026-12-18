@@ -230,7 +230,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
       return (
         <form className="modal form-width-300" onSubmit={noSubmit}>
           <header><span>{t('Receive')}</span></header>
-          <div className="px-3 pb-3 grey text-center">{t('Activate an asset first to receive funds.')}</div>
+          <div className="px-3 pb-3 grey text-center">{t('receive_no_assets')}</div>
           <div className="flex-stretch-column p-3">
             <button type="button" onClick={close}>{t('Close')}</button>
           </div>

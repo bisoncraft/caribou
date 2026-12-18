@@ -246,7 +246,7 @@ function ConfirmButton ({ f, label, confirm }: { f: Form, label: string, confirm
 function Unavailable ({ title, retry }: { title: string, retry?: () => void }) {
   return (
     <Dialog title={title}>
-      <p className="warncolor fs14 mt-3 mb-0">{t('Gold trading is not available in this wallet right now.')}</p>
+      <p className="warncolor fs14 mt-3 mb-0">{t('trade_unavailable')}</p>
       <div className="d-flex mt-4">
         <button type="button" className={`flex-grow-1${retry ? ' me-2' : ''}`} onClick={close}>{t('Close')}</button>
         {retry && <button type="button" className="feature demi flex-grow-1" onClick={retry}>{t('Retry')}</button>}
@@ -448,7 +448,7 @@ function PayRow ({ o, selected, onPick }: { o: PayOption, selected: boolean, onP
         <span className="d-block demi fs14">{assetName(a)}</span>
         <span className="d-block mono fs12 grey">{tradeAmount(bal, a.assetID, ticker, 'floor', unitInfoFor(a))}</span>
         {o.status === 'short' && <span className="d-block fs12 warncolor">{t('Not enough')}</span>}
-        {o.status === 'gas' && <span className="d-block fs12 warncolor">{tvar('Not enough {{ ticker }} to cover the network fee.', { ticker: o.feeTicker })}</span>}
+        {o.status === 'gas' && <span className="d-block fs12 warncolor">{tvar('fee_insufficient_balance', { ticker: o.feeTicker })}</span>}
       </span>
       {o.usd > 0 && <span className="mono fs14 text-right ms-2">{formatUsd(o.usd, 'floor')}</span>}
     </button>

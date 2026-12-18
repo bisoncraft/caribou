@@ -249,7 +249,7 @@ export default function Swap ({ depositAddress, ticker }: SwapProps) {
           </div>
           {feeBps > 0 && (
             <div className="d-flex justify-content-between py-1">
-              <span className="grey has-tip" aria-label={t('Fee paid to the swap service, included in the quoted output.')}>{t('Service fee')}</span>
+              <span className="grey has-tip" aria-label={t('swap_service_fee_tip')}>{t('Service fee')}</span>
               <span>{slippagePct(feeBps)}</span>
             </div>
           )}
@@ -522,7 +522,7 @@ export default function Swap ({ depositAddress, ticker }: SwapProps) {
             <span className="mono">{depositFeeText || '—'}</span>
           </div>
           <div className="d-flex justify-content-between py-1">
-            <span className="grey has-tip" aria-label={t('Fee paid to the swap service, included in the quoted output.')}>{t('Service fee')}</span>
+            <span className="grey has-tip" aria-label={t('swap_service_fee_tip')}>{t('Service fee')}</span>
             <span>{feeBps > 0 ? slippagePct(feeBps) : '—'}</span>
           </div>
         </div>
@@ -687,7 +687,7 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
         <div className="px-3 pb-2 fs13 grey text-center">
           {swap.refundReason
             ? tvar('Deposit refunded: {{ reason }}', { reason: swap.refundReason })
-            : t('The deposit was refunded to the origin wallet.')}
+            : t('swap_deposit_refunded')}
         </div>
       )}
       {swap.state === StateFailed && (
@@ -713,7 +713,7 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
       <div className="px-3">
         {rateText !== '' && <Row label={t('Rate')}><span className="mono fs13">{rateText}</span></Row>}
         {swap.depositTxID && (
-          <Row label={t('Network fee')} tip={t("The deposit transaction's fee on the origin chain.")}>
+          <Row label={t('Network fee')} tip={t('swap_network_fee_tip')}>
             {depositTx === undefined
               ? <Spinner size={12} />
               : depositTx === null || !feeAsset || depositTx.fees === 0
@@ -729,7 +729,7 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
           </Row>
         )}
         {feeBps > 0 && (
-          <Row label={t('Service fee')} tip={t('Fee paid to the swap service, included in the quoted output.')}>
+          <Row label={t('Service fee')} tip={t('swap_service_fee_tip')}>
             {slippagePct(feeBps)}
           </Row>
         )}
@@ -748,7 +748,7 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
             {deadline.toLocaleString()}
           </Row>
         )}
-        <Row label={t('Receiving address')} tip={t('The destination-wallet address receiving the funds.')}>
+        <Row label={t('Receiving address')} tip={t('swap_receiving_address_tip')}>
           <span className="d-flex align-items-center">
             <span className="mono fs13 has-tip" aria-label={swap.recipient}>{Doc.shortenAddress(swap.recipient)}</span>
             <span
