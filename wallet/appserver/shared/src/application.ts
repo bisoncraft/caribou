@@ -35,8 +35,13 @@ export const bootDeadlineMS = 30_000
 export const bootFailureText = { message: 'Could not load Caribou.', retry: 'Retry' }
 
 // withDeadline settles with p, or rejects once ms have passed. It does not
-// cancel p, so only side-effect-free work may race the deadline; its result is
-// applied by the caller after winning.
+// cancel p; the caller applies p's result only after it wins. Startup races
+// reads alone. changeLocale is the exception: it races the /api/setlocale
+// POST, which a timeout does not stop, so the server's language can still
+// change after the switch has failed, even after a later switch. A POST that
+// succeeds before the dictionary load fails also leaves the server's language
+// changed while the old dictionary stays installed, until a refresh that sees
+// the new language, or another switch, installs a matching dictionary.
 function withDeadline<T> (p: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   const deadline = new Promise<never>((_resolve, reject) => {

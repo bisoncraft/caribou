@@ -2,9 +2,9 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import app from '@caribou/shared/application'
 import { getJSON, postJSON } from '@caribou/shared/http'
-import { IntentsAsset } from '@caribou/shared/intents'
+import { IntentsAsset, IntentsPreview } from '@caribou/shared/intents'
 import { SupportedAsset } from '@caribou/shared/registry'
-import { loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import Swap from './Swap'
 
 vi.mock('@caribou/shared/http', () => ({ getJSON: vi.fn(), postJSON: vi.fn() }))
@@ -23,9 +23,9 @@ function balance (available: number) {
   return { available, immature: 0, locked: 0, stamp: '', other: {} }
 }
 
+// The wording assertions read the shipped English dictionary.
 beforeAll(async () => {
-  // The labels render as their keys, which is the English text.
-  await loadTestLocale({ Swap: 'Swap' })
+  await loadTestLocale(englishStrings())
 })
 
 beforeEach(() => {
@@ -60,5 +60,63 @@ describe('Swap form', () => {
     await act(async () => { fireEvent.change(screen.getAllByPlaceholderText('0.0')[0], { target: { value: '100' } }) })
     const button = screen.getByRole('button', { name: 'Not enough ETH to cover the network fee.' })
     expect(button).toBeDisabled()
+  })
+})
+
+// The bound row's tip: a sale quoted by its input guards the minimum
+// delivered, a purchase quoted by its output the maximum sent.
+const minOutTip = 'The swap is rejected before any funds move if it would deliver less than this.'
+const maxCostTip = 'The swap is rejected before any funds move if it would cost more than this.'
+
+function previewFor (atomsIn: number, atomsOut: number): IntentsPreview {
+  return {
+    atomsIn,
+    atomsOut,
+    minAtomsOut: atomsOut - 1000,
+    minAtomsIn: 0,
+    amountInUSD: '',
+    amountOutUSD: '',
+    timeEstimate: 120,
+    appFees: [],
+    refundFee: '',
+    withdrawFee: ''
+  }
+}
+
+describe('Swap bound row tip', () => {
+  beforeEach(() => {
+    vi.mocked(postJSON).mockImplementation(async (path: string) => {
+      if (path === '/api/feestate') return { ok: true, feeState: { rate: 10, send: 140_000 } }
+      if (path === '/api/intents/preview') return { ok: true, preview: previewFor(1e5, 3e8) }
+      return { ok: false, msg: 'no quote' }
+    })
+  })
+
+  function boundLabel (name: string) {
+    return screen.getByText(name).closest('.has-tip')
+  }
+
+  async function review () {
+    const button = await screen.findByRole('button', { name: 'Review swap' }, { timeout: 3000 })
+    await act(async () => { fireEvent.click(button) })
+    await screen.findByText('Review swap', { selector: 'header span' })
+  }
+
+  it('explains the minimum received on a sale, in the form and the review', async () => {
+    await act(async () => { render(<Swap ticker='BTC' />) })
+    await act(async () => { fireEvent.change(screen.getAllByPlaceholderText('0.0')[0], { target: { value: '0.001' } }) })
+    expect(boundLabel('Minimum received')?.getAttribute('aria-label')).toBe(minOutTip)
+    expect(screen.queryByText('Maximum sent')).toBeNull()
+    await review()
+    expect(boundLabel('Minimum received')?.getAttribute('aria-label')).toBe(minOutTip)
+  })
+
+  it('explains the maximum sent on a purchase, in the form and the review', async () => {
+    await act(async () => { render(<Swap ticker='BTC' />) })
+    await act(async () => { fireEvent.change(screen.getAllByPlaceholderText('0.0')[1], { target: { value: '0.3' } }) })
+    expect(boundLabel('Maximum sent')?.getAttribute('aria-label')).toBe(maxCostTip)
+    expect(screen.queryByText('Minimum received')).toBeNull()
+    await review()
+    expect(boundLabel('Maximum sent')?.getAttribute('aria-label')).toBe(maxCostTip)
   })
 })

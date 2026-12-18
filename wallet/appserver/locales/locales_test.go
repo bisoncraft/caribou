@@ -222,7 +222,7 @@ var renamed = map[string]string{
 }
 
 // baselinePairs are the other languages' entries as converted from the Go
-// maps in M1. Apart from the renames above, every pair must stay exactly as it
+// maps the dictionary files replaced. Apart from the renames above, every pair must stay exactly as it
 // is and no other pair may appear: a subset check alone would pass if a key
 // were deleted from both English and a translation. Adding or changing a
 // translation therefore fails this test until the literal and the pair count
@@ -471,10 +471,10 @@ var distinctTwins = []twinSet{
 }
 
 // twinErrors groups the effective texts of non-gold English entries by twin
-// key and reports each group of more than one text that no distinctTwins
-// entry covers. gold_ entries hold deliberate position variants that
-// gold.test.ts governs. Until every missing English entry is added, a group
-// may hold only part of its allowed set.
+// key and reports each group of more than one text that no allowed set
+// equals, and each allowed set that equals no group. So a group with a text
+// outside its set fails, and so does a set with a text no entry has. gold_
+// entries hold deliberate position variants that gold.test.ts governs.
 func twinErrors(english map[string]string, allowed []twinSet) []string {
 	groups := map[string]map[string]bool{}
 	for k, v := range english {
@@ -492,21 +492,24 @@ func twinErrors(english map[string]string, allowed []twinSet) []string {
 		groups[key][text] = true
 	}
 	var errs []string
+	matched := make([]bool, len(allowed))
 	for _, key := range slices.Sorted(maps.Keys(groups)) {
 		texts := slices.Sorted(maps.Keys(groups[key]))
 		if len(texts) < 2 {
 			continue
 		}
-		covered := slices.ContainsFunc(allowed, func(a twinSet) bool {
-			for _, text := range texts {
-				if !slices.Contains(a.texts, text) {
-					return false
-				}
-			}
-			return true
+		i := slices.IndexFunc(allowed, func(a twinSet) bool {
+			return slices.Equal(slices.Sorted(slices.Values(a.texts)), texts)
 		})
-		if !covered {
+		if i < 0 {
 			errs = append(errs, fmt.Sprintf("%q are one message in different spellings; merge them or list them as distinct", texts))
+			continue
+		}
+		matched[i] = true
+	}
+	for i, a := range allowed {
+		if !matched[i] {
+			errs = append(errs, fmt.Sprintf("distinct twins %q equal no group of English texts; list the group's texts exactly or remove the entry", a.texts))
 		}
 	}
 	return errs
@@ -533,20 +536,28 @@ func TestTwins(t *testing.T) {
 		t.Error(e)
 	}
 
-	// A spelling outside an allowed set fails, as does a twin with no entry.
+	// A group fails unless an allowed set equals it, and an allowed set fails
+	// unless it equals a group.
+	price := []twinSet{{[]string{"Price", "price"}, "caption"}}
+	network := []twinSet{{[]string{"Network", "Network:", "network"}, "label and count noun"}}
 	for _, tc := range []struct {
 		english map[string]string
+		allowed []twinSet
 		want    int
 	}{
-		{map[string]string{"Copied": "", "Copied!": ""}, 1},
-		{map[string]string{"{{ name }} Network": "", "{{name}} Network": ""}, 1},
-		{map[string]string{"Safe to close — the swap continues.": "", "swap_safe": "Safe to close. The swap continues."}, 1},
-		{map[string]string{"Price": "", "price": "", "PRICE": ""}, 1},
-		{map[string]string{"Price": "", "price": ""}, 0},
-		{map[string]string{"Network:": "", "Network": ""}, 0},
-		{map[string]string{"gold_a_one": "a ring", "gold_a_other": "A ring"}, 0},
+		{map[string]string{"Copied": "", "Copied!": ""}, nil, 1},
+		{map[string]string{"{{ name }} Network": "", "{{name}} Network": ""}, nil, 1},
+		{map[string]string{"Safe to close — the swap continues.": "", "swap_safe": "Safe to close. The swap continues."}, nil, 1},
+		{map[string]string{"Price": "", "price": ""}, price, 0},
+		// A spelling outside the set: the group and the set both fail.
+		{map[string]string{"Price": "", "price": "", "PRICE": ""}, price, 2},
+		// A set member with no entry: the group and the set both fail.
+		{map[string]string{"Network:": "", "Network": ""}, network, 2},
+		// A set whose group is gone.
+		{map[string]string{"Price": ""}, price, 1},
+		{map[string]string{"gold_a_one": "a ring", "gold_a_other": "A ring"}, nil, 0},
 	} {
-		if got := twinErrors(tc.english, distinctTwins); len(got) != tc.want {
+		if got := twinErrors(tc.english, tc.allowed); len(got) != tc.want {
 			t.Errorf("twinErrors(%v) = %q, want %d errors", tc.english, got, tc.want)
 		}
 	}
