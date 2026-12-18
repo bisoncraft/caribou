@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural, tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { postJSON } from '@caribou/shared/http'
 import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
@@ -214,7 +214,7 @@ function InactiveRow ({ ta, busy, setBusy, pin }: InactiveRowProps) {
             {running !== null
               ? <><Spinner />{t('Activating')}</>
               : multi
-                ? tvar('Activate on {{ n }} networks', { n: String(pickedIDs.length) })
+                ? tplural('activate_selected_networks', pickedIDs.length, { n: String(pickedIDs.length) })
                 : tvar('Activate {{ name }}', { name: ta.name })}
           </button>
           {err && <div className='row-err pre'>{err}</div>}

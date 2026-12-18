@@ -491,13 +491,10 @@ type twinSet struct {
 var distinctTwins = []twinSet{
 	{[]string{"Available", "Available:"}, "the colon form is an inline label before an amount"},
 	{[]string{"Pending", "pending"}, "the lowercase form is the transaction line's fragment in place of the age"},
-	{[]string{"Word", "word"}, "the lowercase form is a count noun beside \"words\"; the capital is the quiz label before the word number"},
-	{[]string{"Networks", "networks"}, "the lowercase form is a count noun beside \"network\""},
 	{[]string{"Swapping", "Swapping..."}, "the ellipsis form is the busy label of the swap action; the other is a step and status name"},
 	{[]string{"To", "to"}, "the lowercase form is a preposition before an address; the capital is a field label"},
 	{[]string{"Price", "price"}, "the lowercase form is a caption after a figure"},
-	{[]string{"Assets", "assets"}, "the lowercase form is a count noun beside \"asset\""},
-	{[]string{"Network", "Network:", "network"}, "the colon form is an inline label; the lowercase form is a count noun"},
+	{[]string{"Network", "Network:"}, "the colon form is an inline label"},
 }
 
 // twinErrors groups the effective texts of non-gold English entries by twin

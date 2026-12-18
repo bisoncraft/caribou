@@ -152,7 +152,7 @@ export class Application {
     this.fetchBuildInfo()
     const { state, dict } = await withDeadline(stageBoot(), bootDeadlineMS)
     this.applyAppState(state)
-    installLocale(state.lang, dict)
+    installLocale(dict)
     this.lang = state.lang
     return state
   }
@@ -276,7 +276,7 @@ export class Application {
       return
     }
     if (!current()) return
-    installLocale(lang, dict)
+    installLocale(dict)
     this.lang = lang
     this.reRender()
   }
@@ -324,7 +324,7 @@ export class Application {
         if (!r.ok) throw new Error(r.msg || r.errMsg || `language ${lang} rejected`)
         return loadLocale(lang)
       })(), bootDeadlineMS)
-      installLocale(lang, dict)
+      installLocale(dict)
       this.lang = lang
     } finally {
       this.switching = false

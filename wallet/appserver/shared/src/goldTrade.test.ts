@@ -241,6 +241,18 @@ describe('aboutTime', () => {
     expect(aboutTime(60 * 95)).toBe('about 2 hours')
     expect(aboutTime(60 * 60 * 1.2)).toBe('about 72 minutes')
   })
+
+  it('takes the English form by English rules in a language with one plural category', async () => {
+    // Chinese rules call every count "other", which once gave "about 1 minutes".
+    await loadTestLocale(english, 'zh-CN')
+    try {
+      expect(aboutTime(50)).toBe('about a minute')
+      expect(aboutTime(60 * 95)).toBe('about 2 hours')
+      expect(aboutTime(120)).toBe('about 2 minutes')
+    } finally {
+      await loadTestLocale(english)
+    }
+  })
 })
 
 describe('tradeAmount', () => {

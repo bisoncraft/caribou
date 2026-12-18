@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural, tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
 import { networkList, NetworkSummary } from '@caribou/shared/assets'
@@ -9,7 +9,7 @@ import { Icon, Spinner } from './ui'
 import { activateNetwork } from './AddAssetsSheet'
 
 function assetCount (n: NetworkSummary): string {
-  return n.assetCount === 1 ? t('1 asset') : tvar('{{ n }} assets', { n: String(n.assetCount) })
+  return tplural('networks_asset_count', n.assetCount, { n: String(n.assetCount) })
 }
 
 // SyncLine is an active network's status: a green "Synced" dot, or a gold

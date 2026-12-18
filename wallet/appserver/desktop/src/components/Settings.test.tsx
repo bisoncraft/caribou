@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { getJSON, postJSON } from '@caribou/shared/http'
 import app from '@caribou/shared/application'
-import { loadTestLocale, resetApp } from '@caribou/shared/testUtils'
+import { englishStrings, loadTestLocale, resetApp } from '@caribou/shared/testUtils'
 import { resetLocale } from '@caribou/shared/intl'
 import Settings from './Settings'
 
@@ -198,5 +198,31 @@ describe('Settings > AutoLockRow', () => {
     expect(await screen.findByText('save failed')).toBeDefined()
     expect(select.value).toBe('30')
     expect(app.appSettings.autoLockMinutes).toBe(30)
+  })
+})
+
+describe('Settings > AutoLockRow wording', () => {
+  // The wording assertions read the shipped English dictionary.
+  beforeAll(async () => {
+    await loadTestLocale(englishStrings())
+  })
+
+  afterAll(() => {
+    resetLocale()
+  })
+
+  // optionTexts lists the auto-lock choices as shown.
+  const optionTexts = () => Array.from((screen.getByLabelText('Auto-lock') as HTMLSelectElement).options).map(o => o.textContent)
+
+  // A time set through the API joins the preset list, so 1 and 2 minutes can
+  // show; 0 is Never.
+  it('words a time of 1 minute and of 2 minutes', () => {
+    app.appSettings.autoLockMinutes = 1
+    render(<Settings />)
+    expect(optionTexts()).toEqual(['Never', '15 minutes', '30 minutes', '60 minutes', '1 minute'])
+    cleanup()
+    app.appSettings.autoLockMinutes = 2
+    render(<Settings />)
+    expect(optionTexts()).toEqual(['Never', '15 minutes', '30 minutes', '60 minutes', '2 minutes'])
   })
 })

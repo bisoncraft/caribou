@@ -1,6 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { postJSON } from '@caribou/shared/http'
+import { resetLocale } from '@caribou/shared/intl'
+import { englishStrings, loadTestLocale } from '@caribou/shared/testUtils'
 import InitWizard from './InitWizard'
 
 vi.mock('@caribou/shared/http', () => ({ postJSON: vi.fn() }))
@@ -39,5 +41,28 @@ describe('InitWizard', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /written down my seed/i }))
     expect(setInited).toHaveBeenCalledOnce()
+  })
+})
+
+describe('InitWizard seed entry', () => {
+  // The wording assertions read the shipped English dictionary.
+  beforeAll(async () => {
+    await loadTestLocale(englishStrings())
+  })
+
+  afterAll(() => {
+    resetLocale()
+  })
+
+  // At 0 the count is in the page but transparent, holding the line's height.
+  it('counts the words typed', () => {
+    const { container } = render(<InitWizard setInited={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Yes' }))
+    const seed = container.querySelector('textarea')!
+    expect(screen.getByText('0 words').className).toContain('o-0')
+    fireEvent.change(seed, { target: { value: 'abandon' } })
+    expect(screen.getByText('1 word')).toBeDefined()
+    fireEvent.change(seed, { target: { value: 'abandon ability' } })
+    expect(screen.getByText('2 words').className).not.toContain('o-0')
   })
 })

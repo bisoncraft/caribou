@@ -38,3 +38,17 @@ describe('InitWizard seed backup', () => {
     expect(check.getAttribute('aria-checked')).toBe('false')
   })
 })
+
+describe('InitWizard seed entry', () => {
+  // No count shows until a word is typed.
+  it('counts the words typed', () => {
+    render(<InitWizard setInited={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Restore from seed' }))
+    const seed = screen.getByLabelText('Recovery seed')
+    expect(screen.queryByText(/^0 words?$/)).toBeNull()
+    fireEvent.change(seed, { target: { value: 'abandon' } })
+    expect(screen.getByText('1 word')).toBeDefined()
+    fireEvent.change(seed, { target: { value: 'abandon ability' } })
+    expect(screen.getByText('2 words')).toBeDefined()
+  })
+})

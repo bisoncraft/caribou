@@ -1,5 +1,5 @@
 import { useState, useEffect, FormEvent, ReactNode } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural, tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { getJSON, postJSON } from '@caribou/shared/http'
 import { passwordTooShort, passwordMinLengthArgs } from '@caribou/shared/password'
@@ -129,7 +129,7 @@ function gateLabel (m: number): string {
 }
 function evictLabel (m: number): string {
   if (m === 0) return t('Never')
-  if (m % 60 === 0) return m === 60 ? t('1 hour') : tvar('{{ n }} hours', { n: String(m / 60) })
+  if (m % 60 === 0) return tplural('lock_keys_hours', m / 60, { n: String(m / 60) })
   return tvar('{{ n }} min', { n: String(m) })
 }
 

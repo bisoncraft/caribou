@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural } from '@caribou/shared/intl'
 import { postJSON } from '@caribou/shared/http'
 import { Sheet, Spinner } from './ui'
 
@@ -30,7 +30,7 @@ export default function RecoverSwapsSheet ({ onClose }: { onClose: () => void })
       <Sheet title={t('Recover swaps')} onClose={onClose} foot={<button type='button' className='btn' onClick={onClose}>{t('Close')}</button>}>
         <p className='center fs15 pt8'>
           {found > 0
-            ? tvar('Recovered {{ n }} swap record(s).', { n: String(found) })
+            ? tplural('recover_swaps_found', found, { n: String(found) })
             : t('No additional swap records were found.')}
         </p>
       </Sheet>
