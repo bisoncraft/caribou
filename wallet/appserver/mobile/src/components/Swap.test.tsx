@@ -4,7 +4,7 @@ import app from '@caribou/shared/application'
 import { getJSON, postJSON } from '@caribou/shared/http'
 import { IntentsAsset } from '@caribou/shared/intents'
 import { SupportedAsset } from '@caribou/shared/registry'
-import { loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import { fakeNav, WithNav } from '../navTestUtils'
 import Swap from './Swap'
 
@@ -24,9 +24,9 @@ function balance (available: number) {
   return { available, immature: 0, locked: 0, stamp: '', other: {} }
 }
 
+// The wording assertions read the shipped English dictionary.
 beforeAll(async () => {
-  // The labels render as their keys, which is the English text.
-  await loadTestLocale({ Swap: 'Swap' })
+  await loadTestLocale(englishStrings())
 })
 
 beforeEach(() => {
@@ -61,5 +61,29 @@ describe('mobile Swap form', () => {
     await act(async () => { fireEvent.change(screen.getByLabelText('Amount to sell'), { target: { value: '100' } }) })
     const button = screen.getByRole('button', { name: 'Not enough ETH to cover the network fee.' })
     expect(button).toBeDisabled()
+  })
+})
+
+// The bound row's tip: a sale quoted by its input guards the minimum
+// delivered, a purchase quoted by its output the maximum sent.
+describe('mobile Swap bound row tip', () => {
+  async function openTip (label: string) {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: label })) })
+  }
+
+  it('explains the minimum received on a sale', async () => {
+    await act(async () => { render(<WithNav nav={fakeNav(vi.fn)}><Swap ticker='BTC' /></WithNav>) })
+    await act(async () => { fireEvent.change(screen.getByLabelText('Amount to sell'), { target: { value: '0.001' } }) })
+    expect(screen.queryByRole('button', { name: 'Maximum sent' })).toBeNull()
+    await openTip('Minimum received')
+    expect(screen.getByText('The swap is rejected before any funds move if it would deliver less than this.')).toBeDefined()
+  })
+
+  it('explains the maximum sent on a purchase', async () => {
+    await act(async () => { render(<WithNav nav={fakeNav(vi.fn)}><Swap ticker='BTC' /></WithNav>) })
+    await act(async () => { fireEvent.change(screen.getByLabelText('Amount to buy'), { target: { value: '0.3' } }) })
+    expect(screen.queryByRole('button', { name: 'Minimum received' })).toBeNull()
+    await openTip('Maximum sent')
+    expect(screen.getByText('The swap is rejected before any funds move if it would cost more than this.')).toBeDefined()
   })
 })

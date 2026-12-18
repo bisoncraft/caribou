@@ -181,25 +181,98 @@ Strings live in **two** places:
    the text is the key itself, as for a key written as the English sentence;
    `t()` returns the key for an empty value.
 
-To add a new string:
+### Adding a string
 
-1. Add the entry to `wallet/appserver/locales/en-US.json` (and ideally to the
-   other languages). The files are kept in a canonical form (sorted keys,
-   two-space indent); `go test ./wallet/appserver/locales -update` rewrites
-   a file in that form.
-2. Use `t('your-slug')` from `@caribou/shared/intl` (`shared/src/intl.ts`) in
-   the component.
-3. Rebuild the SPA; the new key flows out through `/api/locale`.
+Every key either UI asks for has an entry in `en-US.json`, and every entry is
+asked for by at least one UI. `shared/src/intlCoverage.test.ts` checks both,
+so a new `t()` call fails the test suite until its entry exists, and an entry
+left behind by a removed call fails it too.
 
-`tvar('slug', { name: 'Brian' })` replaces `{{ name }}` in the text.
+1. **Choose the key.**
+   - A **sentence key** is the English text itself, at most 60 Unicode code
+     points (characters, not bytes). Its value in `en-US.json` is `""`.
+   - A **short key** is lowercase ASCII words joined by underscores, matching
+     `^[a-z][a-z0-9]*(_[a-z0-9]+)+$`. Its value is the English text and is
+     never empty. Text over 60 code points needs one; shorter text may use
+     one. English text that itself matches the pattern (a snake_case term)
+     also needs a separate short key, because as a key it would read as a
+     short key.
+   - Short keys are named `<area>_<subject>[_<role>]`. The area is the screen
+     or module (`swap`, `trade` for the gold buy and sell flows, `recover`,
+     `receive`, `receiver`, `send`, `seed`, `trustline`, `balance_warning`,
+     `bridge_custody`, `about_gold`). The role, when there is one, follows the
+     existing keys: `_desc` for text under a control, `_warning`, `_tip`,
+     `_note`, `_hint`, `_intro`, `_disclosure`. `gold_` is reserved for the
+     gold strings `emittableSlugs` in `shared/src/goldTestUtils.ts` lists,
+     which `shared/src/gold.test.ts` compares with the English `gold_`
+     entries; a new `gold_` key goes on that list. Other gold flow strings
+     use `trade_` and `about_gold_`.
+   - When a short key's English text changes, the key keeps its name if the
+     meaning is the same and takes a new name if the meaning changes, so a
+     stale translation falls back to English instead of showing the old
+     meaning.
+2. **Call the helper with a literal key.** Import `t`, `tvar` or `tplural`
+   from `@caribou/shared/intl` in desktop and mobile, and from `./intl` inside
+   `shared/src`, where the alias does not resolve. The key is a string
+   literal, or a conditional whose arms are literals; the coverage test finds
+   keys this way and fails on any other first argument, and on a helper
+   assigned or passed as a value. Apart from the helpers' own forwarding
+   calls inside `intl.ts`, the one exception is the gold template families in
+   `shared/src/gold.ts` that `goldFamilies` in `shared/src/goldTestUtils.ts`
+   registers, matched by their exact template.
+   - `tvar('Activate {{ name }}', { name: 'Bitcoin' })` shows
+     `Activate Bitcoin`. The key is a sentence key, so its entry is
+     `"Activate {{ name }}": ""`. Placeholders are written `{{ name }}`, one
+     space on each side, and the names passed must be exactly the text's
+     placeholders.
+   - `tplural('slug', n, args)` shows the form for the count's plural
+     category in the active language (`slug_one`, `slug_other`, and `_zero`,
+     `_two`, `_few` or `_many` where a language has them), falling back to
+     `slug_other`. The coverage test counts a call as asking for `slug_one`
+     and `slug_other`, each a short key with text. The names passed must equal
+     the union of the placeholders across the forms, and a form may use fewer:
+     `gold_trade_minutes_one` is `about a minute` and
+     `gold_trade_minutes_other` is `about {{ n }} minutes`.
+3. **Add the entry** to `wallet/appserver/locales/en-US.json`. The file is
+   kept in canonical form (keys sorted, two-space indent);
+   `go test ./wallet/appserver/locales -update` rewrites it in that form.
+   Another language's file holds only the keys it translates, each with a
+   non-empty value using the same placeholder names as the English text. A new
+   or changed translation also fails `TestOtherLanguages` in
+   `wallet/appserver/locales/locales_test.go` until the `baselinePairs`
+   literal and the pair count in that test are updated with it, so a
+   translation dropped by mistake cannot pass unnoticed.
+4. **Run the tests.** `npx vitest run shared/src/intlCoverage.test.ts` (from
+   `wallet/appserver`) checks the keys against the calls and the
+   placeholders against the arguments.
+   `go test ./wallet/appserver/locales` checks the entries:
+   - each key is a sentence key with `""` or a short key with text, and a
+     sentence key is at most 60 code points;
+   - every placeholder is written `{{ name }}`;
+   - English text is not written in capitals: a text with no lowercase letter
+     and two or more capitals fails unless `allCaps` in `locales_test.go`
+     lists it. Capitals for emphasis come from CSS
+     (`text-transform: uppercase`), which translations then follow;
+   - two entries outside `gold_` whose texts differ only by case, by the
+     separators `—`, `:`, `·`, `(` and `)`, by the marks `.`, `!`, `?`, `,`
+     and `…`, or by spacing (inside placeholders too) are one message and fail
+     as twins, unless `distinctTwins` in `locales_test.go` lists exactly that
+     group of texts with the reason they differ. Other punctuation, such as an
+     ASCII hyphen, keeps texts apart.
 
-Missing translations are logged to console; enable
-`window.recordMissingTranslations(true)` and call
-`window.dumpMissingTranslations()` to extract a list for a translator
-worksheet.
+The server answers `/api/locale` with every English key, overlaid with the
+language's own entries, so a key a language has not translated shows English.
+With `window.recordMissingTranslations(true)` set in the browser console, each
+key absent even from that merged dictionary, which means a key with no English
+entry, is logged once, and `window.dumpMissingTranslations()` downloads those
+keys as a JSON array. The keys each language has yet to translate come from
+`go run ./wallet/cmd/translationsreport`, run from the repository root: it
+writes one worksheet per language into `worksheets/`, and `-format` checks a
+filled worksheet and prints its entries. A rerun overwrites the worksheets of
+the same names, so filled worksheets belong elsewhere first.
 
 The dictionaries are embedded, so `caribou` must be rebuilt and restarted after
-adding an entry under `wallet/appserver/locales` before the entry is returned
+an entry under `wallet/appserver/locales` changes before the entry is returned
 via `/api/locale`.
 
 ## Styling
