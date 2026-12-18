@@ -227,6 +227,7 @@ android_tools() {
 # ---------------------------------------------------------------------------
 # stage_build runs without credentials: see the top of this file.
 stage_build() {
+	need_go
 	local out=/work/android-unsigned
 	android_tools
 	export GRADLE_USER_HOME=/gradle

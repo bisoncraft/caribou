@@ -1,0 +1,147 @@
+name: Vulnerability check
+# Scans the Go code for known vulnerabilities in the dependencies and in the
+# Go release that release/Dockerfile pins. A new advisory can appear without
+# any change here, so it runs daily on master, and on pull requests only when
+# they change what is scanned against, so an advisory does not fail
+# unrelated ones. A failed run on master opens an issue.
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - go.mod
+      - go.sum
+      - release/Dockerfile
+      - .github/workflows/govulncheck.yml
+permissions:
+  contents: read
+jobs:
+  govulncheck:
+    name: govulncheck
+    # Forks do not need the daily run.
+    if: github.event_name != 'schedule' || github.repository == 'bisoncraft/caribou'
+    runs-on: ubuntu-latest
+    outputs:
+      report: ${{ steps.scan.outputs.report }}
+    env:
+      GOVULNCHECK_VERSION: v1.11.0
+      # Scan with the pinned Go, never a downloaded newer one.
+      GOTOOLCHAIN: local
+    steps:
+      # The desktop app's cgo packages have to type-check.
+      - uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 #v1.6.0
+        with:
+          packages: libgtk-3-dev libwebkit2gtk-4.1-dev
+          version: 1.0
+
+      - name: Check out source
+        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 #v6.0.0
+
+      - name: Read the release Go version
+        id: go
+        run: |
+          version="$(sed -n 's/^ARG GO_VERSION=//p' release/Dockerfile)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c #v6.1.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+
+      - name: Install govulncheck
+        run: go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+
+      # Fails only on a vulnerability the code can reach. What is reachable
+      # depends on the files a build selects, so each platform release builds
+      # target is scanned with its tags. The linux scans include Monero and
+      # Zcash, which need cgo but not the libraries. The others run with cgo
+      # off and so leave those two out, and the phone scans cover the bound
+      # package. Each vulnerability found is listed once in the report
+      # output, without its call traces.
+      - name: Scan
+        id: scan
+        run: |
+          mkdir -p wallet/appserver/desktop/dist
+          touch wallet/appserver/desktop/dist/placeholder
+          status=0
+          scan() {
+            echo "== $*"
+            env "$@" > scan.txt || status=1
+            cat scan.txt
+            cat scan.txt >> scans.txt
+          }
+          scan govulncheck -tags xmr,zec ./...
+          scan govulncheck -tags systray,xmr,zec ./...
+          scan govulncheck -tags mobile,xmr,zec ./...
+          scan CGO_ENABLED=0 GOOS=windows GOARCH=amd64 govulncheck -tags systray ./...
+          scan CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 govulncheck ./...
+          scan CGO_ENABLED=0 GOOS=android GOARCH=arm64 govulncheck -tags mobile ./wallet/mobile
+          scan CGO_ENABLED=0 GOOS=ios GOARCH=arm64 govulncheck -tags mobile ./wallet/mobile
+          awk '
+            /^Vulnerability #/ { show = !seen[$3]++; if (show) print $3; next }
+            /Example traces found:/ || /^$/ { if (show) print ""; show = 0 }
+            show' scans.txt | cat -s > report.txt
+          {
+            echo 'report<<END_OF_REPORT'
+            head -c 50000 report.txt
+            echo
+            echo 'END_OF_REPORT'
+          } >> "$GITHUB_OUTPUT"
+          exit $status
+
+  # A failed daily run is otherwise easy to miss: it shows on no pull request,
+  # and GitHub emails one person about it. A separate job, so that the one
+  # running code from the repository and its dependencies has no write access.
+  report:
+    name: Open an issue
+    needs: govulncheck
+    if: >-
+      failure() && (github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'))
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      # One issue stays open at a time. A later run comments on it only for
+      # a vulnerability it does not mention yet.
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPORT: ${{ needs.govulncheck.outputs.report }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title='Vulnerability check failed'
+          ids="$(grep -oE '^GO-[0-9]+-[0-9]+$' <<< "$REPORT" || true)"
+          if [ -n "$ids" ]; then
+            {
+              echo 'govulncheck found known vulnerabilities that the code can reach:'
+              echo
+              echo '```text'
+              echo "$REPORT"
+              echo '```'
+              echo
+              echo 'To fix one in the standard library, raise `GO_VERSION` and `GO_SHA256` in `release/Dockerfile`. For a module, raise its version in `go.mod`.'
+            } > body.md
+          else
+            echo 'The scan did not complete, so new vulnerabilities would go unnoticed.' > body.md
+          fi
+          printf '\nFull output: %s\n' "$RUN_URL" >> body.md
+
+          issue="$(gh issue list --state open --author app/github-actions --limit 200 \
+            --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")"
+          if [ -z "$issue" ]; then
+            gh issue create --title "$title" --body-file body.md
+            exit
+          fi
+          gh issue view "$issue" --json body,comments --jq '.body, .comments[].body' > known.txt
+          for id in $ids; do
+            if ! grep -qwF "$id" known.txt; then
+              gh issue comment "$issue" --body-file body.md
+              exit
+            fi
+          done
+          echo "Issue $issue already covers this."

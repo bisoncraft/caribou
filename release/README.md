@@ -307,7 +307,8 @@ release.
 the builder image: compiling the Swift shell and its asset catalog, signing
 for the App Store and uploading need Xcode. It exports the tag like the other
 scripts, checks Xcode and XcodeGen against the versions pinned at its top and
-Go, Node and Rust against the ones pinned in `release/Dockerfile`, verifies
+Go, Node and Rust against the ones pinned in `release/Dockerfile` (Go may be
+a later patch release than the pin, never an earlier one), verifies
 the two iOS XMR libraries against `SHA256SUMS`, and then runs
 `wallet/ios/bind.sh`, which also builds zeclib for the device and the two
 simulator architectures (Rust targets `aarch64-apple-ios`,

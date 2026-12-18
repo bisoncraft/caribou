@@ -132,6 +132,13 @@ UTXO assets:
 
   Never move or remove an entry.
 
+### Go toolchain and dependencies
+
+- [ ] `GO_VERSION` and `GO_SHA256` in `release/Dockerfile` name the newest
+      patch release of their Go minor version.
+- [ ] The Vulnerability check workflow passes on `master`. It scans with that
+      Go version and the build tags releases use.
+
 ### Documentation
 
 - [ ] README: roadmap reflects what shipped and what is next; build
@@ -247,8 +254,9 @@ Repeat for every tag, release candidates included, on `release-vX.Y`.
       them. Every platform is needed, including `linux-arm64`, which only the
       command-line archives use.
 - [ ] Builder image: the scripts build the Docker image only when it is
-      missing or `--build-image` is passed. They do not notice a change to
-      `release/Dockerfile`, so pass `--build-image` on the first build after
+      missing or `--build-image` is passed. They stop when the image's Go
+      is not the `GO_VERSION` in `release/Dockerfile`, but notice no other
+      change to that file, so pass `--build-image` on the first build after
       one.
 - [ ] Release signing key: `release.sh` signs `SHA256SUMS` with
       `GPG_KEY_ID` from `release/.env/env.sh`, or with the default secret
@@ -281,9 +289,11 @@ Repeat for every tag, release candidates included, on `release-vX.Y`.
       next free one. A rerun with `--skip-android` leaves the APK out of
       `dist/` and `SHA256SUMS`.
 - [ ] iOS, on a Mac with the pinned Xcode and XcodeGen
-      (`release/package-ios.sh` names them), signed into Xcode with an Apple
-      ID that holds the Admin or Account Holder role on the team. The two
-      iOS XMR libraries come from `wallet/asset/xmr/fetch-libs.sh`. Zcash
+      (`release/package-ios.sh` names them) and Go at the `GO_VERSION` in
+      `release/Dockerfile` or a later patch release of it, signed into
+      Xcode with an Apple ID that holds the Admin or Account Holder role on
+      the team. The two iOS XMR libraries come from
+      `wallet/asset/xmr/fetch-libs.sh`. Zcash
       needs Rust at the version `release/Dockerfile` pins (`RUST_VERSION`)
       with the targets `aarch64-apple-ios`, `aarch64-apple-ios-sim` and
       `x86_64-apple-ios`.

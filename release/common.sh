@@ -512,6 +512,17 @@ need_rust() {
 		die "the builder image has no Rust toolchain: rebuild it with --build-image"
 }
 
+# need_go: inside the container, stop when the image's Go is not the version
+# release/Dockerfile pins. An image built before the pin changed is otherwise
+# reused, and the release ships the old standard library.
+need_go() {
+	local want have
+	want="$(sed -n 's/^ARG GO_VERSION=//p' "${RELEASE_DIR}/Dockerfile")"
+	have="$(go env GOVERSION)"; have="${have#go}"
+	[[ -n "$want" && "$have" == "$want" ]] ||
+		die "the builder image has Go ${have}, the release is pinned to ${want}: rebuild it with --build-image"
+}
+
 # zeclib_stages <goos/goarch>...: on the host, compile zeclib's static
 # library for each target into out/<version>/zeclib/<goos>-<goarch>/, where
 # install_zeclib takes it from. Nothing with --no-zec.

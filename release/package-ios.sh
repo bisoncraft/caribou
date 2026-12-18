@@ -197,11 +197,18 @@ have="$(xcodegen --version | awk '{ print $NF }')"
 [[ "$have" == "$IOS_XCODEGEN_VERSION" ]] || mismatch "XcodeGen is ${have:-unknown}, the release is pinned to ${IOS_XCODEGEN_VERSION}"
 # Go and Node follow the versions the builder image pins, so that the Go core
 # and the web bundle in the iOS app come from the same compilers as the other
-# platforms'. Patch releases may differ; the minor version may not.
+# platforms'. The minor version may not differ. Go may be a later patch
+# release than the pin, which only adds fixes, but not an earlier one, which
+# would ship the standard library the pin moved away from. Node's patch
+# release may differ.
 pin() { sed -n "s/^ARG $1=//p" "${RELEASE_DIR}/Dockerfile"; }
 want="$(pin GO_VERSION)"
-have="$(go env GOVERSION)"; have="${have#go}"
-[[ "${have%.*}" == "${want%.*}" ]] || mismatch "Go is ${have}, the release is pinned to ${want}"
+# A toolchain built with an experiment on reports it after the version
+# (go1.26.12-X:nodwarf5).
+have="$(go env GOVERSION)"; have="${have#go}"; have="${have%%-*}"
+if [[ "${have%.*}" != "${want%.*}" || ! "${have##*.}" =~ ^[0-9]+$ ]] || ((${have##*.} < ${want##*.})); then
+	mismatch "Go is ${have}, the release is pinned to ${want} or a later ${want%.*} patch release"
+fi
 want="$(pin NODE_VERSION)"
 have="$(node --version)"; have="${have#v}"
 [[ "${have%%.*}" == "${want%%.*}" ]] || mismatch "Node is ${have}, the release is pinned to ${want}"

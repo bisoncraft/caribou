@@ -40,6 +40,7 @@ USAGE
 electron_arch() { case "$1" in amd64) echo x64 ;; *) echo "$1" ;; esac; }
 
 stage_build() {
+	need_go
 	local want_zip="${1:-}"
 	local out=/work/darwin
 	rm -rf "$out"
