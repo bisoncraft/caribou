@@ -32,7 +32,7 @@ export default function TrustlineGate ({ variant, state }: TrustlineGateProps) {
           {t('Establishing trust line...')}
         </div>
         <div className="grey fs13">
-          {tvar('Your {{ token }} address will appear once the network confirms the trust line.', { token: g.token })}
+          {tvar('trustline_address_pending', { token: g.token })}
         </div>
       </div>
     )
@@ -41,14 +41,14 @@ export default function TrustlineGate ({ variant, state }: TrustlineGateProps) {
   return (
     <div className="px-3 pb-3">
       <div className="fs13 pb-2">
-        {tvar('Receiving {{ token }} on {{ network }} requires a trust line. Establishing one keeps {{ reserve }} {{ ticker }} of your balance reserved for as long as you can hold {{ token }}, plus a small network fee. The reserve is released if you later remove the trust line.',
+        {tvar('trustline_reserve_desc',
           { token: g.token, network: g.netName, reserve: g.reserve, ticker: g.netTicker })}
       </div>
       {g.shortfall
         ? (
           <>
             <div className="fs13 pb-2 gold">
-              {tvar('Your {{ network }} wallet needs at least {{ amount }} more {{ ticker }} before it can hold {{ token }}.',
+              {tvar('trustline_reserve_short',
                 { network: g.netName, amount: g.shortfall, ticker: g.netTicker, token: g.token })}
             </div>
             <div className="flex-stretch-column">

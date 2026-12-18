@@ -12,9 +12,9 @@ export const balanceWarningTransparentUnrecorded = 'transparentUnrecorded'
 export function balanceWarningText (w: BalanceWarning, ticker: string): string {
   switch (w.code) {
     case balanceWarningTransparentStale:
-      return tvar('Your {{ ticker }} balance may be out of date. The server is not answering for your transparent addresses, so a recent payment to one may not show yet.', { ticker })
+      return tvar('balance_warning_stale', { ticker })
     case balanceWarningTransparentUnrecorded:
-      return tvar('Some {{ ticker }} sent to your transparent address is missing from your balance. It will show once the server provides it.', { ticker })
+      return tvar('balance_warning_missing', { ticker })
     default:
       return tvar('Your {{ ticker }} balance may be missing some funds.', { ticker })
   }

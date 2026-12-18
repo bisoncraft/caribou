@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import app from './application'
 import { SupportedAsset } from './registry'
-import { goldEnglishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
 import { IntentsAsset, IntentsSwap } from './intents'
 import { cannotPayFee } from './swap'
 import { leafView, rungName, weightUnit } from './gold'
@@ -13,7 +13,7 @@ import { newRung } from './goldSeries'
 import State from './state'
 import { act, renderHook } from '@testing-library/react'
 
-const english = goldEnglishStrings()
+const english = englishStrings()
 
 const ethID = 60
 const usdcID = 60003

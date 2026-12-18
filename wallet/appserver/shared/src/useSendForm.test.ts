@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, renderHook } from '@testing-library/react'
 import { ChangeEvent } from 'react'
 import app from './application'
 import { postJSON } from './http'
-import { makeAsset, makeSyncStatus, makeUnitInfo, makeUser, makeWallet, resetApp } from './testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeSyncStatus, makeUnitInfo, makeUser, makeWallet, resetApp } from './testUtils'
 import { traitReceiverLister } from './registry'
 import { useSendForm } from './useSendForm'
 
@@ -12,6 +12,11 @@ vi.mock('./http', () => ({ postJSON: vi.fn() }))
 function typed (v: string) {
   return { target: { value: v } } as ChangeEvent<HTMLInputElement>
 }
+
+// The wording assertions read the shipped English dictionary.
+beforeAll(async () => {
+  await loadTestLocale(englishStrings())
+})
 
 beforeEach(() => {
   vi.useFakeTimers()

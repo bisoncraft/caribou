@@ -77,7 +77,7 @@ function LanguageRow () {
     <div className='srow'>
       <div className='grow'>
         <div className='st'>{t('Language')}</div>
-        <div className='sd'>{t('Applies across the app, including the unlock screen.')}</div>
+        <div className='sd'>{t('language_desc')}</div>
       </div>
       <SelectValue value={lang} label={t('Language')} onChange={change} disabled={switching} options={langs.map(l => ({ value: l, label: languageName(l) }))} />
     </div>
@@ -219,11 +219,11 @@ function BiometricRows ({ b }: { b: CaribouBridge }) {
         </SettingRow>
       )}
       {(available || enrolled) && (
-        <SettingRow title={t('Unlock with biometrics')} desc={t('Release keys with your fingerprint or face instead of typing your password.')}>
+        <SettingRow title={t('Unlock with biometrics')} desc={t('biometric_unlock_desc')}>
           <Toggle on={enrolled} onChange={toggleBio} label={t('Unlock with biometrics')} />
         </SettingRow>
       )}
-      <SettingRow title={t('Evict keys after')} desc={t('Clears keys from memory. Unlocking then needs biometrics or your password.')}>
+      <SettingRow title={t('Evict keys after')} desc={t('lock_keys_desc')}>
         <SelectValue value={evictMin} label={t('Evict keys after')} onChange={onEvictChange} options={EVICT_OPTIONS.map(m => ({ value: m, label: evictLabel(m) }))} />
       </SettingRow>
     </>
@@ -265,7 +265,7 @@ function SendPasswordRow () {
     <>
       <SettingRow
         title={t('Require password to send')}
-        desc={err ? <span className='err'>{err}</span> : t('Every send and swap will require your password.')}
+        desc={err ? <span className='err'>{err}</span> : t('send_requires_password_desc')}
       >
         <Toggle on={on} onChange={toggle} disabled={saving} label={t('Require password to send')} />
       </SettingRow>
@@ -417,7 +417,7 @@ function SeedSheet ({ onClose }: { onClose: () => void }) {
     >
       <div className='callout caution strong'>
         <Icon name='key' />
-        <span>{t('Anyone with these words controls this wallet\'s funds, on any device. Never photograph them or type them into another app.')}</span>
+        <span>{t('export_seed_warning')}</span>
       </div>
       {seed
         ? (

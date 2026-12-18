@@ -4,12 +4,12 @@ import app from '@caribou/shared/application'
 import State from '@caribou/shared/state'
 import { postJSON } from '@caribou/shared/http'
 import { SupportedAsset } from '@caribou/shared/registry'
-import { goldEnglishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import { fakeNav, WithNav } from '../navTestUtils'
 import Gold from './Gold'
 import { GoldCard } from './Portfolio'
 
-const english = goldEnglishStrings()
+const english = englishStrings()
 
 vi.mock('@caribou/shared/http', () => ({
   postJSON: vi.fn(async () => ({ ok: true, txs: [], moreAvailable: false })),

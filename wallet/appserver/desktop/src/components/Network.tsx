@@ -142,7 +142,7 @@ function RestoreSection ({ assetID, ticker }: { assetID: number, ticker: string 
       <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('Restore in another wallet')}</div>
       <div className="d-flex align-items-center py-2">
         <div className="flex-grow-1 fs13 grey me-3">
-          {tvar('Shows the recovery phrase of this {{ ticker }} wallet and how to open it in other wallet software. Anyone who sees the phrase can take your {{ ticker }}.', { ticker })}
+          {tvar('restore_wallet_desc', { ticker })}
         </div>
         <button type="button" onClick={toggle}>
           {open ? (info ? t('Hide') : t('Cancel')) : t('Show')}

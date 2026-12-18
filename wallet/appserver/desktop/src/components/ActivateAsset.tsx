@@ -334,7 +334,7 @@ function MultiNetActivate ({ ticker, close, done, labels }: { ticker: string, cl
           ? labels.note
           : rows.length === 1
             ? tvar('{{ name }} is a token on the {{ network }} network.', { name: ta.name, network: rows[0].networkName })
-            : tvar('{{ name }} is available on multiple networks. Which networks would you like to activate?', { name: ta.name })}
+            : tvar('activate_choose_networks', { name: ta.name })}
       </div>
       <div className="pb-2">
         {rows.map(row => {

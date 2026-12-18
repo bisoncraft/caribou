@@ -168,7 +168,7 @@ export function useSendForm ({ ticker, onSent }: UseSendFormOptions) {
       const feeTicker = (variant.token ? app.unitInfo(networkID(variant)) : variant.ui).conventional.unit
       setFeeErr(variant.token
         ? tvar('Not enough {{ ticker }} to cover the network fee.', { ticker: feeTicker })
-        : (r.msg || r.errMsg || tvar('Could not estimate the network fee. You may need {{ ticker }} for gas.', { ticker: feeTicker })))
+        : (r.msg || r.errMsg || tvar('send_fee_estimate_failed', { ticker: feeTicker })))
     }, 350)
     return () => clearTimeout(h)
   }, [address, value, subtract, addrValid, variant, estimateNonce])

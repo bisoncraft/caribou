@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import app from './application'
 import Doc from './doc'
-import { loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
 import { resetLocale } from './intl'
 import { IntentsAsset, IntentsSwap, StateKnownDepositTx, StateProcessing, StateSuccess } from './intents'
 import { SupportedAsset, WalletTransaction } from './registry'
@@ -43,6 +43,10 @@ function makeSwap (overrides: Partial<IntentsSwap> = {}): IntentsSwap {
     ...overrides
   }
 }
+
+beforeAll(async () => {
+  await loadTestLocale(englishStrings())
+})
 
 beforeEach(() => {
   resetApp()
@@ -139,12 +143,13 @@ describe('formatting helpers', () => {
   })
 
   it('translates the bridge custody text when called', async () => {
-    await loadTestLocale({ 'bridge custody by a distributed MPC signing network (Omni)': 'custódia Omni', 'bridge custody by a third-party bridge operator': 'custódia de terceiros' }, 'pt-BR')
+    await loadTestLocale({ bridge_custody_omni: 'custódia Omni', bridge_custody_default: 'custódia de terceiros' }, 'pt-BR')
     try {
       expect(bridgeTrust('btc')).toBe('custódia Omni')
       expect(bridgeTrust('XYZ')).toBe('custódia de terceiros')
     } finally {
       resetLocale()
+      await loadTestLocale(englishStrings())
     }
   })
 

@@ -182,18 +182,18 @@ export default function SwapProgressScreen ({ depositAddress }: { depositAddress
                 {swap.refundReason
                   ? tvar('The swap did not complete: {{ reason }}.', { reason: swap.refundReason })
                   : t('The swap did not complete.')}{' '}
-                {t('If funds left the origin wallet and no refund arrives, contact support with the deposit address below.')}
+                {t('swap_contact_support')}
               </span>
             </div>
           )}
           {swap.state === StateExpired && (
-            <div className='callout swap-outcome'>{t('The quote expired before the deposit was sent. No funds moved.')}</div>
+            <div className='callout swap-outcome'>{t('swap_quote_expired')}</div>
           )}
           {/* The engine marks the record DEPOSIT_FAILED on its next poll, but
               the fetched deposit tx can prove the rejection first. */}
           {(swap.state === StateDepositFailed || depositRejected) && (
             <div className='err-box swap-outcome'>
-              {t('The deposit transaction was rejected on-chain. The deposited funds never left the wallet, though the network fee was spent.')}
+              {t('swap_deposit_rejected')}
             </div>
           )}
 
