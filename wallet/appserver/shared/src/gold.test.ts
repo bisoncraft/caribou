@@ -1,6 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest'
-import { goldEnglishStrings } from './testUtils'
-import { loadLocale } from './intl'
+import { goldEnglishStrings, loadTestLocale } from './testUtils'
 import {
   GRAMS_PER_TROY_OUNCE,
   SOLID_SWITCH_GRAMS,
@@ -58,12 +57,8 @@ import {
 
 const english = goldEnglishStrings()
 
-vi.mock('./http', () => ({
-  postJSON: vi.fn(async () => english)
-}))
-
 beforeAll(async () => {
-  await loadLocale('en-US', 'gold-test', true)
+  await loadTestLocale(english)
 })
 
 const OZ = GRAMS_PER_TROY_OUNCE
@@ -443,14 +438,14 @@ describe('observation windows', () => {
 
   it('keeps the number for a count Portuguese puts in the plural category one', async () => {
     // pt-BR selects 'one' for 1.5, which is not a count of one.
-    await loadLocale('pt-BR', 'gold-test', true)
+    await loadTestLocale(english, 'pt-BR')
     try {
       const oscars = observations(1.5 * 3850, 'leaf').find(o => o.id === 'oscar')!
       expect(observationLine(oscars, 'metric')).toMatchObject({ num: '1.5', label: 'times the weight of an Oscar' })
       const oscar = observations(3900, 'leaf').find(o => o.id === 'oscar')!
       expect(observationLine(oscar, 'metric')).toMatchObject({ num: '', label: 'The weight of an Oscar statuette' })
     } finally {
-      await loadLocale('en-US', 'gold-test', true)
+      await loadTestLocale(english)
     }
   })
 

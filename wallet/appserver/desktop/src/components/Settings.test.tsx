@@ -132,7 +132,10 @@ describe('Settings > PasswordRow', () => {
 
   it('collapses the form and reports success on a completed change', async () => {
     vi.mocked(postJSON).mockResolvedValue({ ok: true })
-    vi.mocked(getJSON).mockResolvedValue({ ok: true, user: null, inited: true, lang: app.lang, langs: [] })
+    // The refresh after the change answers with the installed language, so
+    // no dictionary load starts.
+    app.lang = 'en-US'
+    vi.mocked(getJSON).mockResolvedValue({ ok: true, user: null, inited: true, lang: 'en-US', langs: ['en-US'] })
     render(<Settings />)
 
     fireEvent.click(screen.getByRole('button', { name: 'Change' }))

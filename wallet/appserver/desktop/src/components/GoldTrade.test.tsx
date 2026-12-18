@@ -2,12 +2,11 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import app from '@caribou/shared/application'
 import State from '@caribou/shared/state'
-import { loadLocale } from '@caribou/shared/intl'
 import { getJSON, postJSON } from '@caribou/shared/http'
 import { ApprovalStatus, CoreNote, SupportedAsset, TrustlineState } from '@caribou/shared/registry'
 import { IntentsAsset, IntentsPreview, IntentsSwap } from '@caribou/shared/intents'
 import { buyAtoms, formatUsd, goldContent } from '@caribou/shared/gold'
-import { goldEnglishStrings, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { goldEnglishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import { BuyGold, SellGold, openBuyGold } from './GoldTrade'
 import { modalBusy } from './modalBusy'
 
@@ -174,8 +173,7 @@ function listCatalog () {
 }
 
 beforeAll(async () => {
-  vi.mocked(postJSON).mockImplementation(async () => english)
-  await loadLocale('en-US', 'gold-trade-view-test', true)
+  await loadTestLocale(english)
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
 })
 

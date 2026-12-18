@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { loadLocale, pluralCategory, tplural } from './intl'
-import { goldEnglishStrings } from './testUtils'
+import t, { installLocale, loadLocale, pluralCategory, resetLocale, tplural } from './intl'
+import type * as IntlModule from './intl'
+import { goldEnglishStrings, loadTestLocale } from './testUtils'
 
 const strings: Record<string, string> = {
   apple_one: '{{ n }} apple',
@@ -8,17 +9,106 @@ const strings: Record<string, string> = {
   pear_other: '{{ n }} pears'
 }
 
-vi.mock('./http', () => ({
-  postJSON: vi.fn(async () => strings)
-}))
+// answer is a window.fetch stand-in that answers every request with status and
+// the raw body text, recording each request.
+function answer (status: number, body: string) {
+  const calls: { addr: string, init: RequestInit }[] = []
+  window.fetch = vi.fn(async (addr: any, init: any) => {
+    calls.push({ addr, init })
+    return new Response(body, { status, headers: { 'Content-Type': 'application/json' } })
+  }) as any
+  return calls
+}
 
-describe('tplural', () => {
-  afterEach(() => {
-    vi.restoreAllMocks()
+const realFetch = window.fetch
+
+afterEach(() => {
+  window.fetch = realFetch
+  resetLocale()
+  vi.restoreAllMocks()
+})
+
+describe('loadLocale', () => {
+  it('posts the language as JSON and returns the answer as sent', async () => {
+    const calls = answer(200, JSON.stringify({ Send: 'Senden' }))
+    expect(await loadLocale('de-DE')).toEqual({ Send: 'Senden' })
+    expect(calls).toHaveLength(1)
+    expect(calls[0].addr).toBe('/api/locale')
+    expect(calls[0].init.method).toBe('POST')
+    expect(calls[0].init.body).toBe('"de-DE"')
+    expect(new Headers(calls[0].init.headers).get('content-type')).toBe('application/json')
   })
 
+  it('rejects every answer that is not a usable dictionary', async () => {
+    const bad: [number, string][] = [
+      [500, 'internal error'],
+      [404, '{"Send": "Senden"}'],
+      [200, 'not json'],
+      [200, JSON.stringify({ ok: false, msg: 'no locale for language "xx"' })],
+      [200, '{}'],
+      [200, '[]'],
+      [200, '["Send"]'],
+      [200, 'null'],
+      [200, '"Send"'],
+      [200, JSON.stringify({ Send: 'Senden', Swap: null })],
+      [200, JSON.stringify({ Send: 'Senden', Swap: { T: 'Swap' } })]
+    ]
+    for (const [status, body] of bad) {
+      answer(status, body)
+      await expect(loadLocale('de-DE'), `${status} ${body}`).rejects.toThrow()
+    }
+  })
+
+  it('rejects when the request itself fails', async () => {
+    window.fetch = vi.fn(async () => { throw new TypeError('network error') }) as any
+    await expect(loadLocale('de-DE')).rejects.toThrow('network error')
+  })
+
+  it('leaves the installed dictionary in place when a load fails, and installs a later good one', async () => {
+    await loadTestLocale({ Send: 'Envoyer' }, 'fr-FR')
+    answer(200, JSON.stringify({ ok: false, msg: 'down' }))
+    await expect(loadLocale('de-DE')).rejects.toThrow()
+    expect(t('Send')).toBe('Envoyer')
+    expect(pluralCategory(0)).toBe('one') // French plural rules still apply
+
+    answer(200, JSON.stringify({ Send: 'Senden' }))
+    installLocale('de-DE', await loadLocale('de-DE'))
+    expect(t('Send')).toBe('Senden')
+    expect(pluralCategory(0)).toBe('other')
+  })
+})
+
+describe('t', () => {
+  it('reads only the dictionary, never an inherited member', async () => {
+    await loadTestLocale({ Send: 'Send' })
+    expect(t('constructor')).toBe('constructor')
+    expect(t('toString')).toBe('toString')
+    expect(t('__proto__')).toBe('__proto__')
+  })
+})
+
+describe('locale storage', () => {
+  it('removes the dictionary copies earlier builds stored', async () => {
+    window.localStorage.setItem('localeLK', JSON.stringify({ terms_intro: 'old text' }))
+    window.localStorage.setItem('localeSpecsLK', JSON.stringify({ lang: 'en-US', commitHash: '' }))
+    vi.resetModules()
+    await vi.importActual<typeof IntlModule>('./intl')
+    expect(window.localStorage.getItem('localeLK')).toBeNull()
+    expect(window.localStorage.getItem('localeSpecsLK')).toBeNull()
+  })
+
+  it('loads when storage throws', async () => {
+    vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => { throw new Error('denied') })
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied') })
+    vi.resetModules()
+    const intl = await vi.importActual<typeof IntlModule>('./intl')
+    expect(intl.default('Send')).toBe('Send')
+  })
+})
+
+describe('tplural', () => {
   it('selects the English form by count and decimals shown', async () => {
-    await loadLocale('en-US', 'intl-test', true)
+    await loadTestLocale(strings, 'en-US')
     expect(tplural('apple', 1, { n: '1' })).toBe('1 apple')
     expect(tplural('apple', 2, { n: '2' })).toBe('2 apples')
     expect(tplural('apple', 0, { n: '0' })).toBe('0 apples')
@@ -27,7 +117,7 @@ describe('tplural', () => {
   })
 
   it('falls back to the other form when the locale\'s form is missing, without recording a miss', async () => {
-    await loadLocale('pl-PL', 'intl-test', true)
+    await loadTestLocale(strings, 'pl-PL')
     expect(pluralCategory(2)).toBe('few')
     expect(pluralCategory(5)).toBe('many')
     expect(pluralCategory(2.5, 1)).toBe('other')
@@ -40,7 +130,7 @@ describe('tplural', () => {
   })
 
   it('applies Arabic plural rules', async () => {
-    await loadLocale('ar', 'intl-test', true)
+    await loadTestLocale(strings, 'ar')
     expect(pluralCategory(0)).toBe('zero')
     expect(pluralCategory(2)).toBe('two')
     expect(tplural('apple', 2, { n: '2' })).toBe('2 apples')

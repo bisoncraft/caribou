@@ -6,6 +6,7 @@ import { readFileSync } from 'fs'
 import { resolve } from 'path'
 import type { SupportedAsset, User, UnitInfo, WalletState, SyncStatus, WalletDefinition } from './registry'
 import app from './application'
+import { installLocale, loadLocale } from './intl'
 
 export function makeUnitInfo (unit: string, conversionFactor = 1e8): UnitInfo {
   return {
@@ -89,6 +90,20 @@ export function makeUser (assets: SupportedAsset[], fiatRates: Record<number, nu
   const tickerRates: Record<string, number> = {}
   for (const [group, { sum, n }] of Object.entries(sums)) tickerRates[group] = sum / n
   return { inited: true, seedgentime: 0, assets: assetMap, fiatRates, tickerRates, net: 0 }
+}
+
+// loadTestLocale installs dict as the dictionary for lang through the real
+// loadLocale and installLocale, answering their one /api/locale request from
+// a stubbed window.fetch. It leaves app.lang alone. resetApp does not clear the
+// dictionary, so a suite can install it once in beforeAll.
+export async function loadTestLocale (dict: Record<string, string>, lang = 'en-US') {
+  const realFetch = window.fetch
+  window.fetch = async () => new Response(JSON.stringify(dict), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  try {
+    installLocale(lang, await loadLocale(lang))
+  } finally {
+    window.fetch = realFetch
+  }
 }
 
 // resetApp restores the shared Application singleton to a clean baseline.

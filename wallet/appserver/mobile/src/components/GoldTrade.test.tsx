@@ -3,12 +3,11 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { ReactElement } from 'react'
 import app from '@caribou/shared/application'
 import State from '@caribou/shared/state'
-import { loadLocale } from '@caribou/shared/intl'
 import { getJSON, postJSON } from '@caribou/shared/http'
 import { CoreNote, SupportedAsset } from '@caribou/shared/registry'
 import { IntentsAsset, IntentsPreview, IntentsSwap } from '@caribou/shared/intents'
 import { buyAtoms, goldContent } from '@caribou/shared/gold'
-import { goldEnglishStrings, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { goldEnglishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import { fakeNav, WithNav } from '../navTestUtils'
 import { BuyGold, SellGold } from './GoldTrade'
 
@@ -155,8 +154,7 @@ async function toBuyCheck () {
 }
 
 beforeAll(async () => {
-  vi.mocked(postJSON).mockImplementation(async () => english)
-  await loadLocale('en-US', 'gold-trade-mobile-test', true)
+  await loadTestLocale(english)
   Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => 360 })
 })
 

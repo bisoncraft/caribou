@@ -1,11 +1,10 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import app from '@caribou/shared/application'
-import { loadLocale } from '@caribou/shared/intl'
 import { getJSON, postJSON } from '@caribou/shared/http'
 import { IntentsAsset } from '@caribou/shared/intents'
 import { SupportedAsset } from '@caribou/shared/registry'
-import { makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import Swap from './Swap'
 
 vi.mock('@caribou/shared/http', () => ({ getJSON: vi.fn(), postJSON: vi.fn() }))
@@ -25,8 +24,8 @@ function balance (available: number) {
 }
 
 beforeAll(async () => {
-  vi.mocked(postJSON).mockImplementation(async () => ({}))
-  await loadLocale('en-US', 'swap-test', true)
+  // The labels render as their keys, which is the English text.
+  await loadTestLocale({ Swap: 'Swap' })
 })
 
 beforeEach(() => {

@@ -1,17 +1,12 @@
-import { beforeAll, describe, expect, it, vi } from 'vitest'
-import { goldEnglishStrings } from './testUtils'
-import { loadLocale } from './intl'
+import { beforeAll, describe, expect, it } from 'vitest'
+import { goldEnglishStrings, loadTestLocale } from './testUtils'
 import { Form, SALE_PARTS, catalogGate, holdLine, salePartLabel, statusLine } from './goldSeries'
 import { GoldHolding, weightUnit } from './gold'
 import { GoldToken } from './goldTrade'
 import { IntentsAsset } from './intents'
 
-vi.mock('./http', () => ({
-  postJSON: vi.fn(async () => goldEnglishStrings())
-}))
-
 beforeAll(async () => {
-  await loadLocale('en-US', 'gold-series-test', true)
+  await loadTestLocale(goldEnglishStrings())
 })
 
 const form = (formStatus: Form['formStatus']) => ({ formStatus }) as unknown as Form
