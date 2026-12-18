@@ -26,7 +26,7 @@ export default function PasswordInput ({ onChange, placeholder, value, disabled,
         id={id}
         type={showPW ? 'text' : 'password'}
         onChange={onChange}
-        placeholder={placeholder || t('password')}
+        placeholder={placeholder || t('Password')}
         value={value}
         disabled={disabled}
         autoFocus={autoFocus}

@@ -167,7 +167,7 @@ function PasswordForm ({ seed, restoring, onRegistered, goBack }: PasswordFormPr
           adornment={matches ? <span className='ib pos fs16' aria-hidden='true'><Icon name='check' /></span> : undefined}
         />
         {matches && <div className='field-ok'>{t('Passwords match')}</div>}
-        {mismatch && <div className='field-err'>{t('Passwords do not match')}</div>}
+        {mismatch && <div className='field-err'>{t('Passwords do not match.')}</div>}
         {err && <div className='err-box mt12' aria-live='polite'>{err}</div>}
         <button className='btn mt-auto' type='submit' disabled={!canSubmit}>
           {submitting ? t('Creating wallet...') : t('Continue')}

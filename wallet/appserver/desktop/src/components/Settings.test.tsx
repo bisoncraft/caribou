@@ -28,7 +28,7 @@ describe('Settings > SeedRow', () => {
     // open, the row button reads Cancel, so the reveal-seed name uniquely
     // matches the form's submit button.
     fireEvent.click(screen.getByRole('button', { name: /reveal seed/i }))
-    fireEvent.change(screen.getByPlaceholderText('password'), { target: { value: 'hunter2' } })
+    fireEvent.change(screen.getByPlaceholderText('Password'), { target: { value: 'hunter2' } })
     const form = screen.getByRole('button', { name: /reveal seed/i }).closest('form')!
     fireEvent.submit(form)
     fireEvent.submit(form)
@@ -113,7 +113,7 @@ describe('Settings > SendPasswordRow', () => {
     expect(toggle.checked).toBe(true)
 
     const enter = (pw: string) => {
-      const input = screen.getByPlaceholderText('current password')
+      const input = screen.getByPlaceholderText('Current password')
       fireEvent.change(input, { target: { value: pw } })
       fireEvent.submit(input.closest('form')!)
     }
@@ -122,11 +122,13 @@ describe('Settings > SendPasswordRow', () => {
     expect(toggle.checked).toBe(true)
     expect(app.appSettings.sendRequiresPassword).toBe(true)
 
+    // The password field renders until the change is accepted.
+    expect(screen.getByPlaceholderText('Current password')).toBeTruthy()
     enter('hunter22')
     await waitFor(() => expect(toggle.checked).toBe(false))
     expect(postJSON).toHaveBeenLastCalledWith('/api/setsendrequirespassword', { require: false, pass: 'hunter22' })
     expect(app.appSettings.sendRequiresPassword).toBe(false)
-    expect(screen.queryByPlaceholderText('current password')).toBeNull()
+    expect(screen.queryByPlaceholderText('Current password')).toBeNull()
   })
 })
 
@@ -135,9 +137,9 @@ describe('Settings > PasswordRow', () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByRole('button', { name: 'Change' }))
-    fireEvent.change(screen.getByPlaceholderText('current password'), { target: { value: 'hunter2' } })
-    fireEvent.change(screen.getByPlaceholderText('new password'), { target: { value: 'hunter33' } })
-    fireEvent.change(screen.getByPlaceholderText('new password again'), { target: { value: 'hunter44' } })
+    fireEvent.change(screen.getByPlaceholderText('Current password'), { target: { value: 'hunter2' } })
+    fireEvent.change(screen.getByPlaceholderText('New password'), { target: { value: 'hunter33' } })
+    fireEvent.change(screen.getByPlaceholderText('New password again'), { target: { value: 'hunter44' } })
     fireEvent.submit(screen.getByRole('button', { name: /change password/i }).closest('form')!)
 
     expect(await screen.findByText('Passwords do not match.')).toBeDefined()
@@ -153,23 +155,25 @@ describe('Settings > PasswordRow', () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByRole('button', { name: 'Change' }))
-    fireEvent.change(screen.getByPlaceholderText('current password'), { target: { value: 'hunter2' } })
-    fireEvent.change(screen.getByPlaceholderText('new password'), { target: { value: 'hunter33' } })
-    fireEvent.change(screen.getByPlaceholderText('new password again'), { target: { value: 'hunter33' } })
+    fireEvent.change(screen.getByPlaceholderText('Current password'), { target: { value: 'hunter2' } })
+    fireEvent.change(screen.getByPlaceholderText('New password'), { target: { value: 'hunter33' } })
+    fireEvent.change(screen.getByPlaceholderText('New password again'), { target: { value: 'hunter33' } })
+    // The form renders until the change completes.
+    expect(screen.getByPlaceholderText('Current password')).toBeTruthy()
     fireEvent.submit(screen.getByRole('button', { name: /change password/i }).closest('form')!)
 
     expect(await screen.findByText('Password changed.')).toBeDefined()
     expect(postJSON).toHaveBeenCalledWith('/api/changeapppass', { appPW: 'hunter2', newAppPW: 'hunter33' })
-    expect(screen.queryByPlaceholderText('current password')).toBeNull()
+    expect(screen.queryByPlaceholderText('Current password')).toBeNull()
   })
 
   it('refuses a new password shorter than eight characters', () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByRole('button', { name: 'Change' }))
-    fireEvent.change(screen.getByPlaceholderText('current password'), { target: { value: 'hunter2' } })
-    fireEvent.change(screen.getByPlaceholderText('new password'), { target: { value: 'short12' } })
-    fireEvent.change(screen.getByPlaceholderText('new password again'), { target: { value: 'short12' } })
+    fireEvent.change(screen.getByPlaceholderText('Current password'), { target: { value: 'hunter2' } })
+    fireEvent.change(screen.getByPlaceholderText('New password'), { target: { value: 'short12' } })
+    fireEvent.change(screen.getByPlaceholderText('New password again'), { target: { value: 'short12' } })
 
     expect(screen.getByText('password_min_length')).toBeDefined()
     const button = screen.getByRole('button', { name: /change password/i }) as HTMLButtonElement

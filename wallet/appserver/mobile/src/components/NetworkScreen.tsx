@@ -144,7 +144,7 @@ export default function NetworkScreen ({ assetID }: { assetID: number }) {
 
   return (
     <div className='frame'>
-      <NavHeader title={tvar('{{name}} Network', { name: n.name })} onBack={nav.back} />
+      <NavHeader title={tvar('{{ name }} Network', { name: n.name })} onBack={nav.back} />
       <div className='scroll'>
         <div className='body'>
           <button type='button' className='net-hero' onClick={() => openAsset(assetID)}>
