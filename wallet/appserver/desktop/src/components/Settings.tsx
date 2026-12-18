@@ -1,5 +1,5 @@
 import { useState, FormEvent, ReactNode } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural, tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import PasswordInput from './PasswordInput'
 import Spinner from './Spinner'
@@ -10,7 +10,9 @@ import { passwordTooShort, passwordMinLengthArgs } from '@caribou/shared/passwor
 import { useFlash } from '@caribou/shared/hooks'
 import { Theme, themes, storedTheme, setTheme } from '@caribou/shared/theme'
 
-const themeLabels: Record<Theme, string> = { warm: 'Warm', cool: 'Cool', light: 'Light' }
+// themeLabels name the themes. Each is a thunk called at render, so a
+// language switch changes it.
+const themeLabels: Record<Theme, () => string> = { warm: () => t('Warm'), cool: () => t('Cool'), light: () => t('Light') }
 
 /*
  * SettingsRow is one row of a settings card: a title and grey description on
@@ -96,7 +98,7 @@ function SendPasswordRow () {
           <PasswordInput
             value={pw}
             onChange={e => setPW(e.target.value)}
-            placeholder={t('current password')}
+            placeholder={t('Current password')}
             disabled={saving}
             autoFocus
           />
@@ -150,7 +152,7 @@ function ThemeRow () {
               <span className="theme-swatch-dot fill-accent me-1" />
               <span className="theme-swatch-dot fill-gold" />
             </span>
-            <span className="fs13">{t(themeLabels[th])}</span>
+            <span className="fs13">{themeLabels[th]()}</span>
           </button>
         ))}
       </div>
@@ -203,7 +205,7 @@ function AutoLockRow () {
           onChange={e => pick(Number(e.target.value))}
         >
           {options.map(m => (
-            <option key={m} value={m}>{m === 0 ? t('Never') : tvar('auto_lock_minutes', { n: String(m) })}</option>
+            <option key={m} value={m}>{m === 0 ? t('Never') : tplural('auto_lock_minutes', m, { n: String(m) })}</option>
           ))}
         </select>
       </div>
@@ -268,7 +270,7 @@ function PasswordRow () {
           <PasswordInput
             value={currentPW}
             onChange={e => setCurrentPW(e.target.value)}
-            placeholder={t('current password')}
+            placeholder={t('Current password')}
             disabled={submitting}
             autoFocus
           />
@@ -277,7 +279,7 @@ function PasswordRow () {
           <PasswordInput
             value={newPW}
             onChange={e => setNewPW(e.target.value)}
-            placeholder={t('new password')}
+            placeholder={t('New password')}
             disabled={submitting}
           />
           {tooShort && <div className="errcolor fs13 pt-1">{tvar('password_min_length', passwordMinLengthArgs)}</div>}
@@ -286,7 +288,7 @@ function PasswordRow () {
           <PasswordInput
             value={confirmPW}
             onChange={e => setConfirmPW(e.target.value)}
-            placeholder={t('new password again')}
+            placeholder={t('New password again')}
             disabled={submitting}
           />
         </div>
@@ -385,7 +387,7 @@ function SeedRow () {
             {t('export_seed_copy_reminder')}
           </div>
           <button type="button" className="feature w-100" onClick={copySeed}>
-            {copied ? t('Copied!') : t('Copy seed')}
+            {copied ? t('Copied') : t('Copy seed')}
           </button>
         </div>
         )

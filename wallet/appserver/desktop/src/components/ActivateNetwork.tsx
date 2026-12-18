@@ -36,7 +36,7 @@ export default function ActivateNetwork ({ assetID }: ActivateNetworkParams) {
           <span>{t('Activate Network')}</span>
         </header>
         <div className="px-3 pb-3 grey text-center">
-          {t('Activation for this network is not yet supported.')}
+          {t('activate_network_unsupported')}
         </div>
         <div className="flex-stretch-column p-3">
           <button type="button" onClick={close}>{t('Close')}</button>
@@ -69,7 +69,7 @@ export default function ActivateNetwork ({ assetID }: ActivateNetworkParams) {
         <span>{tvar('Activate {{ name }}', { name: n.name })}</span>
       </header>
       <div className="px-3 pb-2 fs14 grey text-center">
-        {tvar('Activate the {{ name }} network to create its wallet?', { name: n.name })}
+        {tvar('activate_network_confirm', { name: n.name })}
       </div>
       <div aria-live="polite">
         {err && (

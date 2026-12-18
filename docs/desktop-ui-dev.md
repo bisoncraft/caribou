@@ -27,6 +27,7 @@ wallet/appserver/
 ├── embed_desktop.go    # //go:embed desktop/dist (the mobile tag uses embed_mobile.go)
 ├── jsintl.go           # registers the UI locale strings with the intl package
 ├── package.json        # npm workspace root: shared, desktop, mobile
+├── locales/            # UI dictionaries, one embedded JSON file per language, served via POST /api/locale
 ├── shared/             # code and assets common to the desktop and mobile UIs
 │   ├── src/            # application.ts, registry.ts, http.ts, ws.ts, intl.ts, …
 │   ├── img/            # images served at /img/ (embedded)
@@ -37,7 +38,6 @@ wallet/appserver/
     ├── webpack.config.js
     ├── tsconfig.json
     ├── eslint.config.js
-    ├── locales/        # Go locale maps, served to the SPA via POST /api/locale
     └── src/
         ├── index.tsx           # ReactDOM root, mounts <App/>
         ├── App.tsx             # top-level state machine
@@ -102,20 +102,26 @@ To start with a fresh wallet, shut down `caribou`, delete the files in `~/.carib
 machine on `AppState`:
 
 ```text
-fetchAppState() ──► AppState
-                     ├── user != null         → <MainFrame/>
-                     ├── inited && !user      → <UnlockForm/>
-                     └── !inited              → <InitWizard/>
+app.boot() ──► AppState, with the language's dictionary installed
+                ├── failed or timed out          → <BootFailure/>
+                ├── user && !termsAccepted       → <TermsScreen/>
+                ├── user                         → <MainFrame/>
+                ├── inited && !user              → <UnlockForm/>
+                ├── !inited && !termsAccepted    → <TermsScreen/>
+                └── !inited                      → <InitWizard/>
 ```
 
-`Loading` renders while the initial fetch is in flight.
+`Loading` renders while `app.boot()` is in flight. `BootFailure` is shown in
+fixed English, since a dictionary may be unavailable, and its Retry reloads
+the page. After the terms are accepted, the wallet is unlocked or set up, `App`
+refetches the state; if that request fails, `BootFailure` shows too.
 
 `MainFrame` owns the persistent shell (sidebar + top bar + active page) and
 delegates to one of the page components (`Portfolio`, `Trade`, `Settings`,
 `Activity`). `Send`, `Receive`, and `Swap` are modals, rendered through
 `Modals.tsx` and triggered with `app.setForm(...)`.
 
-## The `app` singleton (`js/application.ts`)
+## The `app` singleton (`shared/src/application.ts`)
 
 There is exactly one `Application` instance, imported as `app` everywhere. It
 owns:
@@ -146,7 +152,7 @@ subscribing/unsubscribing on the `app.*Updaters` and `app.noteReceivers` maps.
 
 ## Talking to the backend
 
-Use `postJSON` / `getJSON` from `js/http.ts`. They always resolve — never
+Use `postJSON` / `getJSON` from `shared/src/http.ts`. They always resolve — never
 throw — and return an `Envelope`:
 
 ```ts
@@ -164,30 +170,142 @@ if (!res.ok) {
 
 Strings live in **two** places:
 
-1. **Go-side locale maps** under `wallet/appserver/desktop/locales/<lang>.go`.
-   Aggregated by `wallet/appserver/desktop/locales/locales.go` and served via
-   `POST /api/locale`. The SPA fetches its language at startup
-   (`intl.loadLocale`) and caches it in `localStorage` keyed on
-   `(lang, commitHash)`.
-2. **Inline `t(slug)` calls** in components and `js/*.ts`. The slug is the
-   map key; the Go map value (`{T: "..."}`) is the English source.
+1. **JSON dictionaries** under `wallet/appserver/locales/<lang>.json`, one flat
+   object from key to text per language, embedded in the binary by
+   `wallet/appserver/locales/locales.go` and served via `POST /api/locale`.
+   English defines the keys; another language holds only the entries it
+   translates. The SPA fetches its language at startup (`intl.loadLocale`)
+   and keeps it in memory only.
+2. **Inline `t(slug)` calls** in components and `shared/src/*.ts`. The slug
+   is the key. Its value in `en-US.json` is the English text, or `""` when
+   the text is the key itself, as for a key written as the English sentence;
+   `t()` returns the key for an empty value.
 
-To add a new string:
+### Adding a string
 
-1. Add the entry to `desktop/locales/en-us.go` (and ideally to the other locales).
-2. Use `t('your-slug')` from `js/intl.ts` in the component.
-3. Rebuild the SPA; the new key flows out through `/api/locale`.
+Every key either UI asks for has an entry in `en-US.json`, and every entry is
+asked for by at least one UI. `shared/src/intlCoverage.test.ts` checks both,
+so a new `t()` call fails the test suite until its entry exists, and an entry
+left behind by a removed call fails it too.
 
-`tvar('slug', {name: 'Brian'})` does `{name}` substitution; `tdom` returns a
-DOM fragment for HTML-containing translations.
+1. **Choose the key.**
+   - A **sentence key** is the English text itself, at most 40 Unicode code
+     points (characters, not bytes). Its value in `en-US.json` is `""`.
+   - A **short key** is lowercase ASCII words joined by underscores, matching
+     `^[a-z][a-z0-9]*(_[a-z0-9]+)+$`. Its value is the English text and is
+     never empty. Text over 40 code points needs one; shorter text may use
+     one. English text that itself matches the pattern (a snake_case term)
+     also needs a separate short key, because as a key it would read as a
+     short key.
+   - Short keys are named `<area>_<subject>[_<role>]`. The area is the screen
+     or module (`swap`, `trade` for the gold buy and sell flows, `recover`,
+     `receive`, `receiver`, `send`, `seed`, `trustline`, `balance_warning`,
+     `bridge_custody`, `about_gold`, `activate`, `lock`, `restore_wallet`,
+     `tx` for the transaction row and detail, `welcome` for the first step of
+     mobile's setup), or `fee` for text shared by the send, swap and gold
+     trade forms. The role, when there is one, follows the existing keys:
+     `_desc` for text under a control, `_warning`, `_tip`, `_note`, `_hint`,
+     `_intro`, `_disclosure`, `_label`, `_status`, `_confirm` for the text
+     of a confirmation, a question or a checkbox. `gold_` is reserved for the
+     gold strings `emittableSlugs` in `shared/src/goldTestUtils.ts` lists,
+     which `shared/src/gold.test.ts` compares with the English `gold_`
+     entries; a new `gold_` key goes on that list. Other gold flow strings use
+     `trade_` and `about_gold_`.
+   - When a short key's English text changes, the key keeps its name if the
+     meaning is the same and takes a new name if the meaning changes, so a
+     stale translation falls back to English instead of showing the old
+     meaning.
+2. **Call the helper with a literal key.** Import `t`, `tvar` or `tplural`
+   from `@caribou/shared/intl` in desktop and mobile, and from `./intl` inside
+   `shared/src`, where the alias does not resolve. The key is a string
+   literal, or a conditional whose arms are literals; the coverage test finds
+   keys this way and fails on any other first argument, and on a helper
+   assigned or passed as a value. Apart from the helpers' own forwarding
+   calls inside `intl.ts`, the one exception is the gold template families in
+   `shared/src/gold.ts` that `goldFamilies` in `shared/src/goldTestUtils.ts`
+   registers, matched by their exact template.
+   - `tvar('Activate {{ name }}', { name: 'Bitcoin' })` shows
+     `Activate Bitcoin`. The key is a sentence key, so its entry is
+     `"Activate {{ name }}": ""`. Placeholders are written `{{ name }}`, one
+     space on each side, and the names passed must be exactly the text's
+     placeholders.
+   - `tplural('slug', n, args, fractionDigits)` shows `slug_one` for a count
+     of exactly 1 shown without decimals and `slug_other` for any other
+     count, in every language, falling back to `slug_other` for a slug with
+     no `_one` form. The choice follows `n` rounded to `fractionDigits`
+     decimals (default 0), not the text passed in `args`:
+     `tplural('x', 1, { n: '1.0' })` picks `x_one`, and 1.2 at the default
+     precision picks as 1. Pass the number rounded as it is shown and the
+     number of decimals actually shown, as `formatArea` in
+     `shared/src/gold.ts` does with its rounded figure:
+     `tplural('gold_area_acre', n.value, { n: n.text }, n.decimals)`.
+     English rules apply in every language because the server sends a
+     language only the keys English has, and English has only `_one` and
+     `_other` forms. The translation worksheet lists each English key on its
+     own, so a language translates exactly those two forms, chosen by English
+     rules. Where a language cannot be right with them (Polish uses one form
+     for 2 to 4 and another for 5 to 21; Arabic has its own forms for 0, 2, 3
+     to 10 and 11 to 99; Portuguese takes the singular at 0 and for fractions
+     below 2), its plural rows are deferred: they stay untranslated and those
+     strings show English until per-language plural forms are supported (see
+     below for the worksheet). Texts shown only for counts above one, such as
+     `activate_available_networks` and `{{ n }} networks`, are right in
+     English but need wording that suits every count above one in a
+     language with several forms there (Arabic at 2, 3 to 10, 11 to 99 and
+     100), or the same deferral. The coverage test
+     counts a call as asking for `slug_one` and `slug_other`, each a short key
+     with text. The names passed must equal the union of the placeholders
+     across the forms, and a form may use fewer:
+     `gold_trade_minutes_one` is `about a minute` and
+     `gold_trade_minutes_other` is `about {{ n }} minutes`.
+3. **Add the entry** to `wallet/appserver/locales/en-US.json`. The file is
+   kept in canonical form (keys sorted, two-space indent);
+   `go test ./wallet/appserver/locales -update` rewrites it in that form.
+   Another language's file holds only the keys it translates, each with a
+   non-empty value using the same placeholder names as the English text. A new
+   or changed translation also fails `TestOtherLanguages` in
+   `wallet/appserver/locales/locales_test.go` until the `baselinePairs`
+   literal and the pair count in that test are updated with it, so a
+   translation dropped by mistake cannot pass unnoticed.
+4. **Run the tests.** `npx vitest run shared/src/intlCoverage.test.ts` (from
+   `wallet/appserver`) checks the keys against the calls and the
+   placeholders against the arguments.
+   `go test ./wallet/appserver/locales` checks the entries:
+   - each key is a sentence key with `""` or a short key with text, and a
+     sentence key is at most 40 code points;
+   - every placeholder is written `{{ name }}`;
+   - English text is not written in capitals: a text with no lowercase letter
+     and two or more capitals fails unless `allCaps` in `locales_test.go`
+     lists it. Capitals for emphasis come from CSS
+     (`text-transform: uppercase`), which translations then follow;
+   - two entries outside `gold_` whose texts differ only by case, by the
+     separators `—`, `:`, `·`, `(` and `)`, by the marks `.`, `!`, `?`, `,`
+     and `…`, or by spacing (inside placeholders too) are one message and fail
+     as twins, unless `distinctTwins` in `locales_test.go` lists exactly that
+     group of texts with the reason they differ. Other punctuation, such as an
+     ASCII hyphen, keeps texts apart.
 
-Missing translations are logged to console; enable
-`window.recordMissingTranslations(true)` and call
-`window.dumpMissingTranslations()` to extract a list for a translator
-worksheet.
+The server answers `/api/locale` with every English key, overlaid with the
+language's own entries, so a key a language has not translated shows English.
+With `window.recordMissingTranslations(true)` set in the browser console, each
+key absent even from that merged dictionary, which means a key with no English
+entry, is logged once, and `window.dumpMissingTranslations()` downloads those
+keys as a JSON array. The keys each language has yet to translate come from
+`go run ./wallet/cmd/translationsreport`, run from the repository root: it
+writes one worksheet per language into `worksheets/`, and `-format` checks a
+filled worksheet and prints its entries. `-format` rejects a row with an
+empty translation and then prints nothing, so a language's deferred plural
+rows (the rows whose `id` ends in `_one` or `_other`) are removed from the
+copy of the worksheet passed to it, together with
+`activate_available_networks` and `{{ n }} networks` when those are deferred
+too; those entries stay absent from the language's file, and the next
+worksheet lists them again. A rerun overwrites
+the worksheets of the same names, so filled worksheets belong elsewhere
+first.
 
-`caribou` must be restarted after adding a new entry under `desktop/locales` before
-the entry is returned via `/api/locale`.
+The dictionaries are embedded, so `caribou` must be rebuilt and restarted after
+an entry under `wallet/appserver/locales` changes before the entry is returned
+via `/api/locale`.
 
 ## Styling
 
@@ -214,13 +332,13 @@ classes under it.
 1. Create `src/components/Foo.tsx`. Default-export a function component.
 2. If it's a page, register a route in `MainFrame.tsx` (or wherever the active
    page is resolved from `app.pageData.pageRoot`).
-3. If it needs new types, add them to `js/registry.ts` — keep types in one
+3. If it needs new types, add them to `shared/src/registry.ts` — keep types in one
    place so the rest of the codebase can import without circulars.
 4. If it needs a new API endpoint, add the handler in `wallet/appserver/api.go`
    and register the route in the `mux.Route("/api", ...)` block in
    `appserver.go`.
 5. Add CSS in `scss/components.scss`.
-6. Add user-facing strings to `wallet/appserver/desktop/locales/en-us.go` and call
+6. Add user-facing strings to `wallet/appserver/locales/en-US.json` and call
    them via `t(...)` or `tvar(...)`.
 7. Remember to rebuild web assets (`npm run watch` or `npm run build`).
 
@@ -232,7 +350,7 @@ npm run lint    # tsc + eslint
 ```
 
 The lint config extends `standard`, `@typescript-eslint/recommended`, and
-`plugin:react/recommended`, with a small set of overrides in `.eslintrc.js`.
+`plugin:react/recommended`, with a small set of overrides in `eslint.config.js`.
 `no-explicit-any` is off (intentionally — there's a lot of `any` in the core
 note plumbing), but write narrow types where you reasonably can.
 

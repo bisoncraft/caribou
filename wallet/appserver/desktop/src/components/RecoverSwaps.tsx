@@ -1,5 +1,5 @@
 import { FormEvent, useState } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { postJSON } from '@caribou/shared/http'
 import Spinner from './Spinner'
@@ -43,13 +43,13 @@ export default function RecoverSwaps () {
           <>
             <div className="p-3 fs13">
               <p className="grey mb-2">
-                {t('If swap history was lost — for example after restoring the wallet from your seed — Caribou can attempt to rebuild it.')}
+                {t('recover_intro')}
               </p>
               <ul className="grey ps-3 mb-0">
-                <li>{t('Recovery sends the recipient addresses of recent outgoing transactions — up to 25 per wallet, across all connected wallets — to the swap service, 1click.chaindefuser.com, asking whether each was a swap deposit address.')}</li>
-                <li>{t('Most of these addresses are ordinary payment recipients, not swap deposits, and the service can associate them with one another and with the request origin.')}</li>
-                <li>{t("Requests honor the wallet's Tor proxy, if one is configured, which limits network-level association.")}</li>
-                <li>{t('This can take a while — the service is rate-limited.')}</li>
+                <li>{t('recover_disclosure')}</li>
+                <li>{t('recover_privacy_note')}</li>
+                <li>{t('recover_tor_note')}</li>
+                <li>{t('recover_rate_limit_note')}</li>
               </ul>
               {errMsg && (
                 <div key={errMsg} className="form-err errcolor fs12 pt-2 text-center">{errMsg}</div>
@@ -73,7 +73,7 @@ export default function RecoverSwaps () {
           <>
             <div className="p-3 fs13 text-center">
               {found > 0
-                ? tvar('Recovered {{ n }} swap record(s).', { n: String(found) })
+                ? tplural('recover_swaps_found', found, { n: String(found) })
                 : t('No additional swap records were found.')}
             </div>
             <div className="p-3 pt-0">

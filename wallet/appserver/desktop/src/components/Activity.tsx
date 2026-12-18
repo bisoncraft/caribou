@@ -146,7 +146,7 @@ export default function Activity () {
                 className={`filter-pill fs13 grey ms-2 ${filter === f.key ? 'selected' : ''}`}
                 onClick={() => { setFilter(f.key); setPage(0) }}
               >
-                {t(f.label)}
+                {f.label()}
               </button>
             ))}
           </div>
@@ -178,7 +178,7 @@ export default function Activity () {
           if (!list) return null
           return (
             <div key={key}>
-              <div className="section-label fs11 grey demi pt-3 pb-2">{t(label)}</div>
+              <div className="section-label fs11 grey demi pt-3 pb-2">{label()}</div>
               {list.map(entry => entry.tx
                 ? (
                   <TxRow

@@ -148,7 +148,7 @@ export default function Send ({ ticker, assetID }: SendProps) {
       title = tvar('Send {{ name }}', { name: ta.name })
       const vs = activeVariants(ta)
       body = vs.length === 0
-        ? <div className='empty'>{t('No active network for this asset. Activate one first.')}</div>
+        ? <div className='empty'>{t('send_no_active_network')}</div>
         : (
           <>
             <button type='button' className='from-row' onClick={() => setPicker(true)}>
@@ -223,7 +223,7 @@ export default function Send ({ ticker, assetID }: SendProps) {
                 <button type='button' className='chip tile' onClick={paste}><PasteIcon />{t('Paste')}</button>
               </div>
             </div>
-            {f.addrValid === false && <div className='field-err'>{f.addrReason || t('This is not a valid address for this network.')}</div>}
+            {f.addrValid === false && <div className='field-err'>{f.addrReason || t('send_invalid_address')}</div>}
             {f.addrValid === true && f.recipientNote && (
               <div className='callout caution strong mt12'><Icon name='info' /><span>{f.recipientNote}</span></div>
             )}

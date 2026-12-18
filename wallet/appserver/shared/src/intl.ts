@@ -1,37 +1,38 @@
 import State from './state'
-import { postJSON } from './http'
-import { PageElement } from './registry'
 
-let translations: Record<string, string> = {}
+// translations has no prototype, so a key such as 'constructor' is looked up
+// in the dictionary alone and never resolves to an inherited member.
+let translations: Record<string, string> = Object.create(null)
 
-// pluralLocale is the locale whose plural rules tplural applies.
-let pluralLocale = 'en-US'
-
-// translate
+/*
+ * t translates slug. A dictionary value of "" means the text is the key
+ * itself, as for every English sentence key, so the key is returned for an
+ * empty value as for an absent one. Only an absent key is recorded as
+ * missing.
+ */
 export default function t (slug: string): string {
-  const s = translations[slug]
-  if (!s && recordMissingTranslations && missingTranslations.indexOf(slug) === -1) {
+  const present = Object.prototype.hasOwnProperty.call(translations, slug)
+  if (!present && recordMissingTranslations && missingTranslations.indexOf(slug) === -1) {
     console.log(`missing translation: '${slug}'\n`)
     missingTranslations.push(slug)
   }
-  return s || slug
+  return translations[slug] || slug
 }
 
 export function tvar (slug: string, args: Record<string, string>): string {
   return stringTemplateParser(t(slug), args)
 }
 
-export function tdom (slug: string, args: Record<string, string>): PageElement {
-  return textToDOM(tvar(slug, args))
-}
-
 /*
- * tplural translates a string whose wording depends on a count. The slug is
- * suffixed with the count's plural category in the active locale (_zero,
- * _one, _two, _few, _many or _other) and falls back to the _other form when
- * the locale's form is not translated. n is the count as displayed and
- * fractionDigits the number of decimals it is displayed with, since plural
- * rules can differ between "1" and "1.0".
+ * tplural translates a string whose wording depends on a count: slug_one or
+ * slug_other, chosen by English plural rules in every language. The server
+ * sends a language only the keys English has, English has only _one and
+ * _other forms, and no language file holds another plural form, so the
+ * active language's own rules could only pick an English form by the wrong
+ * rule or name a form that cannot exist: Chinese has a single category, so a
+ * one-minute gold trade would read "about 1 minutes". A slug with no _one
+ * form falls back to _other. n is the count as displayed and fractionDigits
+ * the number of decimals it is displayed with, since "1.0" takes _other.
  */
 export function tplural (slug: string, n: number, args: Record<string, string> = {}, fractionDigits = 0): string {
   const key = `${slug}_${pluralCategory(n, fractionDigits)}`
@@ -41,52 +42,64 @@ export function tplural (slug: string, n: number, args: Record<string, string> =
   return stringTemplateParser(t(found ? key : `${slug}_other`), args)
 }
 
-const pluralRulesCache: Record<string, Intl.PluralRules> = {}
+const pluralRulesCache: Record<number, Intl.PluralRules> = {}
 
-/* pluralCategory is the plural category of n in the active locale. */
-export function pluralCategory (n: number, fractionDigits = 0): string {
-  const k = `${pluralLocale}-${fractionDigits}`
-  let rules = pluralRulesCache[k]
+/* pluralCategory is the English plural category of n, "one" or "other". */
+function pluralCategory (n: number, fractionDigits: number): string {
+  let rules = pluralRulesCache[fractionDigits]
   if (!rules) {
-    rules = new Intl.PluralRules(pluralLocale, { minimumFractionDigits: fractionDigits, maximumFractionDigits: fractionDigits })
-    pluralRulesCache[k] = rules
+    rules = new Intl.PluralRules('en-US', { minimumFractionDigits: fractionDigits, maximumFractionDigits: fractionDigits })
+    pluralRulesCache[fractionDigits] = rules
   }
   return rules.select(n)
 }
 
-function setPluralLocale (lang: string) {
+/*
+ * loadLocale fetches the UI dictionary for lang and returns it without
+ * installing it. It rejects unless the server answers HTTP 200 with a JSON
+ * object holding at least one member and only string values. The server's
+ * error body ({"ok": false, "msg": ...}) fails that check because ok is a
+ * boolean. The request goes through window.fetch rather than requestJSON,
+ * which would add an ok member to the answer.
+ */
+export async function loadLocale (lang: string): Promise<Record<string, string>> {
+  const resp = await window.fetch('/api/locale', {
+    method: 'POST',
+    headers: new window.Headers({ 'content-type': 'application/json' }),
+    body: JSON.stringify(lang)
+  })
+  if (resp.status !== 200) throw new Error(`locale request failed: HTTP ${resp.status}`)
+  const dict = await resp.json()
+  if (dict === null || typeof dict !== 'object' || Array.isArray(dict)) throw new Error('locale answer is not an object')
+  const entries = Object.entries(dict)
+  if (entries.length === 0) throw new Error('locale answer is empty')
+  for (const [k, v] of entries) {
+    if (typeof v !== 'string') throw new Error(`locale answer has a non-string value for ${JSON.stringify(k)}`)
+  }
+  return dict
+}
+
+/*
+ * installLocale makes dict the dictionary t() reads. It changes only here, so
+ * a failed or abandoned load leaves the installed dictionary as it was.
+ */
+export function installLocale (dict: Record<string, string>) {
+  translations = Object.assign(Object.create(null), dict)
+}
+
+/* resetLocale clears the installed dictionary, for tests. */
+export function resetLocale () {
+  translations = Object.create(null)
+}
+
+// Earlier builds kept the dictionary in localStorage under these keys, keyed
+// by a commit hash that release builds do not have, so a stored dictionary
+// could outlive an upgrade. The dictionary now lives in memory only; the
+// stored copies are removed.
+for (const k of ['localeLK', 'localeSpecsLK']) {
   try {
-    pluralLocale = Intl.PluralRules.supportedLocalesOf(lang)[0] ?? 'en-US'
-  } catch {
-    pluralLocale = 'en-US'
-  }
-}
-
-export async function loadLocale (lang: string, commitHash: string, skipCache: boolean) {
-  setPluralLocale(lang)
-  if (!skipCache) {
-    const specs = State.fetchLocal(State.localeSpecsKey)
-    if (specs && specs.lang === lang && specs.commitHash === commitHash) {
-      translations = State.fetchLocal(State.localeKey)
-      return
-    }
-  }
-
-  translations = await postJSON('/api/locale', lang)
-  State.storeLocal(State.localeSpecsKey, { lang, commitHash })
-  State.storeLocal(State.localeKey, translations)
-}
-
-window.clearLocale = () => {
-  State.removeLocal(State.localeSpecsKey)
-  State.removeLocal(State.localeKey)
-}
-
-/* prep will format the message to the current locale. */
-export function prep (k: string, args?: Record<string, string>) {
-  const text = translations[k]
-  if (!text) return ''
-  return stringTemplateParser(text, args || {})
+    window.localStorage.removeItem(k)
+  } catch { /* storage unavailable: nothing to remove */ }
 }
 
 /*
@@ -105,15 +118,11 @@ function stringTemplateParser (expression: string, args: Record<string, string>)
   return expression.replace(templateMatcher, (_, value) => args[value])
 }
 
-const domParser = new DOMParser()
-
-function textToDOM (s: string) {
-  const doc = domParser.parseFromString(s, 'text/html')
-  return doc.body
-}
-
 const missingTranslations: string[] = []
-let recordMissingTranslations: boolean = State.fetchLocal(State.recordMissingTranslationsLK) || false
+let recordMissingTranslations = false
+try {
+  recordMissingTranslations = State.fetchLocal(State.recordMissingTranslationsLK) || false
+} catch { /* storage unavailable or the flag unreadable: not recording */ }
 
 window.recordMissingTranslations = (enable?: boolean) => {
   enable = enable === undefined ? true : enable

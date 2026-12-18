@@ -27,7 +27,7 @@ export default function TrustlineGate ({ variant, state, onReceiveNetwork }: Tru
         <Spinner large />
         <div className='t1 mt16'>{t('Establishing trust line...')}</div>
         <div className='grey fs14 mt8'>
-          {tvar('Your {{ token }} address will appear once the network confirms the trust line.', { token: g.token })}
+          {tvar('trustline_address_pending', { token: g.token })}
         </div>
       </div>
     )
@@ -36,14 +36,14 @@ export default function TrustlineGate ({ variant, state, onReceiveNetwork }: Tru
   return (
     <div className='gate'>
       <p className='callout'>
-        {tvar('Receiving {{ token }} on {{ network }} requires a trust line. Establishing one keeps {{ reserve }} {{ ticker }} of your balance reserved for as long as you can hold {{ token }}, plus a small network fee. The reserve is released if you later remove the trust line.',
+        {tvar('trustline_reserve_desc',
           { token: g.token, network: g.netName, reserve: g.reserve, ticker: g.netTicker })}
       </p>
       {g.shortfall
         ? (
           <>
             <p className='callout caution strong mt12'>
-              {tvar('Your {{ network }} wallet needs at least {{ amount }} more {{ ticker }} before it can hold {{ token }}.',
+              {tvar('trustline_reserve_short',
                 { network: g.netName, amount: g.shortfall, ticker: g.netTicker, token: g.token })}
             </p>
             <button className='btn mt20' type='button' onClick={onReceiveNetwork}>

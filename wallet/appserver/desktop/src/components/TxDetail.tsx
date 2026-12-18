@@ -76,7 +76,7 @@ export default function TxDetail ({ assetID, tx }: TxDetailParams) {
   // A rejected transaction was mined but had no effect — only fees were
   // spent — which outranks confirmation progress as the status.
   const status = tx.rejected
-    ? <span className="errcolor">{t('Failed — no funds moved, network fee spent')}</span>
+    ? <span className="errcolor">{t('tx_rejected_status')}</span>
     : (!tx.confirmed && tx.confirms)
         ? tvar('{{ current }}/{{ target }} confs', { current: String(tx.confirms.current), target: String(tx.confirms.target) })
         : tx.confirmed ? t('Confirmed') : t('Pending')
@@ -155,7 +155,7 @@ export default function TxDetail ({ assetID, tx }: TxDetailParams) {
         <div className="d-flex align-items-center">
           <span className="mono fs12 flex-grow-1 break-all">{tx.id}</span>
           <button type="button" className="small subtle ms-2 hoverbg" onClick={copy}>
-            {copied ? t('Copied!') : t('Copy')}
+            {copied ? t('Copied') : t('Copy')}
           </button>
         </div>
       </div>

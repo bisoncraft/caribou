@@ -106,11 +106,11 @@ export function receiveOptionLabel (kind: ReceiveOptionKind): string {
 export function receiveOptionNote (kind: ReceiveOptionKind, name: string): string {
   switch (kind) {
     case 'unified':
-      return tvar('Most {{ name }} wallets pay this address privately. An older wallet may pay it publicly instead.', { name })
+      return tvar('receiver_mostly_private_desc', { name })
     case 'shielded':
-      return tvar('Payments to this address are private. Some older {{ name }} wallets cannot pay it.', { name })
+      return tvar('receiver_private_desc', { name })
     case 'transparent':
-      return t('Use this address only for a sender that cannot pay your shielded address, such as some exchanges. Payments to it are public on the blockchain.')
+      return t('receiver_public_desc')
   }
 }
 
@@ -151,10 +151,10 @@ export function publicPaymentNote (ar: AddressReceivers): string {
   const r = ar.receivers.find(r => r.preferred)
   if (!r) return ''
   if (r.kind === 'transparent') {
-    return t('This is a transparent address. The amount and this address will be public on the blockchain.')
+    return t('receiver_public_warning')
   }
   if (r.pool === saplingPool) {
-    return t('This is an older shielded address. The amount of this payment will be public on the blockchain.')
+    return t('receiver_amount_public_warning')
   }
   return ''
 }

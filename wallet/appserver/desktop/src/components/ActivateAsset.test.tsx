@@ -1,14 +1,19 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import app from '@caribou/shared/application'
 import { postJSON } from '@caribou/shared/http'
 import { SupportedAsset } from '@caribou/shared/registry'
-import { makeAsset, makeUnitInfo, makeUser, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import ActivateAsset from './ActivateAsset'
 
 vi.mock('@caribou/shared/http', () => ({ postJSON: vi.fn(async () => ({ ok: true })), getJSON: vi.fn() }))
 
 const ltcID = 2
+
+// The wording assertions read the shipped English dictionary.
+beforeAll(async () => {
+  await loadTestLocale(englishStrings())
+})
 
 beforeEach(() => {
   resetApp()
@@ -67,5 +72,13 @@ describe('ActivateAsset', () => {
     render(<ActivateAsset ticker="LTC" />)
     expect(screen.getByRole('button', { name: 'Activate Now' })).toHaveTextContent('')
     expect(screen.queryByRole('button', { name: /^Add / })).toBeNull()
+  })
+
+  it('says activation is not supported for an asset with no wallet type', () => {
+    app.user = makeUser([makeAsset(ltcID, 'ltc', { name: 'Litecoin', unitInfo: makeUnitInfo('LTC'), info: { availablewallets: [] } } as unknown as Partial<SupportedAsset>)])
+    app.prepareTickerAssets()
+    render(<ActivateAsset ticker="LTC" />)
+    expect(screen.getByText('Activation for this asset is not yet supported.')).toBeDefined()
+    expect(screen.queryByText('Activation for this network is not yet supported.')).toBeNull()
   })
 })

@@ -2,18 +2,17 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import app from '@caribou/shared/application'
 import State from '@caribou/shared/state'
-import { loadLocale } from '@caribou/shared/intl'
 import { postJSON } from '@caribou/shared/http'
 import { SupportedAsset } from '@caribou/shared/registry'
-import { goldEnglishStrings, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import { fakeNav, WithNav } from '../navTestUtils'
 import Gold from './Gold'
 import { GoldCard } from './Portfolio'
 
-const english = goldEnglishStrings()
+const english = englishStrings()
 
 vi.mock('@caribou/shared/http', () => ({
-  postJSON: vi.fn(async (path: string) => path === '/api/locale' ? english : { ok: true, txs: [], moreAvailable: false }),
+  postJSON: vi.fn(async () => ({ ok: true, txs: [], moreAvailable: false })),
   getJSON: vi.fn(async () => ({ ok: true, swaps: [] }))
 }))
 
@@ -69,7 +68,7 @@ async function setup (fx: Fixture) {
 }
 
 beforeAll(async () => {
-  await loadLocale('en-US', 'gold-mobile-test', true)
+  await loadTestLocale(english)
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
 })
 

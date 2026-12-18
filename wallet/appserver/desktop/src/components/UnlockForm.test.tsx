@@ -17,7 +17,7 @@ describe('UnlockForm', () => {
     const setUnlocked = vi.fn()
     render(<UnlockForm setUnlocked={setUnlocked} />)
 
-    fireEvent.change(screen.getByPlaceholderText('password'), { target: { value: 'hunter2' } })
+    fireEvent.change(screen.getByPlaceholderText('Password'), { target: { value: 'hunter2' } })
     const form = screen.getByRole('button', { name: /unlock/i }).closest('form')!
 
     // Two submits fired back-to-back, before the in-flight request resolves.
@@ -35,7 +35,7 @@ describe('UnlockForm', () => {
     const setUnlocked = vi.fn()
     render(<UnlockForm setUnlocked={setUnlocked} />)
 
-    fireEvent.change(screen.getByPlaceholderText('password'), { target: { value: 'wrong' } })
+    fireEvent.change(screen.getByPlaceholderText('Password'), { target: { value: 'wrong' } })
     fireEvent.submit(screen.getByRole('button', { name: /unlock/i }).closest('form')!)
 
     await screen.findByText('bad password')

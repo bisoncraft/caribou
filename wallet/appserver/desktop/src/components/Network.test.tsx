@@ -22,6 +22,8 @@ const phrase = 'abandon ability able about above absent absorb abstract absurd a
 
 const ethID = 60
 
+const sectionTitles = () => Array.from(document.querySelectorAll('.network-section-title')).map(e => e.textContent)
+
 function setUp (traits: number, assetID = zecID, symbol = 'zec') {
   app.user = makeUser([makeAsset(assetID, symbol, { name: symbol === 'zec' ? 'Zcash' : symbol, wallet: makeWallet(assetID, { traits }) })])
   app.prepareTickerAssets()
@@ -55,6 +57,7 @@ describe('Network restore section', () => {
     fireEvent.change(screen.getByDisplayValue(''), { target: { value: 'pw' } })
     fireEvent.click(screen.getByRole('button', { name: 'Show restore details' }))
 
+    expect(screen.getByText('Restore in another wallet')).toBeTruthy()
     expect(await screen.findByText(phrase)).toBeInTheDocument()
     expect(screen.getByText('Other Zcash wallets')).toBeInTheDocument()
     expect(screen.getByText('Use birthday 3,000,000.')).toBeInTheDocument()
@@ -67,12 +70,17 @@ describe('Network restore section', () => {
   it('is absent for a wallet that is not a restorer', () => {
     setUp(0)
     render(<Network symbol="zec" />)
-    expect(screen.queryByText('RESTORE IN ANOTHER WALLET')).toBeNull()
+    // The page's other section titles render; the restore title is not among them.
+    expect(sectionTitles()).toContain('Fees')
+    expect(sectionTitles()).not.toContain('Restore in another wallet')
+    expect(screen.queryByText('Restore in another wallet')).toBeNull()
   })
 
   it('is absent for a restorer other than Zcash', () => {
     setUp(traitRestorer, ethID, 'eth')
     render(<Network symbol="eth" />)
-    expect(screen.queryByText('RESTORE IN ANOTHER WALLET')).toBeNull()
+    expect(sectionTitles()).toContain('Fees')
+    expect(sectionTitles()).not.toContain('Restore in another wallet')
+    expect(screen.queryByText('Restore in another wallet')).toBeNull()
   })
 })

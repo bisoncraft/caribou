@@ -221,7 +221,7 @@ export default function Swap ({ depositAddress, ticker }: SwapProps) {
           {exactOutput
             ? (
               <div className="d-flex justify-content-between py-1">
-                <span className="grey has-tip" aria-label={t('The swap is rejected before any funds move if it would cost more than this.')}>
+                <span className="grey has-tip" aria-label={t('swap_max_cost_tip')}>
                   {t('Maximum sent')}
                 </span>
                 <span className="mono">{maxInText || '—'}</span>
@@ -229,7 +229,7 @@ export default function Swap ({ depositAddress, ticker }: SwapProps) {
               )
             : (
               <div className="d-flex justify-content-between py-1">
-                <span className="grey has-tip" aria-label={t('The swap is rejected before any funds move if it would deliver less than this.')}>
+                <span className="grey has-tip" aria-label={t('swap_min_output_tip')}>
                   {t('Minimum received')}
                 </span>
                 <span className="mono">{minOutText || '—'}</span>
@@ -244,12 +244,12 @@ export default function Swap ({ depositAddress, ticker }: SwapProps) {
             <span>{etaText || '—'}</span>
           </div>
           <div className="d-flex justify-content-between py-1">
-            <span className="grey has-tip" aria-label={t('Projected fee for the deposit transaction, paid from the wallet in addition to the amount sold.')}>{t('Network fee')}</span>
+            <span className="grey has-tip" aria-label={t('swap_deposit_fee_tip')}>{t('Network fee')}</span>
             <span className="mono">{depositFeeText || '—'}</span>
           </div>
           {feeBps > 0 && (
             <div className="d-flex justify-content-between py-1">
-              <span className="grey has-tip" aria-label={t('Fee paid to the swap service, included in the quoted output.')}>{t('Service fee')}</span>
+              <span className="grey has-tip" aria-label={t('swap_service_fee_tip')}>{t('Service fee')}</span>
               <span>{slippagePct(feeBps)}</span>
             </div>
           )}
@@ -295,7 +295,7 @@ export default function Swap ({ depositAddress, ticker }: SwapProps) {
         {previewErr && <div role="alert" className="warncolor fs12 px-3 pb-1 text-center">{previewErr}</div>}
         {overBalance && (
           <div role="alert" className="errcolor fs12 px-3 pb-1 text-center">
-            {tvar('Not enough {{ ticker }} to cover this swap and its network fee.', { ticker: assetTicker(sellAsset) })}
+            {tvar('swap_short_for_fee', { ticker: assetTicker(sellAsset) })}
           </div>
         )}
         {!depositFeeReady && (
@@ -503,7 +503,7 @@ export default function Swap ({ depositAddress, ticker }: SwapProps) {
           {exactOutput
             ? (
               <div className="d-flex justify-content-between py-1">
-                <span className="grey has-tip" aria-label={t('The swap is rejected before any funds move if it would cost more than this.')}>
+                <span className="grey has-tip" aria-label={t('swap_max_cost_tip')}>
                   {t('Maximum sent')}
                 </span>
                 <span className="mono">{maxInText || '—'}</span>
@@ -511,18 +511,18 @@ export default function Swap ({ depositAddress, ticker }: SwapProps) {
               )
             : (
               <div className="d-flex justify-content-between py-1">
-                <span className="grey has-tip" aria-label={t('The swap is rejected before any funds move if it would deliver less than this.')}>
+                <span className="grey has-tip" aria-label={t('swap_min_output_tip')}>
                   {t('Minimum received')}
                 </span>
                 <span className="mono">{minOutText || '—'}</span>
               </div>
               )}
           <div className="d-flex justify-content-between py-1">
-            <span className="grey has-tip" aria-label={t('Projected fee for the deposit transaction, paid from the wallet in addition to the amount sold.')}>{t('Network fee')}</span>
+            <span className="grey has-tip" aria-label={t('swap_deposit_fee_tip')}>{t('Network fee')}</span>
             <span className="mono">{depositFeeText || '—'}</span>
           </div>
           <div className="d-flex justify-content-between py-1">
-            <span className="grey has-tip" aria-label={t('Fee paid to the swap service, included in the quoted output.')}>{t('Service fee')}</span>
+            <span className="grey has-tip" aria-label={t('swap_service_fee_tip')}>{t('Service fee')}</span>
             <span>{feeBps > 0 ? slippagePct(feeBps) : '—'}</span>
           </div>
         </div>
@@ -602,7 +602,7 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
           className={`swap-id-action ms-2 pointer fs12 ${copiedID === id ? 'tx-amt-pos' : 'grey'}`}
           onClick={e => { e.stopPropagation(); copy(id) }}
         >
-          {copiedID === id ? t('Copied!') : <span className="ico-copy" />}
+          {copiedID === id ? t('Copied') : <span className="ico-copy" />}
         </span>
         {explorer && (
           <a
@@ -621,7 +621,7 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
   const txRow = (label: string, id: string, assetID: number, failed?: boolean) => (
     <Row key={label + id} label={label} tip={t('Click to view the transaction.')}>
       <span className="d-flex align-items-center pointer" onClick={() => openLeg(assetID, id)}>
-        {failed && <span className="errcolor fs11 me-2">{t('failed')}</span>}
+        {failed && <span className="errcolor fs11 me-2">{t('Failed')}</span>}
         <span className="mono fs13 has-tip" aria-label={id}>{Doc.shortenAddress(id)}</span>
         {idActions(id, assetID)}
       </span>
@@ -687,7 +687,7 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
         <div className="px-3 pb-2 fs13 grey text-center">
           {swap.refundReason
             ? tvar('Deposit refunded: {{ reason }}', { reason: swap.refundReason })
-            : t('The deposit was refunded to the origin wallet.')}
+            : t('swap_deposit_refunded')}
         </div>
       )}
       {swap.state === StateFailed && (
@@ -695,25 +695,25 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
           {swap.refundReason
             ? tvar('The swap did not complete: {{ reason }}.', { reason: swap.refundReason })
             : t('The swap did not complete.')}{' '}
-          {t('If funds left the origin wallet and no refund arrives, contact support with the deposit address below.')}
+          {t('swap_contact_support')}
         </div>
       )}
       {swap.state === StateExpired && (
-        <div className="px-3 pb-2 fs13 grey text-center">{t('The quote expired before the deposit was sent. No funds moved.')}</div>
+        <div className="px-3 pb-2 fs13 grey text-center">{t('swap_quote_expired')}</div>
       )}
       {/* The engine marks the record DEPOSIT_FAILED on its next poll, but the
           deposit tx fetched for the fee row can prove the rejection first —
           say so immediately rather than showing a healthy in-flight swap. */}
       {(swap.state === StateDepositFailed || depositRejected) && (
         <div className="px-3 pb-2 fs13 errcolor text-center">
-          {t('The deposit transaction was rejected on-chain. The deposited funds never left the wallet, though the network fee was spent.')}
+          {t('swap_deposit_rejected')}
         </div>
       )}
 
       <div className="px-3">
         {rateText !== '' && <Row label={t('Rate')}><span className="mono fs13">{rateText}</span></Row>}
         {swap.depositTxID && (
-          <Row label={t('Network fee')} tip={t("The deposit transaction's fee on the origin chain.")}>
+          <Row label={t('Network fee')} tip={t('swap_network_fee_tip')}>
             {depositTx === undefined
               ? <Spinner size={12} />
               : depositTx === null || !feeAsset || depositTx.fees === 0
@@ -729,12 +729,12 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
           </Row>
         )}
         {feeBps > 0 && (
-          <Row label={t('Service fee')} tip={t('Fee paid to the swap service, included in the quoted output.')}>
+          <Row label={t('Service fee')} tip={t('swap_service_fee_tip')}>
             {slippagePct(feeBps)}
           </Row>
         )}
         {swap.state === StateRefunded && refundedText !== '' && (
-          <Row label={t('Refunded')} tip={t("The amount returned to the origin wallet, net of the service's refund fee.")}>
+          <Row label={t('Refunded')} tip={t('swap_refund_amount_tip')}>
             <span className="mono">{refundedText}</span>
             {refundedUSD !== '' && <span className="grey fs12 ms-1">({refundedUSD})</span>}
           </Row>
@@ -744,18 +744,18 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
           <Row label={t('Last update')}>{isNaN(updated.getTime()) ? '—' : updated.toLocaleString()}</Row>
         )}
         {active && !isNaN(deadline.getTime()) && (
-          <Row label={t('Refund deadline')} tip={t('If the swap has not completed by the deadline, the deposit is refunded automatically.')}>
+          <Row label={t('Refund deadline')} tip={t('swap_deadline_tip')}>
             {deadline.toLocaleString()}
           </Row>
         )}
-        <Row label={t('Receiving address')} tip={t('The destination-wallet address receiving the funds.')}>
+        <Row label={t('Receiving address')} tip={t('swap_receiving_address_tip')}>
           <span className="d-flex align-items-center">
             <span className="mono fs13 has-tip" aria-label={swap.recipient}>{Doc.shortenAddress(swap.recipient)}</span>
             <span
               className={`swap-id-action ms-2 pointer fs12 ${copiedID === swap.recipient ? 'tx-amt-pos' : 'grey'}`}
               onClick={() => copy(swap.recipient)}
             >
-              {copiedID === swap.recipient ? t('Copied!') : <span className="ico-copy" />}
+              {copiedID === swap.recipient ? t('Copied') : <span className="ico-copy" />}
             </span>
           </span>
         </Row>
@@ -766,7 +766,7 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
               className={`swap-id-action ms-2 pointer fs12 ${copiedID === swap.depositAddress ? 'tx-amt-pos' : 'grey'}`}
               onClick={() => copy(swap.depositAddress)}
             >
-              {copiedID === swap.depositAddress ? t('Copied!') : <span className="ico-copy" />}
+              {copiedID === swap.depositAddress ? t('Copied') : <span className="ico-copy" />}
             </span>
           </span>
         </Row>
@@ -778,7 +778,7 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
 
       {active && (
         <div className="grey fs11 px-3 pt-2 text-center">
-          {t('Safe to close — the swap continues in the background and shows under Activity.')}
+          {t('swap_safe_to_close')}
         </div>
       )}
 

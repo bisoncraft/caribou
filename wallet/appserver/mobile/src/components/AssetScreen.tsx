@@ -168,8 +168,8 @@ export default function AssetScreen ({ ticker }: { ticker: string }) {
                 {pending && <Spinner gold small />}
                 <span className='grow'>
                   {pending
-                    ? tvar('The {{ token }} trust line on {{ network }} is being established.', { token: ta.ticker, network: net?.name ?? '' })
-                    : tvar('{{ token }} on {{ network }} cannot receive deposits until a trust line is established.', { token: ta.ticker, network: net?.name ?? '' })}
+                    ? tvar('trustline_pending', { token: ta.ticker, network: net?.name ?? '' })
+                    : tvar('trustline_required', { token: ta.ticker, network: net?.name ?? '' })}
                 </span>
                 {!pending && (
                   <button type='button' className='chip' onClick={() => nav.push({ kind: 'receive', ticker: ta.ticker, assetID: v.assetID })}>

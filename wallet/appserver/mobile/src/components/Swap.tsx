@@ -32,11 +32,11 @@ export function SwapLogo ({ assetID, ticker, className }: SwapLogoProps) {
 
 // Explanations behind the dotted row labels.
 const tips = {
-  minOut: () => t('The swap is rejected before any funds move if it would deliver less than this.'),
-  maxIn: () => t('The swap is rejected before any funds move if it would cost more than this.'),
+  minOut: () => t('swap_min_output_tip'),
+  maxIn: () => t('swap_max_cost_tip'),
   eta: () => t('Estimated time from deposit to delivery.'),
-  netFee: () => t('Projected fee for the deposit transaction, paid from the wallet in addition to the amount sold.'),
-  svcFee: () => t('Fee paid to the swap service, included in the quoted output.')
+  netFee: () => t('swap_deposit_fee_tip'),
+  svcFee: () => t('swap_service_fee_tip')
 }
 
 type TipKey = keyof typeof tips
@@ -339,7 +339,7 @@ export default function Swap ({ ticker }: { ticker?: string }) {
         {previewErr && <div role='alert' className='warn swap-msg'>{previewErr}</div>}
         {overBalance && (
           <div role='alert' className='err-box'>
-            {tvar('Not enough {{ ticker }} to cover this swap and its network fee.', { ticker: assetTicker(sellAsset) })}
+            {tvar('swap_short_for_fee', { ticker: assetTicker(sellAsset) })}
           </div>
         )}
         {!depositFeeReady && (

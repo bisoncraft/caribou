@@ -1,5 +1,5 @@
 import { useMemo, useState, FormEvent } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural, tvar } from '@caribou/shared/intl'
 import { postJSON } from '@caribou/shared/http'
 import { passwordTooShort, passwordMinLengthArgs } from '@caribou/shared/password'
 import { normalizeSeed, seedWordCount } from '@caribou/shared/seed'
@@ -45,7 +45,7 @@ function Welcome ({ onCreate, onRestore }: { onCreate: () => void, onRestore: ()
       <div className='foot welcome-foot'>
         <button type='button' className='btn' onClick={onCreate}>{t('Create a new wallet')}</button>
         <button type='button' className='btn secondary' onClick={onRestore}>{t('Restore from seed')}</button>
-        <p className='grey fs13 center mt8'>{t('Caribou is self-custodial. Only you hold the keys.')}</p>
+        <p className='grey fs13 center mt8'>{t('welcome_self_custody_note')}</p>
       </div>
     </div>
   )
@@ -80,7 +80,7 @@ function SeedInput ({ setSeed, goBack }: SeedInputProps) {
       <SetupTop onBack={submitting ? undefined : goBack} step={1} steps={2} />
       <div className='setup-main'>
         <h1 className='setup-title'>{t('Restore from seed')}</h1>
-        <p className='setup-sub'>{t('Enter your recovery seed words in order, separated by spaces.')}</p>
+        <p className='setup-sub'>{t('seed_restore_hint')}</p>
         <div className={err ? 'area bad mt24' : 'area mt24'}>
           <textarea
             className='mono'
@@ -98,7 +98,7 @@ function SeedInput ({ setSeed, goBack }: SeedInputProps) {
           />
         </div>
         <div className='grey fs13 mt8 ms4'>
-          {wordCount > 0 && `${wordCount} ${wordCount === 1 ? t('word') : t('words')}`}
+          {wordCount > 0 && tplural('seed_word_count', wordCount, { n: String(wordCount) })}
         </div>
         {err && <div className='err-box mt12' aria-live='polite'>{err}</div>}
         <button className='btn mt-auto' type='submit' disabled={wordCount === 0 || submitting}>
@@ -143,7 +143,7 @@ function PasswordForm ({ seed, restoring, onRegistered, goBack }: PasswordFormPr
       <SetupTop onBack={submitting ? undefined : goBack} step={restoring ? 2 : 1} steps={restoring ? 2 : 3} />
       <div className='setup-main'>
         <h1 className='setup-title'>{t('Set a password')}</h1>
-        <p className='setup-sub'>{t('It unlocks Caribou on this device and approves sends. It cannot be recovered, but your seed can always restore the wallet.')}</p>
+        <p className='setup-sub'>{t('password_purpose_desc')}</p>
         <label className='flbl mt24' htmlFor='pw1'>{t('Password')}</label>
         <PasswordField
           id='pw1'
@@ -167,7 +167,7 @@ function PasswordForm ({ seed, restoring, onRegistered, goBack }: PasswordFormPr
           adornment={matches ? <span className='ib pos fs16' aria-hidden='true'><Icon name='check' /></span> : undefined}
         />
         {matches && <div className='field-ok'>{t('Passwords match')}</div>}
-        {mismatch && <div className='field-err'>{t('Passwords do not match')}</div>}
+        {mismatch && <div className='field-err'>{t('Passwords do not match.')}</div>}
         {err && <div className='err-box mt12' aria-live='polite'>{err}</div>}
         <button className='btn mt-auto' type='submit' disabled={!canSubmit}>
           {submitting ? t('Creating wallet...') : t('Continue')}
@@ -191,10 +191,10 @@ function SeedBackup ({ words, onContinue }: SeedBackupProps) {
       <SetupTop step={2} steps={3} />
       <div className='setup-main'>
         <h1 className='setup-title'>{t('Write down your seed')}</h1>
-        <p className='setup-sub'>{tvar('These {{ n }} words restore your wallet if this device is lost. Write them on paper, in order.', { n })}</p>
+        <p className='setup-sub'>{tvar('seed_backup_intro', { n })}</p>
         <div className='callout caution strong mt16'>
           <Icon name='key' />
-          <span>{t('Anyone with these words controls this wallet\'s funds, on any device. Never photograph them or type them into another app.')}</span>
+          <span>{t('export_seed_warning')}</span>
         </div>
         <SeedWords words={words} hidden={hidden} />
         <div className='center mt8'>
@@ -205,7 +205,7 @@ function SeedBackup ({ words, onContinue }: SeedBackupProps) {
         </div>
         <div className='mt-auto pt16'>
           <CheckRow checked={written} onChange={setWritten}>
-            {tvar('I have written down all {{ n }} words in order.', { n })}
+            {tvar('seed_backup_confirm', { n })}
           </CheckRow>
         </div>
         <button type='button' className='btn mt16' disabled={!written} onClick={onContinue}>{t('Continue')}</button>
@@ -262,7 +262,7 @@ function SeedVerify ({ words, onBack, onDone }: { words: string[], onBack: () =>
       <SetupTop onBack={onBack} step={3} steps={3} />
       <div className='setup-main'>
         <h1 className='setup-title'>{t('Confirm your seed')}</h1>
-        <p className='setup-sub'>{t('Pick the right word for each position to show the backup is complete.')}</p>
+        <p className='setup-sub'>{t('seed_quiz_hint')}</p>
         <div className='quiz mt24'>
           {quiz.map((q, qi) => (
             <fieldset key={q.pos} className='q'>
@@ -286,7 +286,7 @@ function SeedVerify ({ words, onBack, onDone }: { words: string[], onBack: () =>
             </fieldset>
           ))}
         </div>
-        {allPicked && !correct && <div className='field-err'>{t('One or more words do not match your seed. Check your backup.')}</div>}
+        {allPicked && !correct && <div className='field-err'>{t('seed_quiz_mismatch')}</div>}
         <button type='button' className='btn mt-auto' disabled={!correct} onClick={onDone}>{t('Finish setup')}</button>
       </div>
     </div>

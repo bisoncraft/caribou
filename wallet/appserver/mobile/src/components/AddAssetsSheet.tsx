@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural, tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { postJSON } from '@caribou/shared/http'
 import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
@@ -17,7 +17,7 @@ const walletTypeSPV = 'SPV'
 // or '' on success.
 export async function activateNetwork (netID: number, walletType?: string): Promise<string> {
   const def = walletType ?? app.user?.assets[netID]?.info?.availablewallets?.[0]?.type
-  if (!def) return t('Activation for this asset is not yet supported.')
+  if (!def) return t('activate_asset_unsupported')
   const r = await postJSON('/api/newwallet', { assetID: netID, walletType: def, config: {} })
   return r.ok ? '' : (r.errMsg || r.msg || t('Failed to activate asset'))
 }
@@ -146,7 +146,7 @@ function InactiveRow ({ ta, busy, setBusy, pin }: InactiveRowProps) {
   }
 
   const sub = multi
-    ? tvar('{{ ticker }} · available on {{ n }} networks', { ticker: ta.ticker, n: String(nets.length) })
+    ? tvar('activate_available_networks', { ticker: ta.ticker, n: String(nets.length) })
     : !native && nets[0]
         ? tvar('{{ ticker }} · token on {{ network }}', { ticker: ta.ticker, network: nets[0].name })
         : ta.ticker
@@ -184,7 +184,7 @@ function InactiveRow ({ ta, busy, setBusy, pin }: InactiveRowProps) {
         <div className='expand'>
           {multi && (
             <fieldset className='net-pick'>
-              <legend>{t('Which networks would you like to activate?')}</legend>
+              <legend>{t('activate_which_networks')}</legend>
               {nets.map(n => (
                 <button
                   key={n.netID}
@@ -214,7 +214,7 @@ function InactiveRow ({ ta, busy, setBusy, pin }: InactiveRowProps) {
             {running !== null
               ? <><Spinner />{t('Activating')}</>
               : multi
-                ? tvar('Activate on {{ n }} networks', { n: String(pickedIDs.length) })
+                ? tplural('activate_selected_networks', pickedIDs.length, { n: String(pickedIDs.length) })
                 : tvar('Activate {{ name }}', { name: ta.name })}
           </button>
           {err && <div className='row-err pre'>{err}</div>}
@@ -307,7 +307,7 @@ function FocusedActivate ({ focus, onClose }: { focus: Focus, onClose: () => voi
           and the note names it. */}
       {!native && nets.length > 1 && (
         <fieldset className='net-pick mt12'>
-          <legend>{t('Which networks would you like to activate?')}</legend>
+          <legend>{t('activate_which_networks')}</legend>
           {nets.map(n => (
             <button
               key={n.netID}

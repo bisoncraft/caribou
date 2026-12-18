@@ -1,9 +1,15 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { postJSON } from './http'
 import { AddressReceivers } from './registry'
 import { addressExpired, fetchAddressReceivers, publicPaymentNote, receiveOptions, recipientLabel } from './receivers'
+import { englishStrings, loadTestLocale } from './testUtils'
 
 vi.mock('./http', () => ({ postJSON: vi.fn() }))
+
+// The wording assertions read the shipped English dictionary.
+beforeAll(async () => {
+  await loadTestLocale(englishStrings())
+})
 
 afterEach(() => {
   vi.mocked(postJSON).mockReset()
