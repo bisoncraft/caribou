@@ -112,8 +112,8 @@ app.boot() ──► AppState, with the language's dictionary installed
 ```
 
 `Loading` renders while `app.boot()` is in flight. `BootFailure` is shown in
-fixed English, since no dictionary is installed, and its Retry reloads the
-page. After the terms are accepted, the wallet is unlocked or set up, `App`
+fixed English, since a dictionary may be unavailable, and its Retry reloads
+the page. After the terms are accepted, the wallet is unlocked or set up, `App`
 refetches the state; if that request fails, `BootFailure` shows too.
 
 `MainFrame` owns the persistent shell (sidebar + top bar + active page) and
@@ -177,7 +177,9 @@ Strings live in **two** places:
    translates. The SPA fetches its language at startup (`intl.loadLocale`)
    and keeps it in memory only.
 2. **Inline `t(slug)` calls** in components and `shared/src/*.ts`. The slug
-   is the key; its value in `en-US.json` is the English source.
+   is the key. Its value in `en-US.json` is the English text, or `""` when
+   the text is the key itself, as for a key written as the English sentence;
+   `t()` returns the key for an empty value.
 
 To add a new string:
 
@@ -189,8 +191,7 @@ To add a new string:
    the component.
 3. Rebuild the SPA; the new key flows out through `/api/locale`.
 
-`tvar('slug', { name: 'Brian' })` replaces `{{ name }}` in the text; `tdom`
-returns a DOM fragment for HTML-containing translations.
+`tvar('slug', { name: 'Brian' })` replaces `{{ name }}` in the text.
 
 Missing translations are logged to console; enable
 `window.recordMissingTranslations(true)` and call

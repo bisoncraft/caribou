@@ -1,5 +1,4 @@
 import State from './state'
-import { PageElement } from './registry'
 
 // translations has no prototype, so a key such as 'constructor' is looked up
 // in the dictionary alone and never resolves to an inherited member.
@@ -8,22 +7,23 @@ let translations: Record<string, string> = Object.create(null)
 // pluralLocale is the locale whose plural rules tplural applies.
 let pluralLocale = 'en-US'
 
-// translate
+/*
+ * t translates slug. A dictionary value of "" means the text is the key
+ * itself, as for every English sentence key, so the key is returned for an
+ * empty value as for an absent one. Only an absent key is recorded as
+ * missing.
+ */
 export default function t (slug: string): string {
-  const s = translations[slug]
-  if (!s && recordMissingTranslations && missingTranslations.indexOf(slug) === -1) {
+  const present = Object.prototype.hasOwnProperty.call(translations, slug)
+  if (!present && recordMissingTranslations && missingTranslations.indexOf(slug) === -1) {
     console.log(`missing translation: '${slug}'\n`)
     missingTranslations.push(slug)
   }
-  return s || slug
+  return translations[slug] || slug
 }
 
 export function tvar (slug: string, args: Record<string, string>): string {
   return stringTemplateParser(t(slug), args)
-}
-
-export function tdom (slug: string, args: Record<string, string>): PageElement {
-  return textToDOM(tvar(slug, args))
 }
 
 /*
@@ -114,13 +114,6 @@ for (const k of ['localeLK', 'localeSpecsLK']) {
   } catch { /* storage unavailable: nothing to remove */ }
 }
 
-/* prep will format the message to the current locale. */
-export function prep (k: string, args?: Record<string, string>) {
-  const text = translations[k]
-  if (!text) return ''
-  return stringTemplateParser(text, args || {})
-}
-
 /*
  * stringTemplateParser is a template string matcher, where expression is any
  * text. It switches what is inside double brackets (e.g. 'buy {{ asset }}')
@@ -135,13 +128,6 @@ function stringTemplateParser (expression: string, args: Record<string, string>)
   // text can be anything, but brackets '{}' and space '\s'
   const templateMatcher = /{{\s?([^{}\s]*)\s?}}/g
   return expression.replace(templateMatcher, (_, value) => args[value])
-}
-
-const domParser = new DOMParser()
-
-function textToDOM (s: string) {
-  const doc = domParser.parseFromString(s, 'text/html')
-  return doc.body
 }
 
 const missingTranslations: string[] = []

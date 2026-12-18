@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import t, { installLocale, loadLocale, pluralCategory, resetLocale, tplural } from './intl'
+import t, { installLocale, loadLocale, pluralCategory, resetLocale, tplural, tvar } from './intl'
 import type * as IntlModule from './intl'
 import { loadTestLocale } from './testUtils'
 
@@ -59,6 +59,12 @@ describe('loadLocale', () => {
     }
   })
 
+  it('accepts empty values, which sentence keys carry', async () => {
+    const dict = { 'Send': '', 'Page {{ n }}': '', 'language_desc': 'Language of the app' }
+    answer(200, JSON.stringify(dict))
+    await expect(loadLocale('de-DE')).resolves.toEqual(dict)
+  })
+
   it('rejects when the request itself fails', async () => {
     window.fetch = vi.fn(async () => { throw new TypeError('network error') }) as any
     await expect(loadLocale('de-DE')).rejects.toThrow('network error')
@@ -84,6 +90,39 @@ describe('t', () => {
     expect(t('constructor')).toBe('constructor')
     expect(t('toString')).toBe('toString')
     expect(t('__proto__')).toBe('__proto__')
+  })
+
+  it('returns the key for an empty value, and a value as it is', async () => {
+    await loadTestLocale({ Send: '', language_desc: 'Language of the app' })
+    expect(t('Send')).toBe('Send')
+    expect(t('language_desc')).toBe('Language of the app')
+    await loadTestLocale({ Send: 'Senden', Swap: '' }, 'de-DE')
+    expect(t('Send')).toBe('Senden')
+    expect(t('Swap')).toBe('Swap')
+  })
+
+  it('records an absent key as missing, never a present one with an empty value', async () => {
+    await loadTestLocale({ 'Empty sentence': '', 'short_key': 'Text' })
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    window.recordMissingTranslations(true)
+    try {
+      expect(t('Empty sentence')).toBe('Empty sentence')
+      expect(t('short_key')).toBe('Text')
+      expect(logSpy).not.toHaveBeenCalled()
+      expect(t('Absent sentence')).toBe('Absent sentence')
+      expect(logSpy).toHaveBeenCalledTimes(1)
+      expect(logSpy.mock.calls[0][0]).toContain("'Absent sentence'")
+    } finally {
+      window.recordMissingTranslations(false)
+    }
+  })
+})
+
+describe('tvar', () => {
+  it('fills the key\'s placeholders when the value is empty', async () => {
+    await loadTestLocale({ 'Page {{ n }}': '', 'Add {{ name }}': 'Hinzufügen: {{ name }}' }, 'de-DE')
+    expect(tvar('Page {{ n }}', { n: '5' })).toBe('Page 5')
+    expect(tvar('Add {{ name }}', { name: 'BTC' })).toBe('Hinzufügen: BTC')
   })
 })
 

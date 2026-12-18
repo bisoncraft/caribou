@@ -121,9 +121,11 @@ export function resetApp () {
   app.pageData = { pageParts: [''], pageRoot: '', data: {}, query: new URLSearchParams() }
 }
 
-// englishStrings returns the English UI dictionary (locales/en-US.json), so
-// tests check the shipped wording. The Go tests decode the file strictly, so
-// a malformed file or a duplicate key fails there.
+// englishStrings returns the English UI dictionary (locales/en-US.json) as
+// the server serves it, so tests check the shipped wording. A sentence key's
+// value is "", meaning its text is the key; t() reads it that way. The Go
+// tests decode the file strictly, so a malformed file or a duplicate key fails
+// there.
 export function englishStrings (): Record<string, string> {
   return JSON.parse(readFileSync(resolve(__dirname, '../../locales/en-US.json'), 'utf8'))
 }
