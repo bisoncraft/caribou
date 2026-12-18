@@ -4,7 +4,7 @@ import { Icon } from './ui'
 
 // Each language is named in its own language, so a user who picked the wrong
 // one can still find theirs. These mirror the desktop LocaleSelector.
-const autonyms: Record<string, string> = {
+export const autonyms: Record<string, string> = {
   'en-US': 'English',
   'pt-BR': 'Português',
   'zh-CN': '中文',

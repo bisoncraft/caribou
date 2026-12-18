@@ -142,30 +142,44 @@ UTXO assets:
 ### Translations
 
 Every supported language is complete when the branch is forked. The
-supported languages are the entries of `Locales` in
-`wallet/appserver/desktop/locales/locales.go`. Translation takes lead time, so
+supported languages are the tags in `languages` in
+`wallet/appserver/locales/locales.go`, one `<lang>.json` file each.
+Translation takes lead time, so
 it starts once the release's UI strings stop changing on `master`.
 
-The desktop and mobile bundles translate through `t()`, `tvar()`, `tdom()`
-and `prep()` (`wallet/appserver/shared/src/intl.ts`). Those look keys up in
-the map that `POST /api/locale` returns, and that map holds only the keys
-defined in `EnUS` (`wallet/appserver/desktop/locales/en-us.go`). A key used in
-code but missing from `EnUS` displays its own text in every language, and
-`translationsreport` does not see it.
+The desktop and mobile bundles translate through `t()`, `tvar()`, `tdom()`,
+`tplural()` and `prep()` (`wallet/appserver/shared/src/intl.ts`). Those look
+keys up in the map that `POST /api/locale` returns, and that map holds only
+the keys defined in English (`wallet/appserver/locales/en-US.json`). A key
+used in code but missing from English displays its own text in every
+language, and `translationsreport` does not see it. `prep()` returns an empty
+string instead, so its missing key shows nothing. `tplural()` never looks up
+the key it is given: it appends the count's plural category in the active
+language (`_zero`, `_one`, `_two`, `_few`, `_many` or `_other`) and falls
+back to the `_other` form.
 
 - [ ] Every key passed to those functions in `desktop/src`, `mobile/src` and
-      `shared/src` has an `EnUS` entry. That includes keys reached through
+      `shared/src` has an English entry. That includes keys reached through
       label maps: theme, sidebar, activity filter and transaction type
-      labels.
-- [ ] Every language translates every `EnUS` key and every core
+      labels. For a `tplural()` key the entries are the suffixed keys:
+      English needs `_one` and `_other`, and each other language the forms
+      its plural rules use.
+- [ ] Every language translates every English key and every core
       notification. `go run ./wallet/cmd/translationsreport` writes
       `worksheets/<lang>.json` with each language's missing entries.
       Changing an English string without changing its key needs a `Version`
       bump on the `EnUS` entry, which marks the existing translations as
       missing. Once the `translation` fields are filled in,
       `go run ./wallet/cmd/translationsreport -format worksheets/<lang>.json`
-      prints Go map entries:
-  - `js` entries go in `wallet/appserver/desktop/locales/<lang>.go`.
+      checks every row and prints the entries:
+  - `js` entries, printed as JSON members with a comma between each, go in
+    `wallet/appserver/locales/<lang>.json`. Add a comma after the file's
+    last member, paste the block before the closing brace, then run
+    `go test ./wallet/appserver/locales -update` to restore the sorted
+    order. `TestOtherLanguages` in
+    `wallet/appserver/locales/locales_test.go` holds every translated pair
+    as a literal and fails until that literal and its pair count are
+    updated with the new entries.
   - `notifications` entries go in `wallet/core/locale_ntfn.go`.
 
 ## 2. Fork the release branch

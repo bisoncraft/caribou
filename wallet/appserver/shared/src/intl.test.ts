@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import t, { installLocale, loadLocale, pluralCategory, resetLocale, tplural } from './intl'
 import type * as IntlModule from './intl'
-import { goldEnglishStrings, loadTestLocale } from './testUtils'
+import { loadTestLocale } from './testUtils'
 
 const strings: Record<string, string> = {
   apple_one: '{{ n }} apple',
@@ -134,29 +134,5 @@ describe('tplural', () => {
     expect(pluralCategory(0)).toBe('zero')
     expect(pluralCategory(2)).toBe('two')
     expect(tplural('apple', 2, { n: '2' })).toBe('2 apples')
-  })
-})
-
-describe('goldEnglishStrings', () => {
-  it('parses one-line gold_ entries and ignores other entries', () => {
-    const src = [
-      '\t"Receive": {T: "Receive"},',
-      '\t"gold_a":     {T: "A \\"quoted\\" line, 3.06 × 10²¹"},',
-      '\t"gold_b": {T: "{{ n }} b"},'
-    ].join('\n')
-    expect(goldEnglishStrings(src)).toEqual({ gold_a: 'A "quoted" line, 3.06 × 10²¹', gold_b: '{{ n }} b' })
-  })
-
-  it('fails on a gold_ line of another form', () => {
-    expect(() => goldEnglishStrings('\t"gold_a": {T: "a", Notes: "x"},')).toThrow(/malformed/)
-    expect(() => goldEnglishStrings('\t"gold_a": {T: `a`},')).toThrow(/malformed/)
-  })
-
-  it('fails on an escape Go and JSON do not share', () => {
-    expect(() => goldEnglishStrings('\t"gold_a": {T: "\\x41"},')).toThrow(/escape/)
-  })
-
-  it('fails on a duplicate slug', () => {
-    expect(() => goldEnglishStrings('\t"gold_a": {T: "a"},\n\t"gold_a": {T: "b"},')).toThrow(/duplicate/)
   })
 })

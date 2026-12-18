@@ -1,0 +1,482 @@
+package locales
+
+import (
+	"bytes"
+	"errors"
+	"flag"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/fstest"
+
+	"golang.org/x/text/language"
+)
+
+var update = flag.Bool("update", false, "rewrite each dictionary file in canonical form after it decodes strictly")
+
+var wantLanguages = []string{"ar", "de-DE", "en-US", "pl-PL", "pt-BR", "zh-CN"}
+
+func TestLanguages(t *testing.T) {
+	got := Languages()
+	if !slices.Equal(got, wantLanguages) {
+		t.Fatalf("Languages() = %v, want %v", got, wantLanguages)
+	}
+	if !slices.Contains(got, English) {
+		t.Fatalf("Languages() lacks %s", English)
+	}
+	for _, lang := range got {
+		if _, err := language.Parse(lang); err != nil {
+			t.Fatalf("%q is not a language tag: %v", lang, err)
+		}
+	}
+	got[0] = "xx"
+	if Languages()[0] != wantLanguages[0] {
+		t.Fatal("Languages() returned its own slice, not a copy")
+	}
+}
+
+func TestUnknownLanguage(t *testing.T) {
+	for _, lang := range []string{"xx", "", "en-us", "en", "en-US.json", "../en-US"} {
+		if _, err := Entries(lang); !errors.Is(err, ErrUnknownLanguage) {
+			t.Fatalf("Entries(%q) error = %v, want ErrUnknownLanguage", lang, err)
+		}
+		if _, err := Dictionary(lang); !errors.Is(err, ErrUnknownLanguage) {
+			t.Fatalf("Dictionary(%q) error = %v, want ErrUnknownLanguage", lang, err)
+		}
+	}
+}
+
+// TestFiles decodes every embedded file strictly and checks it is in
+// canonical form. With -update it instead rewrites each file on disk in
+// canonical form; see canonicalize.
+func TestFiles(t *testing.T) {
+	for _, lang := range wantLanguages {
+		if *update {
+			changed, err := canonicalize(fileName(lang))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if changed {
+				t.Logf("rewrote %s in canonical form", fileName(lang))
+			}
+			continue
+		}
+		b, err := files.ReadFile(fileName(lang))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := decode(b)
+		if err != nil {
+			t.Fatalf("%s: %v", fileName(lang), err)
+		}
+		canon, err := encode(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(b, canon) {
+			t.Errorf("%s is not in canonical form; run go test ./wallet/appserver/locales -update", fileName(lang))
+		}
+	}
+}
+
+// canonicalize rewrites the dictionary file at path in canonical form,
+// reporting whether it changed. It reads the file from disk, not the embedded
+// copy, which is fixed when the test binary is built and can be older than
+// the file. A file that does not decode strictly is left as it is.
+func canonicalize(path string) (changed bool, err error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	m, err := decode(b)
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", path, err)
+	}
+	canon, err := encode(m)
+	if err != nil {
+		return false, err
+	}
+	if bytes.Equal(b, canon) {
+		return false, nil
+	}
+	return true, os.WriteFile(path, canon, 0644)
+}
+
+func TestCanonicalize(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, fileName("pt-BR"))
+
+	// A file edited after the test binary embedded it is canonicalized from
+	// its current contents.
+	if err := os.WriteFile(path, []byte(`{"to":"para","Swap":"Troca","new <b>&</b>":"novo"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := canonicalize(path)
+	if err != nil || !changed {
+		t.Fatalf("canonicalize = %v, %v", changed, err)
+	}
+	want := "{\n  \"Swap\": \"Troca\",\n  \"new <b>&</b>\": \"novo\",\n  \"to\": \"para\"\n}\n"
+	if b, _ := os.ReadFile(path); string(b) != want {
+		t.Fatalf("rewritten file = %q, want %q", b, want)
+	}
+	if changed, err := canonicalize(path); err != nil || changed {
+		t.Fatalf("second canonicalize = %v, %v, want no change", changed, err)
+	}
+
+	// A file that does not decode is left byte for byte as it was.
+	for _, bad := range []string{
+		"{\"Swap\": \"Troca\xff\"}",
+		`{"Swap": "\ud800"}`,
+		`{"\udc00": "Troca"}`,
+		`{"Swap": "Troca", "Swap": "x"}`,
+	} {
+		if err := os.WriteFile(path, []byte(bad), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := canonicalize(path); err == nil {
+			t.Fatalf("canonicalize(%q) succeeded", bad)
+		}
+		if b, _ := os.ReadFile(path); string(b) != bad {
+			t.Fatalf("rejected file changed from %q to %q", bad, b)
+		}
+	}
+}
+
+func TestDecode(t *testing.T) {
+	good := map[string]map[string]string{
+		`{}`:                      {},
+		`{"a": "A", "b": ""}`:     {"a": "A", "b": ""},
+		"  {\"<b>\": \"&\"}\n  ":  {"<b>": "&"},
+		`{"Receive": "Erhalte "}`: {"Receive": "Erhalte "},
+		// A valid surrogate pair is one character.
+		`{"a": "\ud83d\ude00"}`: {"a": "\U0001F600"},
+		// An escaped backslash before u is text, not an escape.
+		`{"a": "\\ud800"}`: {"a": `\ud800`},
+	}
+	for in, want := range good {
+		got, err := decode([]byte(in))
+		if err != nil {
+			t.Fatalf("decode(%q): %v", in, err)
+		}
+		if !maps.Equal(got, want) {
+			t.Fatalf("decode(%q) = %v, want %v", in, got, want)
+		}
+	}
+	bad := map[string]string{
+		"empty file":              ``,
+		"whitespace only":         "  \n",
+		"duplicate key":           `{"a": "A", "a": "B"}`,
+		"null value":              `{"a": null}`,
+		"number value":            `{"a": 1}`,
+		"boolean value":           `{"a": true}`,
+		"nested object":           `{"a": {"b": "c"}}`,
+		"nested array":            `{"a": ["b"]}`,
+		"trailing data":           `{"a": "A"} x`,
+		"two objects":             `{"a": "A"}{"b": "B"}`,
+		"array":                   `["a"]`,
+		"string":                  `"a"`,
+		"null":                    `null`,
+		"unterminated":            `{"a": "A"`,
+		"trailing comma":          `{"a": "A",}`,
+		"invalid UTF-8 value":     "{\"a\": \"\xff\"}",
+		"invalid UTF-8 key":       "{\"\xff\": \"a\"}",
+		"lone high surrogate":     `{"a": "\ud800"}`,
+		"lone low surrogate key":  `{"\udc00": "a"}`,
+		"reversed surrogate pair": `{"a": "\ude00\ud83d"}`,
+		"literal U+FFFD":          `{"a": "\ufffd"}`,
+		"literal U+FFFD raw":      "{\"a\": \"\uFFFD\"}",
+		"escaped duplicate":       `{"a": "A", "\u0061": "B"}`,
+	}
+	for name, in := range bad {
+		if _, err := decode([]byte(in)); err == nil {
+			t.Errorf("%s: decode(%q) succeeded", name, in)
+		}
+	}
+	if _, err := decode([]byte(`{"a": "A", "a": "B"}`)); err == nil || !strings.Contains(err.Error(), `duplicate key "a"`) {
+		t.Fatalf("duplicate key error = %v, want it named", err)
+	}
+	if _, err := decode([]byte(`{"\udc00": "a"}`)); err == nil || !strings.Contains(err.Error(), `key "\ufffd"`) || !strings.Contains(err.Error(), "U+FFFD") {
+		t.Fatalf("lone surrogate key error = %v, want the key and U+FFFD named", err)
+	}
+	if _, err := decode([]byte(`{"Swap": "\ud800"}`)); err == nil || !strings.Contains(err.Error(), `key "Swap"`) {
+		t.Fatalf("lone surrogate value error = %v, want the key named", err)
+	}
+	if _, err := decode([]byte("{\"a\": \"\xff\"}")); err == nil || !strings.Contains(err.Error(), "byte 7 is not valid UTF-8") {
+		t.Fatalf("invalid UTF-8 error = %v, want its offset", err)
+	}
+}
+
+// renamed maps an English key to the key that replaced it, for keys the
+// other languages translate. M4 adds "Copied!": "Copied".
+var renamed = map[string]string{}
+
+// baselinePairs are the other languages' entries as converted from the Go
+// maps in M1. Apart from the renames above, every pair must stay exactly as it
+// is and no other pair may appear: a subset check alone would pass if a key
+// were deleted from both English and a translation. Adding or changing a
+// translation therefore fails this test until the literal and the pair count
+// in TestOtherLanguages are updated with it, as part of that change.
+var baselinePairs = map[string]map[string]string{
+	"ar": {
+		"Cancel":   "إلغاء",
+		"Copied!":  "تم النسخ!",
+		"No":       "لا",
+		"Password": "كلمة المرور",
+		"Receive":  "استلام",
+		"Recover":  "استعادة",
+		"Security": "الأمان",
+		"Send":     "ارسال",
+		"Submit":   "تقديم",
+		"Swap":     "المقايضة",
+		"Unlock":   "الغاء القفل",
+		"Yes":      "نعم",
+		"price":    "السعر",
+		"to":       "إلى",
+	},
+	"de-DE": {
+		"Cancel":   "Abbrechen",
+		"Copied!":  "Kopiert!",
+		"No":       "Nein",
+		"Password": "Passwort",
+		"Receive":  "Erhalte ",
+		"Recover":  "Wiederherstellen",
+		"Security": "Sicherheit",
+		"Send":     "Senden",
+		"Submit":   "Senden",
+		"Swap":     "Swap",
+		"Unlock":   "Entsperren",
+		"Yes":      "Ja",
+		"price":    "Preis",
+		"to":       "an",
+	},
+	"pl-PL": {
+		"Cancel":   "Anuluj",
+		"Copied!":  "Skopiowano!",
+		"No":       "Nie",
+		"Password": "Hasło",
+		"Receive":  "Otrzymaj",
+		"Recover":  "Odtwórz",
+		"Security": "Bezpieczeństwo",
+		"Send":     "Wyślij",
+		"Submit":   "Wyślij",
+		"Swap":     "Zamiana",
+		"Unlock":   "Odblokuj",
+		"Yes":      "Tak",
+		"price":    "cena",
+		"to":       "do",
+	},
+	"pt-BR": {
+		"Password": "Senha",
+		"Security": "Segurança",
+		"Submit":   "Enviar",
+		"Swap":     "Troca",
+		"Unlock":   "Destrancar",
+		"price":    "preço",
+		"to":       "para",
+	},
+	"zh-CN": {
+		"Cancel":   "取消",
+		"Copied!":  "复制！",
+		"No":       "否",
+		"Password": "密码",
+		"Receive":  "接收",
+		"Recover":  "恢复",
+		"Security": "安全",
+		"Send":     "发送",
+		"Submit":   "提交",
+		"Swap":     "交换",
+		"Unlock":   "解锁",
+		"Yes":      "是",
+		"price":    "价格",
+		"to":       "到",
+	},
+}
+
+func TestOtherLanguages(t *testing.T) {
+	english, err := Entries(English)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	for _, lang := range wantLanguages {
+		if lang == English {
+			continue
+		}
+		got, err := Entries(lang)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := make(map[string]string, len(baselinePairs[lang]))
+		for k, v := range baselinePairs[lang] {
+			if nk, ok := renamed[k]; ok {
+				k = nk
+			}
+			want[k] = v
+		}
+		n += len(want)
+		if !maps.Equal(got, want) {
+			t.Errorf("%s entries = %v, want the baseline %v", lang, got, want)
+		}
+		for k, v := range got {
+			en, ok := english[k]
+			if !ok {
+				t.Errorf("%s: key %q is not an English key", lang, k)
+				continue
+			}
+			if v == "" {
+				t.Errorf("%s: %q has an empty value", lang, k)
+			}
+			if en == "" {
+				en = k
+			}
+			if a, b := placeholders(en), placeholders(v); !slices.Equal(a, b) {
+				t.Errorf("%s: %q has placeholders %v, English has %v", lang, k, b, a)
+			}
+		}
+	}
+	if n != 63 {
+		t.Fatalf("%d baseline pairs, want 63", n)
+	}
+}
+
+var (
+	placeholderOpen = regexp.MustCompile(`\{\{`)
+	placeholderRE   = regexp.MustCompile(`\{\{ ([A-Za-z0-9_]+) \}\}`)
+)
+
+// placeholders returns the sorted, distinct placeholder names in s.
+func placeholders(s string) []string {
+	var names []string
+	for _, m := range placeholderRE.FindAllStringSubmatch(s, -1) {
+		if !slices.Contains(names, m[1]) {
+			names = append(names, m[1])
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// TestPlaceholderSyntax requires every placeholder in every key and value to
+// be written {{ name }}, with one space on each side. The client accepts other
+// spacings, so this test is what keeps one form.
+func TestPlaceholderSyntax(t *testing.T) {
+	for _, lang := range wantLanguages {
+		m, err := Entries(lang)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range m {
+			for _, s := range []string{k, v} {
+				opens := len(placeholderOpen.FindAllStringIndex(s, -1))
+				closes := strings.Count(s, "}}")
+				wellFormed := len(placeholderRE.FindAllStringIndex(s, -1))
+				if opens != wellFormed || closes != wellFormed {
+					t.Errorf("%s %q: placeholder not written {{ name }} in %q", lang, k, s)
+				}
+			}
+		}
+	}
+}
+
+// testFS builds dictionary files for the real language tags.
+func testFS(files map[string]string) fstest.MapFS {
+	fsys := fstest.MapFS{}
+	for name, body := range files {
+		fsys[name] = &fstest.MapFile{Data: []byte(body)}
+	}
+	return fsys
+}
+
+func TestMerge(t *testing.T) {
+	fsys := testFS(map[string]string{
+		"en-US.json": `{"Send": "", "Swap": "", "price": "price", "gold_x": "Gold"}`,
+		"de-DE.json": `{"Send": "Senden", "Swap": "Swap", "price": ""}`,
+		"pt-BR.json": `{"stale": "obsoleto"}`,
+		"pl-PL.json": `{"Send": null}`,
+	})
+	dict := func(lang string) map[string]string {
+		t.Helper()
+		b, err := dictionary(fsys, lang)
+		if err != nil {
+			t.Fatalf("%s: %v", lang, err)
+		}
+		m, err := decode(b)
+		if err != nil {
+			t.Fatalf("%s answer: %v", lang, err)
+		}
+		return m
+	}
+
+	// English is served as written, empty values included.
+	b, err := dictionary(fsys, English)
+	if err != nil || string(b) != `{"Send": "", "Swap": "", "price": "price", "gold_x": "Gold"}` {
+		t.Fatalf("English = %q, %v", b, err)
+	}
+
+	// A language overrides where it has a non-empty value, and every English
+	// key is present.
+	want := map[string]string{"Send": "Senden", "Swap": "Swap", "price": "price", "gold_x": "Gold"}
+	if got := dict("de-DE"); !maps.Equal(got, want) {
+		t.Fatalf("de-DE = %v, want %v", got, want)
+	}
+	// A key English lacks is not served.
+	want = map[string]string{"Send": "", "Swap": "", "price": "price", "gold_x": "Gold"}
+	if got := dict("pt-BR"); !maps.Equal(got, want) {
+		t.Fatalf("pt-BR = %v, want %v", got, want)
+	}
+
+	// A bad file is an error naming it, not an unknown language.
+	_, err = dictionary(fsys, "pl-PL")
+	if err == nil || errors.Is(err, ErrUnknownLanguage) || !strings.Contains(err.Error(), "pl-PL.json") {
+		t.Fatalf("pl-PL error = %v, want a decode error naming the file", err)
+	}
+	// A missing file likewise.
+	_, err = dictionary(fsys, "zh-CN")
+	if err == nil || errors.Is(err, ErrUnknownLanguage) || !strings.Contains(err.Error(), "zh-CN.json") {
+		t.Fatalf("zh-CN error = %v, want a read error naming the file", err)
+	}
+	if _, err := dictionary(fsys, "xx"); !errors.Is(err, ErrUnknownLanguage) {
+		t.Fatalf("xx error = %v, want ErrUnknownLanguage", err)
+	}
+}
+
+// TestDictionaryParallel calls Dictionary concurrently for every language;
+// run with -race it checks the calls share no mutable state.
+func TestDictionaryParallel(t *testing.T) {
+	want := make(map[string]string, len(wantLanguages))
+	for _, lang := range wantLanguages {
+		b, err := Dictionary(lang)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want[lang] = string(b)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 8*len(wantLanguages))
+	for i := 0; i < 8; i++ {
+		for _, lang := range wantLanguages {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				b, err := Dictionary(lang)
+				if err == nil && string(b) != want[lang] {
+					err = fmt.Errorf("%s answer changed between calls", lang)
+				}
+				if err != nil {
+					errs <- err
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}

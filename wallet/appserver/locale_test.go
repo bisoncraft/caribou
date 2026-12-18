@@ -5,22 +5,45 @@ package appserver
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/bisoncraft/caribou/wallet/appserver/locales"
 )
 
-// postLocale sends lang to s.apiLocale and returns the raw answer.
-func postLocale(t *testing.T, s *AppServer, lang string) []byte {
+// postLocale sends lang to s.apiLocale and returns the recorded answer.
+func postLocale(t *testing.T, s *AppServer, lang string) *httptest.ResponseRecorder {
 	t.Helper()
 	body, _ := json.Marshal(lang)
 	req, err := http.NewRequest("POST", "/api/locale", bytes.NewReader(body))
 	if err != nil {
 		t.Fatalf("error creating request: %v", err)
 	}
-	w := new(TWriter)
-	s.apiLocale(w, req)
-	return w.b
+	rec := httptest.NewRecorder()
+	s.apiLocale(rec, req)
+	return rec
+}
+
+// decodeDictionary decodes an /api/locale answer, requiring a flat object of
+// strings: a null value fails rather than reading as "".
+func decodeDictionary(t *testing.T, b []byte) map[string]string {
+	t.Helper()
+	var raw map[string]*string
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatalf("answer is not a flat object of strings: %v", err)
+	}
+	dict := make(map[string]string, len(raw))
+	for k, v := range raw {
+		if v == nil {
+			t.Fatalf("answer has null for %q", k)
+		}
+		dict[k] = *v
+	}
+	return dict
 }
 
 // TestAPILocale pins the /api/locale answer the UI's loader accepts: a flat
@@ -29,42 +52,47 @@ func postLocale(t *testing.T, s *AppServer, lang string) []byte {
 func TestAPILocale(t *testing.T) {
 	s, _, shutdown := newTServer(t, false)
 	defer shutdown()
-	english := localesMap["en-US"]
+	english, err := locales.Entries(locales.English)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	t.Run("English", func(t *testing.T) {
-		var dict map[string]string
-		if err := json.Unmarshal(postLocale(t, s, "en-US"), &dict); err != nil {
-			t.Fatalf("answer is not a flat object of strings: %v", err)
+		rec := postLocale(t, s, "en-US")
+		if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("status %d, content type %q", rec.Code, rec.Header().Get("Content-Type"))
 		}
+		dict := decodeDictionary(t, rec.Body.Bytes())
 		if len(dict) != len(english) {
 			t.Fatalf("answer has %d entries, wanted %d", len(dict), len(english))
 		}
-		for k, tr := range english {
-			if dict[k] != tr.T {
-				t.Fatalf("%q = %q, wanted %q", k, dict[k], tr.T)
+		for k, v := range english {
+			got, ok := dict[k]
+			if !ok || got != v {
+				t.Fatalf("%q = %q (present %v), wanted %q", k, got, ok, v)
 			}
 		}
 	})
 
 	t.Run("sparse language", func(t *testing.T) {
-		ptBR := localesMap["pt-BR"]
+		ptBR, err := locales.Entries("pt-BR")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if len(ptBR) >= len(english) {
 			t.Fatalf("pt-BR has %d entries, no longer a sparse language", len(ptBR))
 		}
-		var dict map[string]string
-		if err := json.Unmarshal(postLocale(t, s, "pt-BR"), &dict); err != nil {
-			t.Fatalf("answer is not a flat object of strings: %v", err)
-		}
+		dict := decodeDictionary(t, postLocale(t, s, "pt-BR").Body.Bytes())
 		if len(dict) != len(english) {
 			t.Fatalf("answer has %d entries, wanted every English key (%d)", len(dict), len(english))
 		}
-		for k, tr := range english {
-			want := tr.T
+		for k, v := range english {
+			want := v
 			if own, ok := ptBR[k]; ok {
-				want = own.T
+				want = own
 			}
-			if dict[k] != want {
-				t.Fatalf("%q = %q, wanted %q", k, dict[k], want)
+			if got, ok := dict[k]; !ok || got != want {
+				t.Fatalf("%q = %q (present %v), wanted %q", k, got, ok, want)
 			}
 		}
 		if dict["Swap"] != "Troca" {
@@ -74,11 +102,34 @@ func TestAPILocale(t *testing.T) {
 
 	t.Run("unknown language", func(t *testing.T) {
 		var resp standardResponse
-		if err := json.Unmarshal(postLocale(t, s, "xx"), &resp); err != nil {
+		if err := json.Unmarshal(postLocale(t, s, "xx").Body.Bytes(), &resp); err != nil {
 			t.Fatalf("error decoding answer: %v", err)
 		}
-		if resp.OK || !strings.Contains(resp.Msg, `no locale for language "xx"`) {
+		if resp.OK || resp.Msg != `no locale for language "xx"` {
 			t.Fatalf("answer = %+v, wanted the unknown-language error", resp)
+		}
+	})
+
+	t.Run("internal failure", func(t *testing.T) {
+		realDictionary := dictionary
+		defer func() { dictionary = realDictionary }()
+		dictionary = func(string) ([]byte, error) { return nil, errors.New("decoding en-US.json: broken") }
+		rec := postLocale(t, s, "en-US")
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status %d, wanted %d", rec.Code, http.StatusInternalServerError)
+		}
+		var resp standardResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("error decoding answer: %v", err)
+		}
+		if resp.OK || strings.Contains(resp.Msg, "no locale") {
+			t.Fatalf("answer = %+v, reported as an unknown language", resp)
+		}
+	})
+
+	t.Run("language list", func(t *testing.T) {
+		if !slices.Equal(s.langs, locales.Languages()) {
+			t.Fatalf("AppServer.langs = %v, wanted %v", s.langs, locales.Languages())
 		}
 	})
 }
