@@ -1,23 +1,27 @@
-import { useState } from 'react'
 import app from '@caribou/shared/application'
 
+// LocaleSelector shows the installed language and switches it. It is disabled
+// while a switch runs; app.changeLocale re-renders the app when the switch
+// starts and ends, so the selection always reads the installed language.
 export default function LocaleSelector () {
-  const [lang, setLang] = useState<string>(app.lang)
+  const disabled = app.switching
 
   const changeLanguage = async (newLang: string) => {
-    await app.changeLocale(newLang)
-    app.reRender()
-    setLang(newLang)
+    try {
+      await app.changeLocale(newLang)
+    } catch (e) {
+      console.error(`switching to ${newLang} failed:`, e)
+    }
   }
 
   return (
     <div className="form-input-bg flex-center form-input-bg p-2 pointer hoverbg"
       onClick={(e) => {
         const select = e.currentTarget.querySelector('select')
-        if (e.target === select) return
+        if (disabled || e.target === select) return
         select.showPicker()
       }}>
-      <select className="pointer" onChange={(e) => changeLanguage(e.target.value)} value={lang}>
+      <select className="pointer" onChange={(e) => changeLanguage(e.target.value)} value={app.lang} disabled={disabled}>
         {Object.keys(localeData).map((key) => (
           <option key={key} value={key}>
             {localeData[key].flag} {localeData[key].name}

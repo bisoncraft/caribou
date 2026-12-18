@@ -45,11 +45,12 @@ interface SelectValueProps<T extends string | number> {
   options: { value: T, label: string }[]
   onChange: (v: T) => void
   label: string
+  disabled?: boolean
 }
 
 // SelectValue shows the current choice with a chevron over an invisible
 // native select, so the platform picker opens on tap.
-function SelectValue<T extends string | number> ({ value, options, onChange, label }: SelectValueProps<T>) {
+function SelectValue<T extends string | number> ({ value, options, onChange, label, disabled }: SelectValueProps<T>) {
   const current = options.find(o => o.value === value)
   return (
     <span className='select-val'>
@@ -57,6 +58,7 @@ function SelectValue<T extends string | number> ({ value, options, onChange, lab
       <select
         value={String(value)}
         aria-label={label}
+        disabled={disabled}
         onChange={e => {
           const o = options.find(x => String(x.value) === e.target.value)
           if (o) onChange(o.value)
@@ -69,7 +71,7 @@ function SelectValue<T extends string | number> ({ value, options, onChange, lab
 }
 
 function LanguageRow () {
-  const [lang, langs, change] = useLocale()
+  const [lang, langs, change, switching] = useLocale()
   if (langs.length === 0) return null
   return (
     <div className='srow'>
@@ -77,7 +79,7 @@ function LanguageRow () {
         <div className='st'>{t('Language')}</div>
         <div className='sd'>{t('Applies across the app, including the unlock screen.')}</div>
       </div>
-      <SelectValue value={lang} label={t('Language')} onChange={change} options={langs.map(l => ({ value: l, label: languageName(l) }))} />
+      <SelectValue value={lang} label={t('Language')} onChange={change} disabled={switching} options={langs.map(l => ({ value: l, label: languageName(l) }))} />
     </div>
   )
 }

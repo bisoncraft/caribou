@@ -1,8 +1,9 @@
 import State from './state'
-import { postJSON } from './http'
 import { PageElement } from './registry'
 
-let translations: Record<string, string> = {}
+// translations has no prototype, so a key such as 'constructor' is looked up
+// in the dictionary alone and never resolves to an inherited member.
+let translations: Record<string, string> = Object.create(null)
 
 // pluralLocale is the locale whose plural rules tplural applies.
 let pluralLocale = 'en-US'
@@ -62,24 +63,55 @@ function setPluralLocale (lang: string) {
   }
 }
 
-export async function loadLocale (lang: string, commitHash: string, skipCache: boolean) {
-  setPluralLocale(lang)
-  if (!skipCache) {
-    const specs = State.fetchLocal(State.localeSpecsKey)
-    if (specs && specs.lang === lang && specs.commitHash === commitHash) {
-      translations = State.fetchLocal(State.localeKey)
-      return
-    }
+/*
+ * loadLocale fetches the UI dictionary for lang and returns it without
+ * installing it. It rejects unless the server answers HTTP 200 with a JSON
+ * object holding at least one member and only string values. The server's
+ * error body ({"ok": false, "msg": ...}) fails that check because ok is a
+ * boolean. The request goes through window.fetch rather than requestJSON,
+ * which would add an ok member to the answer.
+ */
+export async function loadLocale (lang: string): Promise<Record<string, string>> {
+  const resp = await window.fetch('/api/locale', {
+    method: 'POST',
+    headers: new window.Headers({ 'content-type': 'application/json' }),
+    body: JSON.stringify(lang)
+  })
+  if (resp.status !== 200) throw new Error(`locale request failed: HTTP ${resp.status}`)
+  const dict = await resp.json()
+  if (dict === null || typeof dict !== 'object' || Array.isArray(dict)) throw new Error('locale answer is not an object')
+  const entries = Object.entries(dict)
+  if (entries.length === 0) throw new Error('locale answer is empty')
+  for (const [k, v] of entries) {
+    if (typeof v !== 'string') throw new Error(`locale answer has a non-string value for ${JSON.stringify(k)}`)
   }
-
-  translations = await postJSON('/api/locale', lang)
-  State.storeLocal(State.localeSpecsKey, { lang, commitHash })
-  State.storeLocal(State.localeKey, translations)
+  return dict
 }
 
-window.clearLocale = () => {
-  State.removeLocal(State.localeSpecsKey)
-  State.removeLocal(State.localeKey)
+/*
+ * installLocale makes dict the dictionary t() reads and lang the locale whose
+ * plural rules tplural applies. The two change together, and only here, so a
+ * failed or abandoned load leaves both as they were.
+ */
+export function installLocale (lang: string, dict: Record<string, string>) {
+  translations = Object.assign(Object.create(null), dict)
+  setPluralLocale(lang)
+}
+
+/* resetLocale clears the installed dictionary, for tests. */
+export function resetLocale () {
+  translations = Object.create(null)
+  pluralLocale = 'en-US'
+}
+
+// Earlier builds kept the dictionary in localStorage under these keys, keyed
+// by a commit hash that release builds do not have, so a stored dictionary
+// could outlive an upgrade. The dictionary now lives in memory only; the
+// stored copies are removed.
+for (const k of ['localeLK', 'localeSpecsLK']) {
+  try {
+    window.localStorage.removeItem(k)
+  } catch { /* storage unavailable: nothing to remove */ }
 }
 
 /* prep will format the message to the current locale. */
@@ -113,7 +145,10 @@ function textToDOM (s: string) {
 }
 
 const missingTranslations: string[] = []
-let recordMissingTranslations: boolean = State.fetchLocal(State.recordMissingTranslationsLK) || false
+let recordMissingTranslations = false
+try {
+  recordMissingTranslations = State.fetchLocal(State.recordMissingTranslationsLK) || false
+} catch { /* storage unavailable or the flag unreadable: not recording */ }
 
 window.recordMissingTranslations = (enable?: boolean) => {
   enable = enable === undefined ? true : enable

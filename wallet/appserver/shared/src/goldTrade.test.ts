@@ -1,8 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import app from './application'
-import { loadLocale } from './intl'
 import { SupportedAsset } from './registry'
-import { goldEnglishStrings, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
+import { goldEnglishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
 import { IntentsAsset, IntentsSwap } from './intents'
 import { cannotPayFee } from './swap'
 import { leafView, rungName, weightUnit } from './gold'
@@ -15,10 +14,6 @@ import State from './state'
 import { act, renderHook } from '@testing-library/react'
 
 const english = goldEnglishStrings()
-
-vi.mock('./http', () => ({
-  postJSON: vi.fn(async () => english)
-}))
 
 const ethID = 60
 const usdcID = 60003
@@ -75,7 +70,7 @@ const catalog = [
 ]
 
 beforeAll(async () => {
-  await loadLocale('en-US', 'gold-trade-test', true)
+  await loadTestLocale(english)
 })
 
 beforeEach(() => {

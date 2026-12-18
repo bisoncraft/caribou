@@ -13,8 +13,6 @@ export default class State {
   // holding has reached, which marks a newly crossed rung once.
   static goldUnitLK = 'goldUnit'
   static goldRungLK = 'goldRung'
-  static localeSpecsKey = 'localeSpecsLK'
-  static localeKey = 'localeLK'
   static recordMissingTranslationsLK = 'recordMissingTranslationsLK'
 
   static setCookie (cname: string, cvalue: string) {
