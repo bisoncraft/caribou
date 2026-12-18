@@ -448,7 +448,7 @@ function PayRow ({ o, selected, onPick }: { o: PayOption, selected: boolean, onP
         <span className="d-block demi fs14">{assetName(a)}</span>
         <span className="d-block mono fs12 grey">{tradeAmount(bal, a.assetID, ticker, 'floor', unitInfoFor(a))}</span>
         {o.status === 'short' && <span className="d-block fs12 warncolor">{t('Not enough')}</span>}
-        {o.status === 'gas' && <span className="d-block fs12 warncolor">{tvar('Not enough {{ ticker }} for the network fee', { ticker: o.feeTicker })}</span>}
+        {o.status === 'gas' && <span className="d-block fs12 warncolor">{tvar('Not enough {{ ticker }} to cover the network fee.', { ticker: o.feeTicker })}</span>}
       </span>
       {o.usd > 0 && <span className="mono fs14 text-right ms-2">{formatUsd(o.usd, 'floor')}</span>}
     </button>

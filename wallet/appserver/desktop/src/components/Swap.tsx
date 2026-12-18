@@ -602,7 +602,7 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
           className={`swap-id-action ms-2 pointer fs12 ${copiedID === id ? 'tx-amt-pos' : 'grey'}`}
           onClick={e => { e.stopPropagation(); copy(id) }}
         >
-          {copiedID === id ? t('Copied!') : <span className="ico-copy" />}
+          {copiedID === id ? t('Copied') : <span className="ico-copy" />}
         </span>
         {explorer && (
           <a
@@ -621,7 +621,7 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
   const txRow = (label: string, id: string, assetID: number, failed?: boolean) => (
     <Row key={label + id} label={label} tip={t('Click to view the transaction.')}>
       <span className="d-flex align-items-center pointer" onClick={() => openLeg(assetID, id)}>
-        {failed && <span className="errcolor fs11 me-2">{t('failed')}</span>}
+        {failed && <span className="errcolor fs11 me-2">{t('Failed')}</span>}
         <span className="mono fs13 has-tip" aria-label={id}>{Doc.shortenAddress(id)}</span>
         {idActions(id, assetID)}
       </span>
@@ -755,7 +755,7 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
               className={`swap-id-action ms-2 pointer fs12 ${copiedID === swap.recipient ? 'tx-amt-pos' : 'grey'}`}
               onClick={() => copy(swap.recipient)}
             >
-              {copiedID === swap.recipient ? t('Copied!') : <span className="ico-copy" />}
+              {copiedID === swap.recipient ? t('Copied') : <span className="ico-copy" />}
             </span>
           </span>
         </Row>
@@ -766,7 +766,7 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
               className={`swap-id-action ms-2 pointer fs12 ${copiedID === swap.depositAddress ? 'tx-amt-pos' : 'grey'}`}
               onClick={() => copy(swap.depositAddress)}
             >
-              {copiedID === swap.depositAddress ? t('Copied!') : <span className="ico-copy" />}
+              {copiedID === swap.depositAddress ? t('Copied') : <span className="ico-copy" />}
             </span>
           </span>
         </Row>
@@ -778,7 +778,7 @@ function SwapProgress ({ swap, onRefresh, onClose }: SwapProgressProps) {
 
       {active && (
         <div className="grey fs11 px-3 pt-2 text-center">
-          {t('Safe to close — the swap continues in the background and shows under Activity.')}
+          {t('swap_safe_to_close')}
         </div>
       )}
 

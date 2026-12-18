@@ -93,7 +93,7 @@ const PasswordForm = ({ setRegistered, setUsingSeed, setSeed, seed }: PasswordFo
         </div>
         <div>
           <PasswordInput
-            placeholder={t('password again')}
+            placeholder={t('Password again')}
             onChange={(e) => { setPW2(e.target.value); if (err) setErr('') }}
             value={pw2}
             disabled={submitting}

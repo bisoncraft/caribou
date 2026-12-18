@@ -430,7 +430,7 @@ function PayRow ({ o, selected, onPick }: { o: PayOption, selected: boolean, onP
     <>
       <div className='t2 mono'>{tradeAmount(bal, a.assetID, ticker, 'floor', unitInfoFor(a))}</div>
       {o.status === 'short' && <div className='t2 warn'>{t('Not enough')}</div>}
-      {o.status === 'gas' && <div className='t2 warn'>{tvar('Not enough {{ ticker }} for the network fee', { ticker: o.feeTicker })}</div>}
+      {o.status === 'gas' && <div className='t2 warn'>{tvar('Not enough {{ ticker }} to cover the network fee.', { ticker: o.feeTicker })}</div>}
     </>
   )
   return (

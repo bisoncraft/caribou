@@ -51,9 +51,9 @@ export default function RecoverSwapsSheet ({ onClose }: { onClose: () => void })
       }
     >
       <div className='prose'>
-        <p>{t('If swap history was lost, for example after restoring the wallet from a seed, Caribou can try to rebuild it.')}</p>
+        <p>{t('recover_intro')}</p>
         <ul>
-          <li>{t('Recovery sends the recipient addresses of recent outgoing transactions (up to 25 per wallet, across all connected wallets) to the swap service, 1click.chaindefuser.com, asking whether each was a swap deposit address.')}</li>
+          <li>{t('recover_disclosure')}</li>
           <li>{t('Most of these addresses are ordinary payment recipients, not swap deposits, and the service can associate them with one another and with the request origin.')}</li>
           <li>{t("Requests honor the wallet's Tor proxy, if one is configured, which limits network-level association.")}</li>
           <li>{t('The service is rate-limited, so this can take a while.')}</li>

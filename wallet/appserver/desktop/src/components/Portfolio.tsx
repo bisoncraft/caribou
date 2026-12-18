@@ -52,11 +52,11 @@ export default function Portfolio () {
           <table className="asset-table w-100 border-top">
             <thead>
               <tr className="asset-table-header">
-                <th className="asset-th-asset">{t('ASSETS')}</th>
-                <th className="asset-th-num">{t('VALUE')}</th>
-                <th className="asset-th-num">{t('BALANCE')}</th>
-                <th className="asset-th-num">{t('PRICE')}</th>
-                <th className="asset-th-num">{t('PORTFOLIO %')}</th>
+                <th className="asset-th-asset">{t('Assets')}</th>
+                <th className="asset-th-num">{t('Value')}</th>
+                <th className="asset-th-num">{t('Balance')}</th>
+                <th className="asset-th-num">{t('Price')}</th>
+                <th className="asset-th-num">{t('Portfolio %')}</th>
                 <th className="asset-row-actions" aria-hidden />
               </tr>
             </thead>

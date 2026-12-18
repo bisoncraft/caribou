@@ -70,7 +70,7 @@ export default function TxRow ({ item, onSwapHover, swapHighlight }: TxRowProps)
           )}
         </div>
         <div className="grey fs12 mono">
-          {rejected && <span className="errcolor">{t('failed')} · </span>}
+          {rejected && <span className="errcolor">{t('Failed')} · </span>}
           {parts.join(' · ')}
         </div>
       </div>

@@ -301,7 +301,10 @@ export function scan (opts: ScanOptions): ScanResult {
       if (!helperOf(sym)) return
       if (ts.isImportSpecifier(p) || ts.isImportClause(p) || ts.isNamespaceImport(p) || ts.isExportSpecifier(p)) return
       if (ts.isFunctionDeclaration(p) && p.name === id) return
-      if (ts.isTypeQueryNode(p)) return
+      // A type query (typeof t, typeof ns.tvar) is not a runtime use.
+      let q: ts.Node = p
+      while (ts.isQualifiedName(q)) q = q.parent
+      if (ts.isTypeQueryNode(q)) return
       if (ts.isCallExpression(p) && p.expression === id) return
       if (ts.isPropertyAccessExpression(p) && p.name === id && ts.isCallExpression(p.parent) && p.parent.expression === p) return
       errors.push(`${siteOf(sf, id)}: ${id.text} is used as a value; call it with a literal key instead`)

@@ -213,7 +213,7 @@ export default function Send ({ ticker }: SendProps) {
                     disabled={anyActivating}
                   >
                     {activating === v.assetID
-                      ? <><Spinner size={12} className="me-1" />{t('Activating...')}</>
+                      ? <><Spinner size={12} className="me-1" />{t('Activating')}</>
                       : t('Activate')}
                   </button>
                 </div>

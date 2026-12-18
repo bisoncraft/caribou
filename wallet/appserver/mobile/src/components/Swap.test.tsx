@@ -59,7 +59,7 @@ describe('mobile Swap form', () => {
   it('names the fee coin on a disabled button when a token sale cannot pay the network fee', async () => {
     await act(async () => { render(<WithNav nav={fakeNav(vi.fn)}><Swap ticker='USDC' /></WithNav>) })
     await act(async () => { fireEvent.change(screen.getByLabelText('Amount to sell'), { target: { value: '100' } }) })
-    const button = screen.getByRole('button', { name: 'Not enough ETH for the network fee' })
+    const button = screen.getByRole('button', { name: 'Not enough ETH to cover the network fee.' })
     expect(button).toBeDisabled()
   })
 })

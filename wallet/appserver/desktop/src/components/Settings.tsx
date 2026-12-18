@@ -98,7 +98,7 @@ function SendPasswordRow () {
           <PasswordInput
             value={pw}
             onChange={e => setPW(e.target.value)}
-            placeholder={t('current password')}
+            placeholder={t('Current password')}
             disabled={saving}
             autoFocus
           />
@@ -270,7 +270,7 @@ function PasswordRow () {
           <PasswordInput
             value={currentPW}
             onChange={e => setCurrentPW(e.target.value)}
-            placeholder={t('current password')}
+            placeholder={t('Current password')}
             disabled={submitting}
             autoFocus
           />
@@ -279,7 +279,7 @@ function PasswordRow () {
           <PasswordInput
             value={newPW}
             onChange={e => setNewPW(e.target.value)}
-            placeholder={t('new password')}
+            placeholder={t('New password')}
             disabled={submitting}
           />
           {tooShort && <div className="errcolor fs13 pt-1">{tvar('password_min_length', passwordMinLengthArgs)}</div>}
@@ -288,7 +288,7 @@ function PasswordRow () {
           <PasswordInput
             value={confirmPW}
             onChange={e => setConfirmPW(e.target.value)}
-            placeholder={t('new password again')}
+            placeholder={t('New password again')}
             disabled={submitting}
           />
         </div>
@@ -387,7 +387,7 @@ function SeedRow () {
             {t('export_seed_copy_reminder')}
           </div>
           <button type="button" className="feature w-100" onClick={copySeed}>
-            {copied ? t('Copied!') : t('Copy seed')}
+            {copied ? t('Copied') : t('Copy seed')}
           </button>
         </div>
         )

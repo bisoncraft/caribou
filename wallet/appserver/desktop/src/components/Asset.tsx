@@ -324,7 +324,7 @@ export default function Asset ({ ticker }: AssetParams) {
 
         {hasUnavailable && (
           <div className="network-section">
-            <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('BALANCE')}</div>
+            <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('Balance')}</div>
             <div className="network-stat d-flex justify-content-between align-items-center fs14 border-bottom">
               <span className="grey fs13">{t('Available')}</span>
               <span className="mono">{Doc.formatConventionalValue(ta.avail, ta.precision)} {ta.ticker}</span>
@@ -346,7 +346,7 @@ export default function Asset ({ ticker }: AssetParams) {
 
         {isMultiNet && (
           <div className="network-section">
-            <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('NETWORK BALANCES')}</div>
+            <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('Network balances')}</div>
             {ta.variants.map(v => {
               const netAsset = networkAsset(v)
               const vConvFactor = v.ui.conventional.conversionFactor
@@ -376,7 +376,7 @@ export default function Asset ({ ticker }: AssetParams) {
         )}
 
         <div className="network-section">
-          <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('TRANSACTIONS')}</div>
+          <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('Transactions')}</div>
           {loadingTxns
             ? <div className="flex-center py-4"><Spinner size={20} /></div>
             : txItems.length === 0

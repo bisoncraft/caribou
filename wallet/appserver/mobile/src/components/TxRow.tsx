@@ -74,7 +74,7 @@ export function TxRow ({ item, onOpen, showNetwork }: TxRowProps) {
           )}
         </div>
         <div className='ts mono ellipsis'>
-          {rejected && <span className='err'>{t('failed')} · </span>}
+          {rejected && <span className='err'>{t('Failed')} · </span>}
           {parts.join(' · ')}
         </div>
       </div>

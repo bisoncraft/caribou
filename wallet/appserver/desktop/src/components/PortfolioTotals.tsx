@@ -26,11 +26,11 @@ export default function PortfolioTotals ({ totals }: PortfolioTotalsProps) {
     <div className="portfolio-totals text-center">
       <div className="portfolio-totals-heading fs42 demi">{Doc.formatUSD(total)}</div>
       <div className="portfolio-totals-stats d-flex justify-content-center align-items-center">
-        <span className="portfolio-stat fs14 grey">{tvar('{{ n }} Assets', { n: String(numWallets) })}</span>
+        <span className="portfolio-stat fs14 grey">{tvar('{{ n }} assets', { n: String(numWallets) })}</span>
         <span className="portfolio-stat-sep mx-2" />
-        <span className="portfolio-stat fs14 grey">{tvar('{{ amt }} Available', { amt: Doc.formatUSD(available) })}</span>
+        <span className="portfolio-stat fs14 grey">{tvar('{{ amt }} available', { amt: Doc.formatUSD(available) })}</span>
         <span className="portfolio-stat-sep mx-2" />
-        <span className="portfolio-stat fs14 grey">{tvar('{{ pct }}% Locked', { pct: String(lockedPct) })}</span>
+        <span className="portfolio-stat fs14 grey">{tvar('{{ pct }}% locked', { pct: String(lockedPct) })}</span>
       </div>
     </div>
   )

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"unicode"
 
 	"golang.org/x/text/language"
 )
@@ -213,8 +214,11 @@ func TestDecode(t *testing.T) {
 }
 
 // renamed maps an English key to the key that replaced it, for keys the
-// other languages translate. M4 adds "Copied!": "Copied".
-var renamed = map[string]string{}
+// other languages translate. The translation moves to the new key with its
+// value unchanged.
+var renamed = map[string]string{
+	"Copied!": "Copied",
+}
 
 // baselinePairs are the other languages' entries as converted from the Go
 // maps in M1. Apart from the renames above, every pair must stay exactly as it
@@ -409,6 +413,193 @@ func TestPlaceholderSyntax(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// twinSpace is the whitespace class of JavaScript's \s, so twinKey groups
+// texts as the twin report that chose the groups did.
+const twinSpace = `[\t\n\v\f\r \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}]`
+
+var (
+	twinPlaceholder = regexp.MustCompile(`\{\{` + twinSpace + `*([A-Za-z0-9_]+)` + twinSpace + `*\}\}`)
+	twinSeparator   = regexp.MustCompile(`[—:·()]`)
+	twinPunctuation = regexp.MustCompile(`[.!?,…]`)
+	twinSpaces      = regexp.MustCompile(twinSpace + `+`)
+)
+
+// twinKey is the form two texts share when they differ only by case,
+// punctuation or placeholder spacing.
+func twinKey(s string) string {
+	s = strings.ToLower(s)
+	s = twinPlaceholder.ReplaceAllString(s, "{$1}")
+	s = twinSeparator.ReplaceAllString(s, " ")
+	s = twinPunctuation.ReplaceAllString(s, "")
+	return strings.TrimSpace(twinSpaces.ReplaceAllString(s, " "))
+}
+
+// twinSet is a set of English texts that share a twin key but are separate
+// messages, listed exactly, with the reason they differ.
+type twinSet struct {
+	texts  []string
+	reason string
+}
+
+// distinctTwins are the twin sets allowed in English.
+var distinctTwins = []twinSet{
+	{[]string{"Available", "Available:"}, "the colon form is an inline label before an amount"},
+	{[]string{"Pending", "pending"}, "the lowercase form is the transaction line's fragment in place of the age"},
+	{[]string{"Word", "word"}, "the lowercase form is a count noun beside \"words\"; the capital is the quiz label before the word number"},
+	{[]string{"Networks", "networks"}, "the lowercase form is a count noun beside \"network\""},
+	{[]string{"Swapping", "Swapping..."}, "the ellipsis form is the busy label of the swap action; the other is a step and status name"},
+	{[]string{"To", "to"}, "the lowercase form is a preposition before an address; the capital is a field label"},
+	{[]string{"Price", "price"}, "the lowercase form is a caption after a figure"},
+	{[]string{"Assets", "assets"}, "the lowercase form is a count noun beside \"asset\""},
+	{[]string{"Network", "Network:", "network"}, "the colon form is an inline label; the lowercase form is a count noun"},
+}
+
+// twinErrors groups the effective texts of non-gold English entries by twin
+// key and reports each group of more than one text that no distinctTwins
+// entry covers. gold_ entries hold deliberate position variants that
+// gold.test.ts governs. Until every missing English entry is added, a group
+// may hold only part of its allowed set.
+func twinErrors(english map[string]string, allowed []twinSet) []string {
+	groups := map[string]map[string]bool{}
+	for k, v := range english {
+		if strings.HasPrefix(k, "gold_") {
+			continue
+		}
+		text := v
+		if text == "" {
+			text = k
+		}
+		key := twinKey(text)
+		if groups[key] == nil {
+			groups[key] = map[string]bool{}
+		}
+		groups[key][text] = true
+	}
+	var errs []string
+	for _, key := range slices.Sorted(maps.Keys(groups)) {
+		texts := slices.Sorted(maps.Keys(groups[key]))
+		if len(texts) < 2 {
+			continue
+		}
+		covered := slices.ContainsFunc(allowed, func(a twinSet) bool {
+			for _, text := range texts {
+				if !slices.Contains(a.texts, text) {
+					return false
+				}
+			}
+			return true
+		})
+		if !covered {
+			errs = append(errs, fmt.Sprintf("%q are one message in different spellings; merge them or list them as distinct", texts))
+		}
+	}
+	return errs
+}
+
+// TestTwins requires English texts that differ only by case, punctuation or
+// placeholder spacing to be one entry, unless distinctTwins lists them.
+func TestTwins(t *testing.T) {
+	for _, a := range distinctTwins {
+		if len(a.texts) < 2 || !slices.IsSorted(a.texts) || a.reason == "" {
+			t.Errorf("distinct twins %q: want two or more sorted texts and a reason", a.texts)
+		}
+		for _, text := range a.texts {
+			if twinKey(text) != twinKey(a.texts[0]) {
+				t.Errorf("distinct twins %q: %q is not a twin of %q", a.texts, text, a.texts[0])
+			}
+		}
+	}
+	english, err := Entries(English)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range twinErrors(english, distinctTwins) {
+		t.Error(e)
+	}
+
+	// A spelling outside an allowed set fails, as does a twin with no entry.
+	for _, tc := range []struct {
+		english map[string]string
+		want    int
+	}{
+		{map[string]string{"Copied": "", "Copied!": ""}, 1},
+		{map[string]string{"{{ name }} Network": "", "{{name}} Network": ""}, 1},
+		{map[string]string{"Safe to close — the swap continues.": "", "swap_safe": "Safe to close. The swap continues."}, 1},
+		{map[string]string{"Price": "", "price": "", "PRICE": ""}, 1},
+		{map[string]string{"Price": "", "price": ""}, 0},
+		{map[string]string{"Network:": "", "Network": ""}, 0},
+		{map[string]string{"gold_a_one": "a ring", "gold_a_other": "A ring"}, 0},
+	} {
+		if got := twinErrors(tc.english, distinctTwins); len(got) != tc.want {
+			t.Errorf("twinErrors(%v) = %q, want %d errors", tc.english, got, tc.want)
+		}
+	}
+}
+
+// allCaps lists English texts allowed to have no lowercase letter and two or
+// more capitals, such as an acronym on its own. Capitals for emphasis come
+// from CSS (text-transform), which translations then follow.
+var allCaps = map[string]bool{}
+
+// allCapsErrors reports each English effective text that, without its
+// placeholders, has no lowercase letter and at least two capitals.
+func allCapsErrors(english map[string]string, allowed map[string]bool) []string {
+	var errs []string
+	for _, k := range slices.Sorted(maps.Keys(english)) {
+		text := english[k]
+		if text == "" {
+			text = k
+		}
+		var lower, upper int
+		for _, r := range placeholderAny.ReplaceAllString(text, "") {
+			switch {
+			case unicode.IsLower(r):
+				lower++
+			case unicode.IsUpper(r):
+				upper++
+			}
+		}
+		if lower == 0 && upper >= 2 && !allowed[text] {
+			errs = append(errs, fmt.Sprintf("%q is in capitals; write it in sentence case and uppercase it with CSS", text))
+		}
+	}
+	return errs
+}
+
+var placeholderAny = regexp.MustCompile(`\{\{[^{}]*\}\}`)
+
+// TestAllCaps requires English text in sentence case. Unicode case mapping in
+// CSS uppercases any script, and screen readers read the sentence-case text.
+func TestAllCaps(t *testing.T) {
+	english, err := Entries(English)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range allCapsErrors(english, allCaps) {
+		t.Error(e)
+	}
+	for _, tc := range []struct {
+		text string
+		want int
+	}{
+		{"TOTAL VALUE", 1},
+		{"PORTFOLIO %", 1},
+		{"{{ ticker }} BALANCE", 1},
+		{"Total value", 0},
+		{"Portfolio %", 0},
+		{"{{ ticker }}", 0},
+		{"X", 0},
+		{"BTC", 1},
+	} {
+		if got := allCapsErrors(map[string]string{tc.text: ""}, allCaps); len(got) != tc.want {
+			t.Errorf("allCapsErrors(%q) = %q, want %d errors", tc.text, got, tc.want)
+		}
+	}
+	if got := allCapsErrors(map[string]string{"BTC": ""}, map[string]bool{"BTC": true}); len(got) != 0 {
+		t.Errorf("an allowed acronym fails: %q", got)
 	}
 }
 

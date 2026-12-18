@@ -290,7 +290,7 @@ describe('mobile Buy gold', () => {
     const rows = screen.getAllByRole('radio')
     expect(rows.map(r => r.textContent)).toEqual([
       expect.stringMatching(/^Bitcoin.*Not enough\$1,000\.00$/),
-      expect.stringMatching(/^USD Coin.*Not enough ETH for the network fee\$500\.00$/)
+      expect.stringMatching(/^USD Coin.*Not enough ETH to cover the network fee\.\$500\.00$/)
     ])
     expect(rows.every(r => (r as HTMLButtonElement).disabled)).toBe(true)
     expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled()
