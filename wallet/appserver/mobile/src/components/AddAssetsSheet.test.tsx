@@ -72,3 +72,20 @@ describe('AddAssetsSheet focused on one asset', () => {
     expect(within(sheet).getByRole('button', { name: 'Add it' })).toBeInTheDocument()
   })
 })
+
+describe('AddAssetsSheet network picker', () => {
+  // The button counts the networks selected: Ethereum, the priority network,
+  // starts selected.
+  it('counts the networks selected on the activate button', () => {
+    render(<AddAssetsSheet onClose={vi.fn()} />)
+    const sheet = screen.getByRole('dialog')
+    fireEvent.click(within(sheet).getByText('USD Coin'))
+    expect(within(sheet).getByRole('button', { name: 'Activate on 1 network' })).toBeDefined()
+    fireEvent.click(within(sheet).getByRole('checkbox', { name: /Polygon/ }))
+    expect(within(sheet).getByRole('button', { name: 'Activate on 2 networks' })).toBeDefined()
+    fireEvent.click(within(sheet).getByRole('checkbox', { name: /Polygon/ }))
+    fireEvent.click(within(sheet).getByRole('checkbox', { name: /Ethereum/ }))
+    const none = within(sheet).getByRole('button', { name: 'Activate on 0 networks' })
+    expect(none.hasAttribute('disabled')).toBe(true)
+  })
+})

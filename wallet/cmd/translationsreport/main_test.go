@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -27,64 +30,131 @@ func TestWriteWorksheetsStopsOnRegistrationError(t *testing.T) {
 	}
 }
 
+// TestWriteWorksheets checks each language's worksheet against its file: the
+// UI rows are exactly the English keys the language lacks, none at all for a
+// language that lacks none, each with its English text.
 func TestWriteWorksheets(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "worksheets")
 	if err := writeWorksheets(dir); err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "pt-BR.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	entries, problems := readWorksheet(b)
-	if len(problems) == 0 {
-		t.Fatal("a fresh worksheet has empty translations, which -format must reject")
-	}
-	var swap, send bool
-	for _, e := range entries {
-		if e.Context != "js" {
-			continue
-		}
-		switch e.ID {
-		case "Swap":
-			swap = true // pt-BR has it
-		case "Send":
-			send = e.English == "Send"
-		}
-	}
-	if swap || !send {
-		t.Fatalf("pt-BR worksheet: Swap listed %v, Send listed with its English text %v", swap, send)
-	}
-	// The English column is the text: the value, or the key when the value is
-	// "" (a sentence key).
 	english, err := locales.Entries(locales.English)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if english["Send"] != "" {
-		t.Fatalf(`en-US "Send" = %q, wanted "" so this test covers a sentence key`, english["Send"])
-	}
-	var shortKeys int
-	for _, e := range entries {
-		if e.Context != "js" {
+	// rows holds every language's UI rows, for the cases below.
+	rows := make(map[string]map[string]*WorksheetEntry)
+	for _, lang := range locales.Languages() {
+		if lang == locales.English {
 			continue
 		}
-		want, ok := english[e.ID]
-		if !ok {
-			t.Fatalf("worksheet row %q is not an English key", e.ID)
+		own, err := locales.Entries(lang)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if want == "" {
-			want = e.ID
-		} else {
-			shortKeys++
+		b, err := os.ReadFile(filepath.Join(dir, lang+".json"))
+		if err != nil {
+			t.Fatal(err)
 		}
-		if e.English != want {
-			t.Fatalf("worksheet row %q has English %q, wanted %q", e.ID, e.English, want)
+		// The worksheet is a JSON array, [] for a language that lacks nothing;
+		// null fails -format.
+		var raw []json.RawMessage
+		if err := json.Unmarshal(b, &raw); err != nil || raw == nil {
+			t.Fatalf("%s: worksheet is not a JSON array (error %v): %.40q", lang, err, b)
+		}
+		// Every fresh row has a blank translation, so the reader reports
+		// exactly one empty translation per row and nothing else.
+		entries, problems := readWorksheet(b)
+		if len(entries) != len(raw) {
+			t.Fatalf("%s: reader returned %d of %d rows", lang, len(entries), len(raw))
+		}
+		wantProblems := make([]string, 0, len(entries))
+		for i, e := range entries {
+			if e.Translation != "" {
+				t.Fatalf("%s: row %d (%q) has translation %q in a fresh worksheet", lang, i+1, e.ID, e.Translation)
+			}
+			wantProblems = append(wantProblems, fmt.Sprintf("row %d (id %+q): empty translation", i+1, e.ID))
+		}
+		if !slices.Equal(problems, wantProblems) {
+			t.Fatalf("%s: reader problems %q, wanted only the %d empty translations", lang, problems, len(entries))
+		}
+		got := make(map[string]*WorksheetEntry)
+		for _, e := range entries {
+			if e.Context != "js" {
+				continue
+			}
+			if _, dup := got[e.ID]; dup {
+				t.Fatalf("%s: %q listed twice", lang, e.ID)
+			}
+			got[e.ID] = e
+		}
+		rows[lang] = got
+		for k, v := range english {
+			_, listed := got[k]
+			if lacks := own[k] == ""; listed != lacks {
+				t.Fatalf("%s: %q listed %v, wanted %v", lang, k, listed, lacks)
+			}
+			// The English column is the text: the value, or the key when the
+			// value is "" (a sentence key).
+			want := v
+			if want == "" {
+				want = k
+			}
+			if listed && got[k].English != want {
+				t.Fatalf("%s: %q has English %q, wanted %q", lang, k, got[k].English, want)
+			}
+		}
+		if len(got) != len(english)-len(own) {
+			t.Fatalf("%s: %d rows, wanted %d English keys less %d translated", lang, len(got), len(english), len(own))
 		}
 	}
-	if shortKeys == 0 {
-		t.Fatal("no worksheet row with English text distinct from its key")
+
+	// The cases take their example keys from the current files, so a
+	// translation added later moves the example rather than failing the
+	// test; a case no key satisfies is skipped.
+	keys := slices.Sorted(maps.Keys(english))
+	find := func(want func(lang, key string) bool) (string, string) {
+		for _, lang := range locales.Languages() {
+			for _, k := range keys {
+				if lang != locales.English && want(lang, k) {
+					return lang, k
+				}
+			}
+		}
+		return "", ""
 	}
+	listed := func(lang, k string) bool { return rows[lang][k] != nil }
+	t.Run("untranslated sentence key", func(t *testing.T) {
+		lang, k := find(func(lang, k string) bool { return english[k] == "" && listed(lang, k) })
+		if lang == "" {
+			t.Skip("every language translates every sentence key")
+		}
+		if got := rows[lang][k].English; got != k {
+			t.Fatalf("%s: %q has English %q, wanted the key", lang, k, got)
+		}
+	})
+	t.Run("untranslated short key", func(t *testing.T) {
+		lang, k := find(func(lang, k string) bool { return english[k] != "" && listed(lang, k) })
+		if lang == "" {
+			t.Skip("every language translates every short key")
+		}
+		if got := rows[lang][k].English; got != english[k] || got == k {
+			t.Fatalf("%s: %q has English %q, wanted its text %q", lang, k, got, english[k])
+		}
+	})
+	t.Run("translated key", func(t *testing.T) {
+		lang, k := find(func(lang, k string) bool { return !listed(lang, k) })
+		if lang == "" {
+			t.Skip("no language translates any key")
+		}
+		own, err := locales.Entries(lang)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if own[k] == "" {
+			t.Fatalf("%s: %q is not on the worksheet but has no translation", lang, k)
+		}
+	})
 }
 
 // writeReport writes a worksheet named for pt-BR and returns its path.

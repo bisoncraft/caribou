@@ -82,35 +82,39 @@ func TestAPILocale(t *testing.T) {
 		}
 	})
 
-	t.Run("sparse language", func(t *testing.T) {
-		ptBR, err := locales.Entries("pt-BR")
-		if err != nil {
-			t.Fatal(err)
+	// Every other language is served as English overlaid with the language's
+	// own entries, whichever keys it has translated so far. TestMerge in the
+	// locales package covers the overlay itself on synthetic files: an
+	// untranslated sentence key served as "", an untranslated short key as
+	// its English text, a translated key as its translation.
+	for _, lang := range locales.Languages() {
+		if lang == locales.English {
+			continue
 		}
-		if len(ptBR) >= len(english) {
-			t.Fatalf("pt-BR has %d entries, no longer a sparse language", len(ptBR))
-		}
-		dict := decodeDictionary(t, postLocale(t, s, "pt-BR").Body.Bytes())
-		if len(dict) != len(english) {
-			t.Fatalf("answer has %d entries, wanted every English key (%d)", len(dict), len(english))
-		}
-		for k, v := range english {
-			want := v
-			if own, ok := ptBR[k]; ok {
-				want = own
+		t.Run(lang, func(t *testing.T) {
+			own, err := locales.Entries(lang)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if got, ok := dict[k]; !ok || got != want {
-				t.Fatalf("%q = %q (present %v), wanted %q", k, got, ok, want)
+			rec := postLocale(t, s, lang)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status %d", rec.Code)
 			}
-		}
-		if dict["Swap"] != "Troca" {
-			t.Fatalf(`"Swap" = %q, wanted the pt-BR text`, dict["Swap"])
-		}
-		// An untranslated sentence key is served as English serves it.
-		if got, ok := dict["Send"]; !ok || got != "" {
-			t.Fatalf(`"Send" = %q (present %v), wanted "" as in English`, got, ok)
-		}
-	})
+			dict := decodeDictionary(t, rec.Body.Bytes())
+			if len(dict) != len(english) {
+				t.Fatalf("answer has %d entries, wanted every English key (%d)", len(dict), len(english))
+			}
+			for k, v := range english {
+				want := v
+				if text := own[k]; text != "" {
+					want = text
+				}
+				if got, ok := dict[k]; !ok || got != want {
+					t.Fatalf("%q = %q (present %v), wanted %q", k, got, ok, want)
+				}
+			}
+		})
+	}
 
 	t.Run("unknown language", func(t *testing.T) {
 		var resp standardResponse

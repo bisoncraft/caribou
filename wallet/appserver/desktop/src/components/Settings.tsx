@@ -1,5 +1,5 @@
 import { useState, FormEvent, ReactNode } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural, tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import PasswordInput from './PasswordInput'
 import Spinner from './Spinner'
@@ -205,7 +205,7 @@ function AutoLockRow () {
           onChange={e => pick(Number(e.target.value))}
         >
           {options.map(m => (
-            <option key={m} value={m}>{m === 0 ? t('Never') : tvar('auto_lock_minutes', { n: String(m) })}</option>
+            <option key={m} value={m}>{m === 0 ? t('Never') : tplural('auto_lock_minutes', m, { n: String(m) })}</option>
           ))}
         </select>
       </div>

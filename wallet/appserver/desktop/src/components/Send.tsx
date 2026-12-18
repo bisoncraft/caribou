@@ -1,5 +1,5 @@
 import { useEffect, useState, FormEvent, KeyboardEvent } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural, tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { postJSON } from '@caribou/shared/http'
 import { AssetVariant, networkID, networkAsset, isVariantActive } from '@caribou/shared/assets'
@@ -145,7 +145,7 @@ export default function Send ({ ticker }: SendProps) {
                 <div className="flex-grow-1">
                   <div className="fs14 demi">{item.ticker}</div>
                   <div className="grey fs12">
-                    {fundedVariants} {fundedVariants === 1 ? t('network') : t('networks')}
+                    {tplural('send_network_count', fundedVariants, { n: String(fundedVariants) })}
                   </div>
                 </div>
                 <div className="text-right">

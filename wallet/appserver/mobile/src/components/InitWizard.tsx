@@ -1,5 +1,5 @@
 import { useMemo, useState, FormEvent } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural, tvar } from '@caribou/shared/intl'
 import { postJSON } from '@caribou/shared/http'
 import { passwordTooShort, passwordMinLengthArgs } from '@caribou/shared/password'
 import { normalizeSeed, seedWordCount } from '@caribou/shared/seed'
@@ -98,7 +98,7 @@ function SeedInput ({ setSeed, goBack }: SeedInputProps) {
           />
         </div>
         <div className='grey fs13 mt8 ms4'>
-          {wordCount > 0 && `${wordCount} ${wordCount === 1 ? t('word') : t('words')}`}
+          {wordCount > 0 && tplural('seed_word_count', wordCount, { n: String(wordCount) })}
         </div>
         {err && <div className='err-box mt12' aria-live='polite'>{err}</div>}
         <button className='btn mt-auto' type='submit' disabled={wordCount === 0 || submitting}>

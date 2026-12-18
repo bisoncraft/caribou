@@ -1,4 +1,4 @@
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
 import { networkList, NetworkSummary } from '@caribou/shared/assets'
@@ -19,8 +19,6 @@ function NetworkCard ({ n }: { n: NetworkSummary }) {
     }
   }
 
-  const assetWord = n.assetCount === 1 ? t('asset') : t('assets')
-
   const shownAssets = n.supportedAssets.length > MAX_ASSET_ICONS
     ? n.supportedAssets.slice(0, MAX_ASSET_ICONS - 1)
     : n.supportedAssets
@@ -30,7 +28,7 @@ function NetworkCard ({ n }: { n: NetworkSummary }) {
     <button type="button" className="network-card d-flex flex-column border pointer text-left" onClick={onClick}>
       <div className="fs18 demi">{n.name}</div>
       <div className="fs13 grey">
-        {tvar('Supports {{ count }} {{ assetWord }}', { count: String(n.assetCount), assetWord })}
+        {tplural('networks_supported_assets', n.assetCount, { n: String(n.assetCount) })}
       </div>
       <div className="network-card-assets d-flex align-items-center">
         {shownAssets.map((a, i) => (

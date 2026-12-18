@@ -141,7 +141,8 @@ UTXO assets:
 
 ### Translations
 
-Every supported language is complete when the branch is forked. The
+Every supported language is complete when the branch is forked, apart from
+plural rows deferred for the language (below). The
 supported languages are the tags in `languages` in
 `wallet/appserver/locales/locales.go`, one `<lang>.json` file each.
 Translation takes lead time, so
@@ -153,20 +154,30 @@ keys up in the map that `POST /api/locale` returns, and that map holds only
 the keys defined in English (`wallet/appserver/locales/en-US.json`). A key
 used in code but missing from English displays its own text in every
 language, and `translationsreport` does not see it. `tplural()` never looks up
-the key it is given: it appends the count's plural category in the active
-language (`_zero`, `_one`, `_two`, `_few`, `_many` or `_other`) and falls
-back to the `_other` form.
+the key it is given: in every language it appends `_one` for a count of
+exactly 1 shown without decimals and `_other` for any other count, the
+English plural rules, and falls back to `_other` for a key with no `_one`
+form.
 
 - [ ] Every key passed to those functions in `desktop/src`, `mobile/src` and
       `shared/src` has an English entry. That includes keys reached through
       label maps: theme, sidebar, activity filter and transaction type
       labels. For a `tplural()` key the entries are the suffixed keys:
-      English supplies every form the UI can reach, and always `_other`.
-      Other languages translate the English key set; forms specific to a
-      language, such as Polish `_few`, wait for plural work that is not
-      scheduled.
-- [ ] Every language translates every English key and every core
-      notification. `go run ./wallet/cmd/translationsreport` writes
+      English supplies `_other`, and `_one` where the wording differs at 1.
+      A language translates the same two forms, chosen by English rules.
+      Where those two cannot be right for the language (Polish and Arabic,
+      and Portuguese at 0 and for fractions; see "Adding a string" in
+      `docs/desktop-ui-dev.md`), its plural rows are deferred: they stay
+      untranslated and those strings show English until per-language plural
+      forms are supported. The rows whose `id` ends in `_one` or `_other`
+      are the plural rows. Two texts shown only for counts above one,
+      `activate_available_networks` (`{{ ticker }} · available on {{ n }}
+      networks`) and `{{ n }} networks`, need wording that suits every such
+      count in a language with more than one form above one (Arabic has
+      separate forms for 2, 3 to 10, 11 to 99 and 100), or the same deferral.
+- [ ] Every language translates every English key, apart from its deferred
+      plural rows, and every core notification.
+      `go run ./wallet/cmd/translationsreport` writes
       `worksheets/<lang>.json` with each language's missing entries.
       Changing the English text of a core notification needs a `Version`
       bump on its `subject` or `template` in `originLocale`
@@ -174,7 +185,11 @@ back to the `_other` form.
       is then reported as missing, and the entry `-format` prints for it
       carries the new `Version`. Once the `translation` fields are filled in,
       `go run ./wallet/cmd/translationsreport -format worksheets/<lang>.json`
-      checks every row and prints the entries:
+      checks every row and prints the entries. It rejects a row with an
+      empty translation and then prints nothing, so deferred rows are
+      removed from the copy of the worksheet passed to `-format`; their
+      entries stay absent from the language's file, and the next worksheet
+      lists them again. The printed entries go in place as follows:
   - `js` entries, printed as JSON members with a comma between each, go in
     `wallet/appserver/locales/<lang>.json`. Add a comma after the file's
     last member, paste the block before the closing brace, then run

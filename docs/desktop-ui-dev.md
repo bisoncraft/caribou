@@ -229,11 +229,30 @@ left behind by a removed call fails it too.
      `"Activate {{ name }}": ""`. Placeholders are written `{{ name }}`, one
      space on each side, and the names passed must be exactly the text's
      placeholders.
-   - `tplural('slug', n, args)` shows `slug_` followed by the count's plural
-     category in the active language, falling back to `slug_other`. The
-     server sends a language only the keys English has, and English has only
-     `_one` and `_other` forms, so a category English lacks (`_zero`, `_two`,
-     `_few` or `_many`) always shows `slug_other` today. The coverage test
+   - `tplural('slug', n, args, fractionDigits)` shows `slug_one` for a count
+     of exactly 1 shown without decimals and `slug_other` for any other
+     count, in every language, falling back to `slug_other` for a slug with
+     no `_one` form. The choice follows `n` rounded to `fractionDigits`
+     decimals (default 0), not the text passed in `args`:
+     `tplural('x', 1, { n: '1.0' })` picks `x_one`, and 1.2 at the default
+     precision picks as 1. Pass the number rounded as it is shown and the
+     number of decimals actually shown, as `formatArea` in
+     `shared/src/gold.ts` does with its rounded figure:
+     `tplural('gold_area_acre', n.value, { n: n.text }, n.decimals)`.
+     English rules apply in every language because the server sends a
+     language only the keys English has, and English has only `_one` and
+     `_other` forms. The translation worksheet lists each English key on its
+     own, so a language translates exactly those two forms, chosen by English
+     rules. Where a language cannot be right with them (Polish uses one form
+     for 2 to 4 and another for 5 to 21; Arabic has its own forms for 0, 2, 3
+     to 10 and 11 to 99; Portuguese takes the singular at 0 and for fractions
+     below 2), its plural rows are deferred: they stay untranslated and those
+     strings show English until per-language plural forms are supported (see
+     below for the worksheet). Texts shown only for counts above one, such as
+     `activate_available_networks` and `{{ n }} networks`, are right in
+     English but need wording that suits every count above one in a
+     language with several forms there (Arabic at 2, 3 to 10, 11 to 99 and
+     100), or the same deferral. The coverage test
      counts a call as asking for `slug_one` and `slug_other`, each a short key
      with text. The names passed must equal the union of the placeholders
      across the forms, and a form may use fewer:
@@ -274,8 +293,15 @@ entry, is logged once, and `window.dumpMissingTranslations()` downloads those
 keys as a JSON array. The keys each language has yet to translate come from
 `go run ./wallet/cmd/translationsreport`, run from the repository root: it
 writes one worksheet per language into `worksheets/`, and `-format` checks a
-filled worksheet and prints its entries. A rerun overwrites the worksheets of
-the same names, so filled worksheets belong elsewhere first.
+filled worksheet and prints its entries. `-format` rejects a row with an
+empty translation and then prints nothing, so a language's deferred plural
+rows (the rows whose `id` ends in `_one` or `_other`) are removed from the
+copy of the worksheet passed to it, together with
+`activate_available_networks` and `{{ n }} networks` when those are deferred
+too; those entries stay absent from the language's file, and the next
+worksheet lists them again. A rerun overwrites
+the worksheets of the same names, so filled worksheets belong elsewhere
+first.
 
 The dictionaries are embedded, so `caribou` must be rebuilt and restarted after
 an entry under `wallet/appserver/locales` changes before the entry is returned

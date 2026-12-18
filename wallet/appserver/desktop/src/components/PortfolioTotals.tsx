@@ -1,4 +1,4 @@
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural, tvar } from '@caribou/shared/intl'
 import Doc from '@caribou/shared/doc'
 import { PortfolioTotals as PortfolioTotalsData } from '@caribou/shared/registry'
 
@@ -26,7 +26,7 @@ export default function PortfolioTotals ({ totals }: PortfolioTotalsProps) {
     <div className="portfolio-totals text-center">
       <div className="portfolio-totals-heading fs42 demi">{Doc.formatUSD(total)}</div>
       <div className="portfolio-totals-stats d-flex justify-content-center align-items-center">
-        <span className="portfolio-stat fs14 grey">{tvar('{{ n }} assets', { n: String(numWallets) })}</span>
+        <span className="portfolio-stat fs14 grey">{tplural('portfolio_asset_count', numWallets, { n: String(numWallets) })}</span>
         <span className="portfolio-stat-sep mx-2" />
         <span className="portfolio-stat fs14 grey">{tvar('{{ amt }} available', { amt: Doc.formatUSD(available) })}</span>
         <span className="portfolio-stat-sep mx-2" />

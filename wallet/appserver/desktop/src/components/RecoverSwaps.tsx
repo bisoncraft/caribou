@@ -1,5 +1,5 @@
 import { FormEvent, useState } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { postJSON } from '@caribou/shared/http'
 import Spinner from './Spinner'
@@ -73,7 +73,7 @@ export default function RecoverSwaps () {
           <>
             <div className="p-3 fs13 text-center">
               {found > 0
-                ? tvar('Recovered {{ n }} swap record(s).', { n: String(found) })
+                ? tplural('recover_swaps_found', found, { n: String(found) })
                 : t('No additional swap records were found.')}
             </div>
             <div className="p-3 pt-0">

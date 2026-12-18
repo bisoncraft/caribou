@@ -4,9 +4,6 @@ import State from './state'
 // in the dictionary alone and never resolves to an inherited member.
 let translations: Record<string, string> = Object.create(null)
 
-// pluralLocale is the locale whose plural rules tplural applies.
-let pluralLocale = 'en-US'
-
 /*
  * t translates slug. A dictionary value of "" means the text is the key
  * itself, as for every English sentence key, so the key is returned for an
@@ -27,12 +24,15 @@ export function tvar (slug: string, args: Record<string, string>): string {
 }
 
 /*
- * tplural translates a string whose wording depends on a count. The slug is
- * suffixed with the count's plural category in the active locale (_zero,
- * _one, _two, _few, _many or _other) and falls back to the _other form when
- * the locale's form is not translated. n is the count as displayed and
- * fractionDigits the number of decimals it is displayed with, since plural
- * rules can differ between "1" and "1.0".
+ * tplural translates a string whose wording depends on a count: slug_one or
+ * slug_other, chosen by English plural rules in every language. The server
+ * sends a language only the keys English has, English has only _one and
+ * _other forms, and no language file holds another plural form, so the
+ * active language's own rules could only pick an English form by the wrong
+ * rule or name a form that cannot exist: Chinese has a single category, so a
+ * one-minute gold trade would read "about 1 minutes". A slug with no _one
+ * form falls back to _other. n is the count as displayed and fractionDigits
+ * the number of decimals it is displayed with, since "1.0" takes _other.
  */
 export function tplural (slug: string, n: number, args: Record<string, string> = {}, fractionDigits = 0): string {
   const key = `${slug}_${pluralCategory(n, fractionDigits)}`
@@ -42,25 +42,16 @@ export function tplural (slug: string, n: number, args: Record<string, string> =
   return stringTemplateParser(t(found ? key : `${slug}_other`), args)
 }
 
-const pluralRulesCache: Record<string, Intl.PluralRules> = {}
+const pluralRulesCache: Record<number, Intl.PluralRules> = {}
 
-/* pluralCategory is the plural category of n in the active locale. */
-export function pluralCategory (n: number, fractionDigits = 0): string {
-  const k = `${pluralLocale}-${fractionDigits}`
-  let rules = pluralRulesCache[k]
+/* pluralCategory is the English plural category of n, "one" or "other". */
+function pluralCategory (n: number, fractionDigits: number): string {
+  let rules = pluralRulesCache[fractionDigits]
   if (!rules) {
-    rules = new Intl.PluralRules(pluralLocale, { minimumFractionDigits: fractionDigits, maximumFractionDigits: fractionDigits })
-    pluralRulesCache[k] = rules
+    rules = new Intl.PluralRules('en-US', { minimumFractionDigits: fractionDigits, maximumFractionDigits: fractionDigits })
+    pluralRulesCache[fractionDigits] = rules
   }
   return rules.select(n)
-}
-
-function setPluralLocale (lang: string) {
-  try {
-    pluralLocale = Intl.PluralRules.supportedLocalesOf(lang)[0] ?? 'en-US'
-  } catch {
-    pluralLocale = 'en-US'
-  }
 }
 
 /*
@@ -89,19 +80,16 @@ export async function loadLocale (lang: string): Promise<Record<string, string>>
 }
 
 /*
- * installLocale makes dict the dictionary t() reads and lang the locale whose
- * plural rules tplural applies. The two change together, and only here, so a
- * failed or abandoned load leaves both as they were.
+ * installLocale makes dict the dictionary t() reads. It changes only here, so
+ * a failed or abandoned load leaves the installed dictionary as it was.
  */
-export function installLocale (lang: string, dict: Record<string, string>) {
+export function installLocale (dict: Record<string, string>) {
   translations = Object.assign(Object.create(null), dict)
-  setPluralLocale(lang)
 }
 
 /* resetLocale clears the installed dictionary, for tests. */
 export function resetLocale () {
   translations = Object.create(null)
-  pluralLocale = 'en-US'
 }
 
 // Earlier builds kept the dictionary in localStorage under these keys, keyed

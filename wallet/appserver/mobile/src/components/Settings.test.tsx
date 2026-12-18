@@ -75,4 +75,11 @@ describe('Settings > lock rows', () => {
     expect(rowDesc('Lock after')).toBe('Ask for biometrics or the device passcode on return.')
     expect(rowDesc('Evict keys after')).toBe('Clears keys from memory. Unlocking then needs biometrics or your password.')
   })
+
+  // The eviction choices in whole hours read 1 hour and 2 hours; 0 is Never.
+  it('words the key eviction times', () => {
+    render(<Settings />)
+    const select = screen.getByLabelText('Evict keys after') as HTMLSelectElement
+    expect(Array.from(select.options).map(o => o.textContent)).toEqual(['30 min', '1 hour', '2 hours', 'Never'])
+  })
 })

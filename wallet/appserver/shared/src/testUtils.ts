@@ -100,7 +100,7 @@ export async function loadTestLocale (dict: Record<string, string>, lang = 'en-U
   const realFetch = window.fetch
   window.fetch = async () => new Response(JSON.stringify(dict), { status: 200, headers: { 'Content-Type': 'application/json' } })
   try {
-    installLocale(lang, await loadLocale(lang))
+    installLocale(await loadLocale(lang))
   } finally {
     window.fetch = realFetch
   }

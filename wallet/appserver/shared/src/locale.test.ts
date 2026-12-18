@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getJSON, postJSON } from './http'
 import app, { bootDeadlineMS } from './application'
-import t, { pluralCategory, resetLocale } from './intl'
+import t, { resetLocale } from './intl'
 import ws from './ws'
 import type { User } from './registry'
 import { loadTestLocale, makeUser, resetApp } from './testUtils'
@@ -134,15 +134,14 @@ describe('boot', () => {
     const failed = expect(boot).rejects.toThrow(/30 seconds/)
     await vi.advanceTimersByTimeAsync(bootDeadlineMS)
     await failed
-    // The late answer's language has its own text and plural rules (5 is
-    // 'many' in Polish, 'other' in English); neither may be installed.
+    // The late answer's language has its own text, which must not be
+    // installed.
     user.resolve(userState('pl-PL', { user: makeUser([]) }))
     await vi.runAllTimersAsync()
     expect(localeRequests).toEqual(['pl-PL'])
     expect(app.user).toBeNull()
     expect(app.lang).toBeUndefined()
     expect(t('Send')).toBe('Send')
-    expect(pluralCategory(5)).toBe('other')
   })
 })
 
@@ -223,7 +222,6 @@ describe('changeLocale', () => {
     expect(app.switching).toBe(true)
     expect(app.lang).toBe('en-US')
     expect(t('Send')).toBe('Send (en)')
-    expect(pluralCategory(5)).toBe('other')
     expect(renders).toBe(1)
 
     newSet.resolve({ ok: true })

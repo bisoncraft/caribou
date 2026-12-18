@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import t, { installLocale, loadLocale, pluralCategory, resetLocale, tplural, tvar } from './intl'
+import t, { installLocale, loadLocale, resetLocale, tplural, tvar } from './intl'
 import type * as IntlModule from './intl'
 import { loadTestLocale } from './testUtils'
 
@@ -75,12 +75,10 @@ describe('loadLocale', () => {
     answer(200, JSON.stringify({ ok: false, msg: 'down' }))
     await expect(loadLocale('de-DE')).rejects.toThrow()
     expect(t('Send')).toBe('Envoyer')
-    expect(pluralCategory(0)).toBe('one') // French plural rules still apply
 
     answer(200, JSON.stringify({ Send: 'Senden' }))
-    installLocale('de-DE', await loadLocale('de-DE'))
+    installLocale(await loadLocale('de-DE'))
     expect(t('Send')).toBe('Senden')
-    expect(pluralCategory(0)).toBe('other')
   })
 })
 
@@ -170,23 +168,35 @@ describe('tplural', () => {
     expect(tplural('apple', 1, { n: '1.0' }, 1)).toBe('1.0 apples')
   })
 
-  it('falls back to the other form when the locale\'s form is missing, without recording a miss', async () => {
-    await loadTestLocale(strings, 'pl-PL')
-    expect(pluralCategory(2)).toBe('few')
-    expect(pluralCategory(5)).toBe('many')
-    expect(pluralCategory(2.5, 1)).toBe('other')
-    window.recordMissingTranslations(true)
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+  // The four languages' own rules differ from English at these counts: Chinese
+  // has only "other", Polish has "few" for 2 and "many" for 0 and 5, Arabic
+  // has "zero" and "two", and Portuguese takes "one" for 0 and for 1.5.
+  it.each(['zh-CN', 'pl-PL', 'ar', 'pt-BR'])('selects by English rules under %s', async lang => {
+    await loadTestLocale(strings, lang)
+    expect(tplural('apple', 0, { n: '0' })).toBe('0 apples')
+    expect(tplural('apple', 1, { n: '1' })).toBe('1 apple')
     expect(tplural('apple', 2, { n: '2' })).toBe('2 apples')
-    expect(tplural('pear', 1, { n: '1' })).toBe('1 pears')
-    expect(logSpy).not.toHaveBeenCalled()
-    window.recordMissingTranslations(false)
+    expect(tplural('apple', 5, { n: '5' })).toBe('5 apples')
+    expect(tplural('apple', 1.5, { n: '1.5' }, 1)).toBe('1.5 apples')
+    expect(tplural('apple', 1, { n: '1.0' }, 1)).toBe('1.0 apples')
   })
 
-  it('applies Arabic plural rules', async () => {
-    await loadTestLocale(strings, 'ar')
-    expect(pluralCategory(0)).toBe('zero')
-    expect(pluralCategory(2)).toBe('two')
-    expect(tplural('apple', 2, { n: '2' })).toBe('2 apples')
+  it('shows the _one text the merged answer holds when only _other is translated', async () => {
+    // The server overlays a language on every English key, so an untranslated
+    // _one arrives in English beside the translated _other.
+    await loadTestLocale({ apple_one: '{{ n }} apple', apple_other: '{{ n }} pommes' }, 'fr-FR')
+    expect(tplural('apple', 1, { n: '1' })).toBe('1 apple')
+    expect(tplural('apple', 2, { n: '2' })).toBe('2 pommes')
+  })
+
+  it('falls back to the other form for a slug with no _one form, without recording a miss', async () => {
+    await loadTestLocale(strings, 'pl-PL')
+    window.recordMissingTranslations(true)
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    expect(tplural('pear', 1, { n: '1' })).toBe('1 pears')
+    expect(tplural('pear', 1, { n: '1.0' }, 1)).toBe('1.0 pears')
+    expect(tplural('pear', 2, { n: '2' })).toBe('2 pears')
+    expect(logSpy).not.toHaveBeenCalled()
+    window.recordMissingTranslations(false)
   })
 })
