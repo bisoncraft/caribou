@@ -10,7 +10,9 @@ import { passwordTooShort, passwordMinLengthArgs } from '@caribou/shared/passwor
 import { useFlash } from '@caribou/shared/hooks'
 import { Theme, themes, storedTheme, setTheme } from '@caribou/shared/theme'
 
-const themeLabels: Record<Theme, string> = { warm: 'Warm', cool: 'Cool', light: 'Light' }
+// themeLabels name the themes. Each is a thunk called at render, so a
+// language switch changes it.
+const themeLabels: Record<Theme, () => string> = { warm: () => t('Warm'), cool: () => t('Cool'), light: () => t('Light') }
 
 /*
  * SettingsRow is one row of a settings card: a title and grey description on
@@ -150,7 +152,7 @@ function ThemeRow () {
               <span className="theme-swatch-dot fill-accent me-1" />
               <span className="theme-swatch-dot fill-gold" />
             </span>
-            <span className="fs13">{t(themeLabels[th])}</span>
+            <span className="fs13">{themeLabels[th]()}</span>
           </button>
         ))}
       </div>

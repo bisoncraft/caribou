@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { getJSON, postJSON } from '@caribou/shared/http'
 import app from '@caribou/shared/application'
-import { resetApp } from '@caribou/shared/testUtils'
+import { loadTestLocale, resetApp } from '@caribou/shared/testUtils'
+import { resetLocale } from '@caribou/shared/intl'
 import Settings from './Settings'
 
 vi.mock('@caribou/shared/http', () => ({ postJSON: vi.fn(), getJSON: vi.fn() }))
@@ -64,6 +65,19 @@ describe('Settings > ThemeRow', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /warm/i }))
     expect(fav.href).toContain('/img/favicon-brown.png?v=abc123')
+  })
+
+  it('labels each theme, reading the label at render', async () => {
+    const { rerender } = render(<Settings />)
+    const labels = () => Array.from(document.querySelectorAll('.theme-swatch')).map(b => [b.getAttribute('data-theme'), b.textContent])
+    expect(labels()).toEqual([['warm', 'Warm'], ['cool', 'Cool'], ['light', 'Light']])
+    await loadTestLocale({ Warm: 'Warmton', Cool: 'Kühl', Light: 'Hell' }, 'de-DE')
+    try {
+      rerender(<Settings />)
+      expect(labels()).toEqual([['warm', 'Warmton'], ['cool', 'Kühl'], ['light', 'Hell']])
+    } finally {
+      resetLocale()
+    }
   })
 
   it('falls back to warm for an unknown stored theme', () => {

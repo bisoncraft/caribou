@@ -18,32 +18,33 @@ export function slippagePct (bps: number): string {
 
 // ---- Custody and bridge trust ----
 
-// bridgeTrustMap classifies settlement chains by the custody model of their
-// Intents bridge leg. Data-driven rather than baked copy because the
-// PoA→Omni migration is ongoing; an unlisted chain falls back to a generic
-// third-party label. Values are translation keys, resolved at call time so
-// the active locale applies.
-const bridgeTrustOmni = 'bridge custody by a distributed MPC signing network (Omni)'
-const bridgeTrustHot = 'bridge custody by a distributed MPC signing network (HOT)'
-const bridgeTrustPoA = 'bridge custody by a validator federation operated for the service'
-const bridgeTrustMap: Record<string, string> = {
-  BTC: bridgeTrustOmni,
-  ETH: bridgeTrustOmni,
-  SOL: bridgeTrustOmni,
-  BNB: bridgeTrustOmni,
-  POL: bridgeTrustHot,
-  LTC: bridgeTrustPoA,
-  DOGE: bridgeTrustPoA,
-  XRP: bridgeTrustPoA,
-  ZEC: bridgeTrustPoA,
-  BCH: bridgeTrustPoA,
-  DASH: bridgeTrustPoA,
-  NEAR: 'settles natively on the NEAR network, with no bridge leg'
-}
-
-// bridgeTrust describes the custody model of a settlement chain's bridge leg.
+// bridgeTrust describes the custody model of a settlement chain's bridge leg,
+// matching the chain case-insensitively. The table follows the PoA to Omni
+// migration, which is ongoing, so it changes as chains move; an unlisted
+// chain gets a generic third-party label. Each label is a literal t() call,
+// resolved at call time so the active locale applies and the coverage test
+// sees its key.
 export function bridgeTrust (chain: string): string {
-  return t(bridgeTrustMap[chain.toUpperCase()] ?? 'bridge custody by a third-party bridge operator')
+  switch (chain.toUpperCase()) {
+    case 'BTC':
+    case 'ETH':
+    case 'SOL':
+    case 'BNB':
+      return t('bridge custody by a distributed MPC signing network (Omni)')
+    case 'POL':
+      return t('bridge custody by a distributed MPC signing network (HOT)')
+    case 'LTC':
+    case 'DOGE':
+    case 'XRP':
+    case 'ZEC':
+    case 'BCH':
+    case 'DASH':
+      return t('bridge custody by a validator federation operated for the service')
+    case 'NEAR':
+      return t('settles natively on the NEAR network, with no bridge leg')
+    default:
+      return t('bridge custody by a third-party bridge operator')
+  }
 }
 
 // CustodyEntry is one settlement chain's line in the custody disclosure.

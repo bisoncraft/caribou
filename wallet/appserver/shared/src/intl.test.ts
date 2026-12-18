@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import t, { installLocale, loadLocale, pluralCategory, resetLocale, tplural, tvar } from './intl'
 import type * as IntlModule from './intl'
 import { loadTestLocale } from './testUtils'
@@ -127,6 +127,21 @@ describe('tvar', () => {
 })
 
 describe('locale storage', () => {
+  // These tests import a fresh copy of the module, which installs its own
+  // window.recordMissingTranslations and dumpMissingTranslations. The other
+  // tests drive the recorder of the statically imported t, so the originals
+  // are put back afterwards.
+  let recordMissing: typeof window.recordMissingTranslations
+  let dumpMissing: typeof window.dumpMissingTranslations
+  beforeEach(() => {
+    recordMissing = window.recordMissingTranslations
+    dumpMissing = window.dumpMissingTranslations
+  })
+  afterEach(() => {
+    window.recordMissingTranslations = recordMissing
+    window.dumpMissingTranslations = dumpMissing
+  })
+
   it('removes the dictionary copies earlier builds stored', async () => {
     window.localStorage.setItem('localeLK', JSON.stringify({ terms_intro: 'old text' }))
     window.localStorage.setItem('localeSpecsLK', JSON.stringify({ lang: 'en-US', commitHash: '' }))
