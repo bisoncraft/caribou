@@ -3533,19 +3533,20 @@ func (c *Core) AddressReceivers(assetID uint32, address string) (*asset.AddressR
 	return lister.AddressReceivers(address)
 }
 
-// BridgeContractApprovalStatus returns the approval status of the bridge
-// contract for the specified asset.
-func (c *Core) BridgeContractApprovalStatus(assetID uint32, bridgeName string) (asset.ApprovalStatus, error) {
+// BridgeContractApprovalStatus returns whether the bridge contract may spend
+// amt of the specified asset.
+func (c *Core) BridgeContractApprovalStatus(assetID uint32, bridgeName string, amt uint64) (asset.ApprovalStatus, error) {
 	wallet, err := c.connectedWallet(assetID)
 	if err != nil {
 		return 0, err
 	}
 
-	return wallet.BridgeContractApprovalStatus(c.ctx, bridgeName)
+	return wallet.BridgeContractApprovalStatus(c.ctx, bridgeName, amt)
 }
 
-// ApproveBridgeContract approves the bridge contract for the specified asset.
-func (c *Core) ApproveBridgeContract(assetID uint32, bridgeName string) (string, error) {
+// ApproveBridgeContract allows the bridge contract to spend amt of the
+// specified asset, the amount of the bridge about to be made.
+func (c *Core) ApproveBridgeContract(assetID uint32, bridgeName string, amt uint64) (string, error) {
 	wallet, err := c.connectedWallet(assetID)
 	if err != nil {
 		return "", err
@@ -3568,7 +3569,7 @@ func (c *Core) ApproveBridgeContract(assetID uint32, bridgeName string) (string,
 		c.notify(newBridgeApprovalNote(wallet.state()))
 	}
 
-	txID, err := wallet.ApproveBridgeContract(c.ctx, bridgeName, onConfirm)
+	txID, err := wallet.ApproveBridgeContract(c.ctx, bridgeName, amt, onConfirm)
 	if err != nil {
 		return "", err
 	}

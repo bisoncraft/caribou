@@ -32,7 +32,6 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
-	ethmath "github.com/ethereum/go-ethereum/common/math"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
@@ -228,15 +227,6 @@ var (
 			Priority:      true,
 		},
 	}
-
-	// unlimitedAllowance is the maximum supported allowance for an erc20
-	// contract, and is effectively unlimited.
-	unlimitedAllowance = ethmath.MaxBig256
-	// unlimitedAllowanceReplenishThreshold is the threshold below which we will
-	// require a new approval. In practice, this will never be hit, but any
-	// allowance below this will signal that WE didn't set it, and we'll require
-	// an upgrade to unlimited (since we don't support limited allowance yet).
-	unlimitedAllowanceReplenishThreshold = new(big.Int).Div(unlimitedAllowance, big.NewInt(2))
 )
 
 // safeConfs returns the confirmations for a given tip and block number,
@@ -552,7 +542,6 @@ type assetWallet struct {
 
 	approvalsMtx     sync.RWMutex
 	pendingApprovals map[common.Address]*pendingApproval
-	approvalCache    map[common.Address]bool
 
 	lastPeerCount uint32
 	peersChange   func(uint32, error)
@@ -815,7 +804,6 @@ func NewEVMWallet(cfg *EVMWalletConfig) (w *ETHWallet, err error) {
 		assetID:           assetID,
 		emit:              cfg.AssetCfg.Emit,
 		pendingApprovals:  make(map[common.Address]*pendingApproval),
-		approvalCache:     make(map[common.Address]bool),
 		peersChange:       cfg.AssetCfg.PeersChange,
 		evmify:            GweiToWei,
 		atomize:           WeiToGwei,
@@ -1571,7 +1559,6 @@ func (w *ETHWallet) OpenTokenWallet(tokenCfg *asset.TokenConfig) (asset.Wallet, 
 		emit:             tokenCfg.Emit,
 		peersChange:      tokenCfg.PeersChange,
 		pendingApprovals: make(map[common.Address]*pendingApproval),
-		approvalCache:    make(map[common.Address]bool),
 		evmify:           token.AtomicToEVM,
 		atomize:          token.EVMToAtomic,
 		ui:               token.UnitInfo,
@@ -1740,87 +1727,68 @@ func (w *assetWallet) tokenBalance() (bal *big.Int, err error) {
 	return tc.balance(w.ctx)
 }
 
-func (w *assetWallet) approvalStatus(contract common.Address, checkAllowance func() (*big.Int, error)) (asset.ApprovalStatus, error) {
-	if w.assetID == w.baseChainID {
+// bridgeAllowance returns the bridge contract's allowance to spend this
+// wallet's token, and the contract's address. It reports pending while an
+// approval or revocation the wallet sent is unconfirmed.
+func (w *assetWallet) bridgeAllowance(ctx context.Context, bridge bridge) (allowance *big.Int, bridgeAddr common.Address, pending bool, err error) {
+	bridgeAddr, err = bridge.bridgeContractAddr(ctx, w.assetID)
+	if err != nil {
+		return nil, bridgeAddr, false, fmt.Errorf("error getting bridge contract address: %w", err)
+	}
+	w.approvalsMtx.RLock()
+	_, pending = w.pendingApprovals[bridgeAddr]
+	w.approvalsMtx.RUnlock()
+	if pending {
+		return nil, bridgeAddr, true, nil
+	}
+	allowance, err = bridge.bridgeContractAllowance(ctx, w.assetID)
+	if err != nil {
+		return nil, bridgeAddr, false, fmt.Errorf("error retrieving current allowance: %w", err)
+	}
+	return allowance, bridgeAddr, false, nil
+}
+
+// bridgeContractApprovalStatus reports whether the bridge contract may spend
+// amt of the token. Approvals are made for the amount of one bridge, which
+// the bridge then spends, so amt is the amount about to be bridged.
+func (w *assetWallet) bridgeContractApprovalStatus(ctx context.Context, bridge bridge, amt uint64) (asset.ApprovalStatus, error) {
+	if w.assetID == w.baseChainID || !bridge.requiresBridgeContractApproval(w.assetID) {
 		return asset.Approved, nil
 	}
-
-	// If the result has been cached, return what is in the cache.
-	// The cache is cleared if an approval/unapproval tx is done.
-	w.approvalsMtx.Lock()
-	defer w.approvalsMtx.Unlock()
-
-	if approved, cached := w.approvalCache[contract]; cached {
-		if approved {
-			return asset.Approved, nil
-		} else {
-			return asset.NotApproved, nil
-		}
+	allowance, _, pending, err := w.bridgeAllowance(ctx, bridge)
+	if err != nil {
+		return asset.NotApproved, err
 	}
-
-	if _, pending := w.pendingApprovals[contract]; pending {
+	if pending {
 		return asset.Pending, nil
 	}
-
-	currentAllowance, err := checkAllowance()
-	if err != nil {
-		return asset.NotApproved, fmt.Errorf("error retrieving current allowance: %w", err)
-	}
-	if currentAllowance.Cmp(unlimitedAllowanceReplenishThreshold) >= 0 {
-		w.approvalCache[contract] = true
+	if allowance.Cmp(w.evmify(amt)) >= 0 {
 		return asset.Approved, nil
 	}
-	w.approvalCache[contract] = false
-
 	return asset.NotApproved, nil
 }
 
-func (w *assetWallet) bridgeContractApprovalStatus(ctx context.Context, bridge bridge) (asset.ApprovalStatus, error) {
-	if !bridge.requiresBridgeContractApproval(w.assetID) {
-		return asset.Approved, nil
-	}
-	bridgeAddr, err := bridge.bridgeContractAddr(ctx, w.assetID)
-	if err != nil {
-		return asset.NotApproved, fmt.Errorf("error getting bridge contract address: %w", err)
-	}
-	return w.approvalStatus(bridgeAddr, func() (*big.Int, error) {
-		return bridge.bridgeContractAllowance(ctx, w.assetID)
-	})
-}
-
 // BridgeContractApprovalStatus returns whether the bridge contract has been
-// approved to spend tokens on behalf of the account handled by the wallet.
-func (w *assetWallet) BridgeContractApprovalStatus(ctx context.Context, bridgeName string) (asset.ApprovalStatus, error) {
+// approved to spend amt of the token on behalf of the account handled by the
+// wallet.
+func (w *assetWallet) BridgeContractApprovalStatus(ctx context.Context, bridgeName string, amt uint64) (asset.ApprovalStatus, error) {
 	bridge, ok := w.bridges[bridgeName]
 	if !ok {
 		return asset.NotApproved, fmt.Errorf("bridge %s not found", bridgeName)
 	}
-	return w.bridgeContractApprovalStatus(ctx, bridge)
+	return w.bridgeContractApprovalStatus(ctx, bridge, amt)
 }
 
-func (w *assetWallet) approveBridgeContract(ctx context.Context, bridge bridge, onConfirm func()) (string, error) {
-	approvalStatus, err := w.bridgeContractApprovalStatus(ctx, bridge)
-	if err != nil {
-		return "", fmt.Errorf("error checking approval status: %w", err)
-	}
-	if approvalStatus == asset.Approved {
-		return "", fmt.Errorf("bridge contract is already approved")
-	}
-	if approvalStatus == asset.Pending {
-		return "", fmt.Errorf("approval is already pending")
-	}
-
+// setBridgeAllowance sends a transaction setting the bridge contract's
+// allowance to amount.
+func (w *assetWallet) setBridgeAllowance(ctx context.Context, bridge bridge, bridgeAddr common.Address, amount *big.Int, onConfirm func()) (string, error) {
 	maxFeeRate, tipRate, err := w.recommendedMaxFeeRate(ctx)
 	if err != nil {
 		return "", fmt.Errorf("error calculating approval fee rate: %w", err)
 	}
 	feeRateGwei := WeiToGweiCeil(maxFeeRate)
 
-	bridgeAddr, err := bridge.bridgeContractAddr(ctx, w.assetID)
-	if err != nil {
-		return "", fmt.Errorf("error getting bridge contract address: %w", err)
-	}
-	approvalGas, err := w.approvalGasLimit(ctx, bridgeAddr, unlimitedAllowance)
+	approvalGas, err := w.approvalGasLimit(ctx, bridgeAddr, amount)
 	if err != nil {
 		return "", fmt.Errorf("error calculating approval gas: %w", err)
 	}
@@ -1845,7 +1813,7 @@ func (w *assetWallet) approveBridgeContract(ctx context.Context, bridge bridge, 
 			return nil, fmt.Errorf("txOpts error: %w", err)
 		}
 
-		tx, err := bridge.approveBridgeContract(txOpts, unlimitedAllowance, w.assetID)
+		tx, err := bridge.approveBridgeContract(txOpts, amount, w.assetID)
 		if err != nil {
 			return nil, fmt.Errorf("error approving bridge contract: %w", err)
 		}
@@ -1853,7 +1821,6 @@ func (w *assetWallet) approveBridgeContract(ctx context.Context, bridge bridge, 
 		txID = tx.Hash().Hex()
 
 		w.approvalsMtx.Lock()
-		delete(w.approvalCache, bridgeAddr)
 		w.pendingApprovals[bridgeAddr] = &pendingApproval{
 			txHash:    tx.Hash(),
 			onConfirm: onConfirm,
@@ -1863,86 +1830,67 @@ func (w *assetWallet) approveBridgeContract(ctx context.Context, bridge bridge, 
 		return &genTxResult{
 			tx:     tx,
 			txType: txdb.ApproveToken,
-			amt:    w.atomize(unlimitedAllowance),
+			amt:    w.atomize(amount),
 		}, nil
 	})
 }
 
-// ApproveBridgeContract approves the bridge contract to spend tokens on behalf
-// of the account handled by the wallet.
-func (w *assetWallet) ApproveBridgeContract(ctx context.Context, bridgeName string, onConfirm func()) (string, error) {
+// approveBridgeContract allows the bridge contract to spend amt of the token,
+// the amount of the bridge about to be made. It never grants more: an
+// unlimited allowance would let the contract, which can be upgraded, take the
+// whole balance at any later time. An allowance that is already set but too
+// small must be revoked first. Some tokens, USDT among them, refuse to change
+// one allowance to another without zero between.
+func (w *assetWallet) approveBridgeContract(ctx context.Context, bridge bridge, amt uint64, onConfirm func()) (string, error) {
+	if amt == 0 {
+		return "", fmt.Errorf("no amount to approve")
+	}
+	if w.assetID == w.baseChainID || !bridge.requiresBridgeContractApproval(w.assetID) {
+		return "", fmt.Errorf("bridge contract needs no approval for this asset")
+	}
+	allowance, bridgeAddr, pending, err := w.bridgeAllowance(ctx, bridge)
+	if err != nil {
+		return "", fmt.Errorf("error checking approval status: %w", err)
+	}
+	if pending {
+		return "", fmt.Errorf("approval is already pending")
+	}
+	amount := w.evmify(amt)
+	if allowance.Cmp(amount) >= 0 {
+		return "", fmt.Errorf("bridge contract is already approved for this amount")
+	}
+	if allowance.Sign() > 0 {
+		return "", fmt.Errorf("bridge contract is approved for a smaller amount, %d; revoke that approval first", w.atomize(allowance))
+	}
+	return w.setBridgeAllowance(ctx, bridge, bridgeAddr, amount, onConfirm)
+}
+
+// ApproveBridgeContract allows the bridge contract to spend amt of the token
+// on behalf of the account handled by the wallet.
+func (w *assetWallet) ApproveBridgeContract(ctx context.Context, bridgeName string, amt uint64, onConfirm func()) (string, error) {
 	bridge, ok := w.bridges[bridgeName]
 	if !ok {
 		return "", fmt.Errorf("bridge %s not found", bridgeName)
 	}
-	return w.approveBridgeContract(ctx, bridge, onConfirm)
+	return w.approveBridgeContract(ctx, bridge, amt, onConfirm)
 }
 
+// unapproveBridgeContract sets the bridge contract's allowance to zero.
 func (w *assetWallet) unapproveBridgeContract(ctx context.Context, bridge bridge, onConfirm func()) (string, error) {
-	approvalStatus, err := w.bridgeContractApprovalStatus(ctx, bridge)
+	if w.assetID == w.baseChainID || !bridge.requiresBridgeContractApproval(w.assetID) {
+		return "", fmt.Errorf("bridge contract needs no approval for this asset")
+	}
+	allowance, bridgeAddr, pending, err := w.bridgeAllowance(ctx, bridge)
 	if err != nil {
 		return "", fmt.Errorf("error checking approval status: %w", err)
 	}
-	if approvalStatus != asset.Approved {
+	if pending {
+		return "", fmt.Errorf("approval is already pending")
+	}
+	if allowance.Sign() == 0 {
 		return "", fmt.Errorf("bridge contract is not approved")
 	}
-
-	maxFeeRate, tipRate, err := w.recommendedMaxFeeRate(ctx)
-	if err != nil {
-		return "", fmt.Errorf("error calculating approval fee rate: %w", err)
-	}
-	feeRateGwei := WeiToGweiCeil(maxFeeRate)
-
-	bridgeAddr, err := bridge.bridgeContractAddr(ctx, w.assetID)
-	if err != nil {
-		return "", fmt.Errorf("error getting bridge contract address: %w", err)
-	}
-	approvalGas, err := w.approvalGasLimit(ctx, bridgeAddr, new(big.Int))
-	if err != nil {
-		return "", fmt.Errorf("error calculating approval gas: %w", err)
-	}
-
-	baseAssetWallet, err := w.baseAssetWallet()
-	if err != nil {
-		return "", fmt.Errorf("error getting base asset wallet: %w", err)
-	}
-	ethBal, err := baseAssetWallet.balance()
-	if err != nil {
-		return "", fmt.Errorf("error getting eth balance: %w", err)
-	}
-	if ethBal.Available < approvalGas*feeRateGwei {
-		return "", fmt.Errorf("insufficient fee balance for approval. required: %d, available: %d",
-			approvalGas*feeRateGwei, ethBal.Available)
-	}
-
-	var txID string
-	return txID, w.withNonce(ctx, func(nonce *big.Int) (*genTxResult, error) {
-		txOpts, err := w.node.txOpts(ctx, 0, approvalGas, maxFeeRate, tipRate, nonce)
-		if err != nil {
-			return nil, fmt.Errorf("txOpts error: %w", err)
-		}
-
-		tx, err := bridge.approveBridgeContract(txOpts, new(big.Int), w.assetID)
-		if err != nil {
-			return nil, fmt.Errorf("error approving bridge contract: %w", err)
-		}
-
-		txID = tx.Hash().Hex()
-
-		w.approvalsMtx.Lock()
-		delete(w.approvalCache, bridgeAddr)
-		w.pendingApprovals[bridgeAddr] = &pendingApproval{
-			txHash:    tx.Hash(),
-			onConfirm: onConfirm,
-		}
-		w.approvalsMtx.Unlock()
-
-		return &genTxResult{
-			tx:     tx,
-			txType: txdb.ApproveToken,
-			amt:    w.atomize(new(big.Int)),
-		}, nil
-	})
+	return w.setBridgeAllowance(ctx, bridge, bridgeAddr, new(big.Int), onConfirm)
 }
 
 // UnapproveBridgeContract removes the approval for the bridge contract.
@@ -1960,13 +1908,13 @@ func (w *assetWallet) initiateBridge(ctx context.Context, amt uint64, dest uint3
 		return "", fmt.Errorf("bridge %s not found", bridgeName)
 	}
 
-	// Check that the bridge contract is approved
-	approvalStatus, err := w.bridgeContractApprovalStatus(ctx, bridge)
+	// Check that the bridge contract may spend the amount.
+	approvalStatus, err := w.bridgeContractApprovalStatus(ctx, bridge, amt)
 	if err != nil {
 		return "", fmt.Errorf("error checking approval status: %w", err)
 	}
 	if approvalStatus != asset.Approved {
-		return "", fmt.Errorf("bridge contract is not approved")
+		return "", fmt.Errorf("bridge contract is not approved for this amount")
 	}
 
 	// Make sure that the amount is within the bridge's limits

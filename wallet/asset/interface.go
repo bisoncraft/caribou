@@ -729,20 +729,22 @@ type Withdrawer interface {
 // Bridger is a wallet that can bridge funds to and receive bridged funds from
 // another blockchain.
 type Bridger interface {
-	// ApproveBridgeContract submits a transaction to authorize the bridge contract
-	// to manage the user's tokens. This step is optional for some assets.
-	// Use BridgeContractApprovalStatus to determine if approval is necessary.
+	// ApproveBridgeContract submits a transaction allowing the bridge contract
+	// to spend amt of the user's tokens, the amount of the bridge about to be
+	// made, and no more. This step is not needed for some assets. Use
+	// BridgeContractApprovalStatus to determine if approval is necessary.
 	// The onConfirm callback is called when the approval transaction confirms.
-	ApproveBridgeContract(ctx context.Context, bridgeName string, onConfirm func()) (string, error)
+	ApproveBridgeContract(ctx context.Context, bridgeName string, amt uint64, onConfirm func()) (string, error)
 
 	// UnapproveBridgeContract submits a transaction to revoke the bridge contract's
 	// permission to manage the user's tokens.
 	// The onConfirm callback is called when the unapproval transaction confirms.
 	UnapproveBridgeContract(ctx context.Context, bridgeName string, onConfirm func()) (string, error)
 
-	// BridgeContractApprovalStatus retrieves the current approval state of the bridge contract.
-	// Returns Approved for assets that don't require explicit approval.
-	BridgeContractApprovalStatus(ctx context.Context, bridgeName string) (ApprovalStatus, error)
+	// BridgeContractApprovalStatus reports whether the bridge contract may
+	// spend amt of the user's tokens. Returns Approved for assets that don't
+	// require explicit approval.
+	BridgeContractApprovalStatus(ctx context.Context, bridgeName string, amt uint64) (ApprovalStatus, error)
 
 	// InitiateBridge starts a fund transfer to the specified destination chain.
 	// If a completion transaction is needed, a BridgeReadyToCompleteNote will

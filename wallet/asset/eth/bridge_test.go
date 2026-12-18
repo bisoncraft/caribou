@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +39,11 @@ type mockBridge struct {
 	completeFollowUpBridgeCalled    common.Hash
 	completeBridgeGasResult         uint64
 	followUpCompleteBridgeGasResult uint64
+	// contractAddr and allowance are the bridge contract and its allowance.
+	// approved records the amount of each approval sent.
+	contractAddr common.Address
+	allowance    *big.Int
+	approved     []*big.Int
 }
 
 var _ bridge = (*mockBridge)(nil)
@@ -49,15 +55,19 @@ func (m *mockBridge) getCompletionData(ctx context.Context, sourceAssetID uint32
 	return m.getCompletionDataFunc(ctx, bridgeTxID)
 }
 func (m *mockBridge) bridgeContractAddr(ctx context.Context, assetID uint32) (common.Address, error) {
-	panic("not implemented")
+	return m.contractAddr, nil
 }
 func (m *mockBridge) bridgeContractAllowance(ctx context.Context, assetID uint32) (*big.Int, error) {
-	panic("not implemented")
+	if m.allowance == nil {
+		return new(big.Int), nil
+	}
+	return new(big.Int).Set(m.allowance), nil
 }
 func (m *mockBridge) approveBridgeContract(txOpts *bind.TransactOpts, amount *big.Int, assetID uint32) (*types.Transaction, error) {
-	panic("not implemented")
+	m.approved = append(m.approved, new(big.Int).Set(amount))
+	return types.NewTransaction(txOpts.Nonce.Uint64(), m.contractAddr, big.NewInt(0), txOpts.GasLimit, nil, encode.RandomBytes(32)), nil
 }
-func (m *mockBridge) requiresBridgeContractApproval(assetID uint32) bool { panic("not implemented") }
+func (m *mockBridge) requiresBridgeContractApproval(assetID uint32) bool { return true }
 func (m *mockBridge) initiateBridge(txOpts *bind.TransactOpts, sourceAssetID, destAssetID uint32, amount *big.Int) (*types.Transaction, error) {
 	panic("not implemented")
 }
@@ -798,4 +808,98 @@ func TestCompleteBridge(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBridgeApproval checks that a bridge approval is for the amount of the
+// bridge and never more, and that a bridge needs an allowance that covers it.
+func TestBridgeApproval(t *testing.T) {
+	const bridgeName = "mock"
+	const amt = 5_000_000 // 5 USDC
+	contract := common.HexToAddress("0x2222222222222222222222222222222222222222")
+
+	// allowance is in the wallet's atomic units.
+	newWallet := func(t *testing.T, allowance uint64) (*assetWallet, *mockBridge, func()) {
+		_, w, node, shutdown := tassetWallet(usdcEthID)
+		w.node = node.testNode
+		node.bal = GweiToWei(1e9)
+		node.tokenContractor.bal = big.NewInt(1e12)
+		node.simBackend = &estimatingContractBackend{estimate: 50_000}
+		mb := &mockBridge{contractAddr: contract, allowance: w.evmify(allowance)}
+		w.bridges = map[string]bridge{bridgeName: mb}
+		return w, mb, shutdown
+	}
+	ctx := context.Background()
+
+	t.Run("approves the amount", func(t *testing.T) {
+		w, mb, shutdown := newWallet(t, 0)
+		defer shutdown()
+		if st, err := w.BridgeContractApprovalStatus(ctx, bridgeName, amt); err != nil || st != asset.NotApproved {
+			t.Fatalf("status = %v, %v, want NotApproved", st, err)
+		}
+		if _, err := w.ApproveBridgeContract(ctx, bridgeName, amt, func() {}); err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		if len(mb.approved) != 1 || mb.approved[0].Cmp(w.evmify(amt)) != 0 {
+			t.Fatalf("approved %v, want [%v]", mb.approved, w.evmify(amt))
+		}
+		if st, err := w.BridgeContractApprovalStatus(ctx, bridgeName, amt); err != nil || st != asset.Pending {
+			t.Fatalf("status = %v, %v, want Pending", st, err)
+		}
+		if _, err := w.ApproveBridgeContract(ctx, bridgeName, amt, func() {}); err == nil {
+			t.Fatal("second approval while one is pending was sent")
+		}
+	})
+
+	t.Run("refuses a zero amount", func(t *testing.T) {
+		w, mb, shutdown := newWallet(t, 0)
+		defer shutdown()
+		if _, err := w.ApproveBridgeContract(ctx, bridgeName, 0, func() {}); err == nil || len(mb.approved) != 0 {
+			t.Fatal("zero approval was sent")
+		}
+	})
+
+	t.Run("allowance already covers the amount", func(t *testing.T) {
+		w, mb, shutdown := newWallet(t, amt)
+		defer shutdown()
+		if st, err := w.BridgeContractApprovalStatus(ctx, bridgeName, amt); err != nil || st != asset.Approved {
+			t.Fatalf("status = %v, %v, want Approved", st, err)
+		}
+		if st, _ := w.BridgeContractApprovalStatus(ctx, bridgeName, amt+1); st != asset.NotApproved {
+			t.Fatalf("status for a larger amount = %v, want NotApproved", st)
+		}
+		if _, err := w.ApproveBridgeContract(ctx, bridgeName, amt, func() {}); err == nil || len(mb.approved) != 0 {
+			t.Fatal("approval sent for an amount already allowed")
+		}
+	})
+
+	t.Run("smaller allowance must be revoked first", func(t *testing.T) {
+		w, mb, shutdown := newWallet(t, amt-1)
+		defer shutdown()
+		if _, err := w.ApproveBridgeContract(ctx, bridgeName, amt, func() {}); err == nil || len(mb.approved) != 0 {
+			t.Fatal("approval sent over a nonzero allowance")
+		}
+		if _, err := w.UnapproveBridgeContract(ctx, bridgeName, func() {}); err != nil {
+			t.Fatalf("revoke: %v", err)
+		}
+		if len(mb.approved) != 1 || mb.approved[0].Sign() != 0 {
+			t.Fatalf("revoke approved %v, want [0]", mb.approved)
+		}
+	})
+
+	t.Run("nothing to revoke", func(t *testing.T) {
+		w, mb, shutdown := newWallet(t, 0)
+		defer shutdown()
+		if _, err := w.UnapproveBridgeContract(ctx, bridgeName, func() {}); err == nil || len(mb.approved) != 0 {
+			t.Fatal("revoke sent with no allowance")
+		}
+	})
+
+	t.Run("bridge needs an allowance covering it", func(t *testing.T) {
+		w, _, shutdown := newWallet(t, amt-1)
+		defer shutdown()
+		_, err := w.initiateBridge(ctx, amt, usdcPolygonID, bridgeName)
+		if err == nil || !strings.Contains(err.Error(), "not approved") {
+			t.Fatalf("bridge over the allowance: err = %v, want not approved", err)
+		}
+	})
 }

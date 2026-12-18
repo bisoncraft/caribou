@@ -373,7 +373,7 @@ func (c *TCore) Bridge(fromAssetID, toAssetID uint32, amt uint64, bridgeName str
 	c.bridgeCalls++
 	return "txid", c.bridgeErr
 }
-func (c *TCore) ApproveBridgeContract(assetID uint32, bridgeName string) (string, error) {
+func (c *TCore) ApproveBridgeContract(assetID uint32, bridgeName string, amt uint64) (string, error) {
 	c.approveBridgeCalls++
 	return "txid", c.approveBridgeErr
 }

@@ -1865,12 +1865,13 @@ func (s *AppServer) apiBridgeApprovalStatus(w http.ResponseWriter, r *http.Reque
 	form := &struct {
 		AssetID    uint32 `json:"assetID"`
 		BridgeName string `json:"bridgeName"`
+		Amount     uint64 `json:"amount"`
 	}{}
 	if !readPost(w, r, form) {
 		return
 	}
 
-	status, err := s.core.BridgeContractApprovalStatus(form.AssetID, form.BridgeName)
+	status, err := s.core.BridgeContractApprovalStatus(form.AssetID, form.BridgeName, form.Amount)
 	if err != nil {
 		s.writeAPIError(w, fmt.Errorf("error getting bridge approval status: %w", err))
 		return
@@ -1886,12 +1887,13 @@ func (s *AppServer) apiBridgeApprovalStatus(w http.ResponseWriter, r *http.Reque
 }
 
 // apiApproveBridgeContract is the handler for the '/approvebridgecontract'
-// API request. It grants the bridge contract a token spending allowance, so
-// it needs the app password exactly as '/send' does.
+// API request. It grants the bridge contract an allowance to spend amount of
+// the token, so it needs the app password exactly as '/send' does.
 func (s *AppServer) apiApproveBridgeContract(w http.ResponseWriter, r *http.Request) {
 	form := &struct {
 		AssetID    uint32           `json:"assetID"`
 		BridgeName string           `json:"bridgeName"`
+		Amount     uint64           `json:"amount"`
 		Pass       encode.PassBytes `json:"pass"`
 	}{}
 	// See apiBridge for why this must be a closure, not a bare method value.
@@ -1904,7 +1906,7 @@ func (s *AppServer) apiApproveBridgeContract(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	txID, err := s.core.ApproveBridgeContract(form.AssetID, form.BridgeName)
+	txID, err := s.core.ApproveBridgeContract(form.AssetID, form.BridgeName, form.Amount)
 	if err != nil {
 		s.writeAPIError(w, fmt.Errorf("error approving bridge contract: %w", err))
 		return

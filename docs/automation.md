@@ -115,6 +115,13 @@ asset's smallest unit (satoshis for BTC).
 
 These are a subset; any endpoint behind the authenticated API accepts the token.
 
+`/api/approvebridgecontract` takes the `amount` of the bridge about to be
+made, in atomic units, and allows the bridge contract to spend that much and
+no more. The bridge spends it, so each bridge of a token needs its own
+approval. `/api/bridgeapprovalstatus` takes the same `amount`. An allowance
+left over from an earlier approval has to be removed with
+`/api/unapprovebridgecontract` before a new one is made.
+
 ## Errors
 
 - **Authentication failures return `401`** with the body
