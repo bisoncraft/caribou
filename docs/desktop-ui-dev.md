@@ -27,6 +27,7 @@ wallet/appserver/
 ├── embed_desktop.go    # //go:embed desktop/dist (the mobile tag uses embed_mobile.go)
 ├── jsintl.go           # registers the UI locale strings with the intl package
 ├── package.json        # npm workspace root: shared, desktop, mobile
+├── locales/            # UI dictionaries, one embedded JSON file per language, served via POST /api/locale
 ├── shared/             # code and assets common to the desktop and mobile UIs
 │   ├── src/            # application.ts, registry.ts, http.ts, ws.ts, intl.ts, …
 │   ├── img/            # images served at /img/ (embedded)
@@ -37,7 +38,6 @@ wallet/appserver/
     ├── webpack.config.js
     ├── tsconfig.json
     ├── eslint.config.js
-    ├── locales/        # Go locale maps, served to the SPA via POST /api/locale
     └── src/
         ├── index.tsx           # ReactDOM root, mounts <App/>
         ├── App.tsx             # top-level state machine
@@ -102,20 +102,26 @@ To start with a fresh wallet, shut down `caribou`, delete the files in `~/.carib
 machine on `AppState`:
 
 ```text
-fetchAppState() ──► AppState
-                     ├── user != null         → <MainFrame/>
-                     ├── inited && !user      → <UnlockForm/>
-                     └── !inited              → <InitWizard/>
+app.boot() ──► AppState, with the language's dictionary installed
+                ├── failed or timed out          → <BootFailure/>
+                ├── user && !termsAccepted       → <TermsScreen/>
+                ├── user                         → <MainFrame/>
+                ├── inited && !user              → <UnlockForm/>
+                ├── !inited && !termsAccepted    → <TermsScreen/>
+                └── !inited                      → <InitWizard/>
 ```
 
-`Loading` renders while the initial fetch is in flight.
+`Loading` renders while `app.boot()` is in flight. `BootFailure` is shown in
+fixed English, since no dictionary is installed, and its Retry reloads the
+page. After the terms are accepted, the wallet is unlocked or set up, `App`
+refetches the state; if that request fails, `BootFailure` shows too.
 
 `MainFrame` owns the persistent shell (sidebar + top bar + active page) and
 delegates to one of the page components (`Portfolio`, `Trade`, `Settings`,
 `Activity`). `Send`, `Receive`, and `Swap` are modals, rendered through
 `Modals.tsx` and triggered with `app.setForm(...)`.
 
-## The `app` singleton (`js/application.ts`)
+## The `app` singleton (`shared/src/application.ts`)
 
 There is exactly one `Application` instance, imported as `app` everywhere. It
 owns:
@@ -146,7 +152,7 @@ subscribing/unsubscribing on the `app.*Updaters` and `app.noteReceivers` maps.
 
 ## Talking to the backend
 
-Use `postJSON` / `getJSON` from `js/http.ts`. They always resolve — never
+Use `postJSON` / `getJSON` from `shared/src/http.ts`. They always resolve — never
 throw — and return an `Envelope`:
 
 ```ts
@@ -164,30 +170,36 @@ if (!res.ok) {
 
 Strings live in **two** places:
 
-1. **Go-side locale maps** under `wallet/appserver/desktop/locales/<lang>.go`.
-   Aggregated by `wallet/appserver/desktop/locales/locales.go` and served via
-   `POST /api/locale`. The SPA fetches its language at startup
-   (`intl.loadLocale`) and caches it in `localStorage` keyed on
-   `(lang, commitHash)`.
-2. **Inline `t(slug)` calls** in components and `js/*.ts`. The slug is the
-   map key; the Go map value (`{T: "..."}`) is the English source.
+1. **JSON dictionaries** under `wallet/appserver/locales/<lang>.json`, one flat
+   object from key to text per language, embedded in the binary by
+   `wallet/appserver/locales/locales.go` and served via `POST /api/locale`.
+   English defines the keys; another language holds only the entries it
+   translates. The SPA fetches its language at startup (`intl.loadLocale`)
+   and keeps it in memory only.
+2. **Inline `t(slug)` calls** in components and `shared/src/*.ts`. The slug
+   is the key; its value in `en-US.json` is the English source.
 
 To add a new string:
 
-1. Add the entry to `desktop/locales/en-us.go` (and ideally to the other locales).
-2. Use `t('your-slug')` from `js/intl.ts` in the component.
+1. Add the entry to `wallet/appserver/locales/en-US.json` (and ideally to the
+   other languages). The files are kept in a canonical form (sorted keys,
+   two-space indent); `go test ./wallet/appserver/locales -update` rewrites
+   a file in that form.
+2. Use `t('your-slug')` from `@caribou/shared/intl` (`shared/src/intl.ts`) in
+   the component.
 3. Rebuild the SPA; the new key flows out through `/api/locale`.
 
-`tvar('slug', {name: 'Brian'})` does `{name}` substitution; `tdom` returns a
-DOM fragment for HTML-containing translations.
+`tvar('slug', { name: 'Brian' })` replaces `{{ name }}` in the text; `tdom`
+returns a DOM fragment for HTML-containing translations.
 
 Missing translations are logged to console; enable
 `window.recordMissingTranslations(true)` and call
 `window.dumpMissingTranslations()` to extract a list for a translator
 worksheet.
 
-`caribou` must be restarted after adding a new entry under `desktop/locales` before
-the entry is returned via `/api/locale`.
+The dictionaries are embedded, so `caribou` must be rebuilt and restarted after
+adding an entry under `wallet/appserver/locales` before the entry is returned
+via `/api/locale`.
 
 ## Styling
 
@@ -214,13 +226,13 @@ classes under it.
 1. Create `src/components/Foo.tsx`. Default-export a function component.
 2. If it's a page, register a route in `MainFrame.tsx` (or wherever the active
    page is resolved from `app.pageData.pageRoot`).
-3. If it needs new types, add them to `js/registry.ts` — keep types in one
+3. If it needs new types, add them to `shared/src/registry.ts` — keep types in one
    place so the rest of the codebase can import without circulars.
 4. If it needs a new API endpoint, add the handler in `wallet/appserver/api.go`
    and register the route in the `mux.Route("/api", ...)` block in
    `appserver.go`.
 5. Add CSS in `scss/components.scss`.
-6. Add user-facing strings to `wallet/appserver/desktop/locales/en-us.go` and call
+6. Add user-facing strings to `wallet/appserver/locales/en-US.json` and call
    them via `t(...)` or `tvar(...)`.
 7. Remember to rebuild web assets (`npm run watch` or `npm run build`).
 
@@ -232,7 +244,7 @@ npm run lint    # tsc + eslint
 ```
 
 The lint config extends `standard`, `@typescript-eslint/recommended`, and
-`plugin:react/recommended`, with a small set of overrides in `.eslintrc.js`.
+`plugin:react/recommended`, with a small set of overrides in `eslint.config.js`.
 `no-explicit-any` is off (intentionally — there's a lot of `any` in the core
 note plumbing), but write narrow types where you reasonably can.
 

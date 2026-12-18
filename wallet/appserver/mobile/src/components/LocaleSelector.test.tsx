@@ -5,7 +5,9 @@ import { postJSON } from '@caribou/shared/http'
 import app from '@caribou/shared/application'
 import t, { resetLocale } from '@caribou/shared/intl'
 import { loadTestLocale, resetApp } from '@caribou/shared/testUtils'
-import LocaleSelector from './LocaleSelector'
+import { readFileSync } from 'fs'
+import { resolve } from 'path'
+import LocaleSelector, { autonyms } from './LocaleSelector'
 import Settings from './Settings'
 
 vi.mock('@caribou/shared/http', () => ({ postJSON: vi.fn(), getJSON: vi.fn() }))
@@ -36,6 +38,26 @@ afterEach(() => {
 })
 
 const select = () => screen.getByRole('combobox', { name: 'Language' }) as HTMLSelectElement
+
+// dictionaryLanguages reads the language list the server embeds
+// (locales/locales.go), so the name table is checked against it.
+function dictionaryLanguages (): string[] {
+  const src = readFileSync(resolve(__dirname, '../../../locales/locales.go'), 'utf8')
+  const m = /var languages = \[\]string\{([^}]*)\}/.exec(src)
+  if (!m) throw new Error('language list not found in locales.go')
+  const tags: string[] = []
+  const quoted = /"([^"]+)"/g
+  let q: RegExpExecArray | null
+  while ((q = quoted.exec(m[1])) !== null) tags.push(q[1])
+  return tags
+}
+
+describe('language names', () => {
+  it('names exactly the languages the server has a dictionary for', () => {
+    expect(Object.keys(autonyms).sort()).toEqual(dictionaryLanguages().sort())
+    expect(dictionaryLanguages()).toHaveLength(6)
+  })
+})
 
 describe('LocaleSelector', () => {
   it('shows the installed language, is disabled during a switch, and follows the switch', async () => {
