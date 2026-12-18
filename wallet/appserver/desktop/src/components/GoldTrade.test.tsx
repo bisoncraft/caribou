@@ -462,6 +462,25 @@ describe('Buy gold', () => {
     expect(screen.getByText('Beaten into gold leaf')).toBeInTheDocument()
   })
 
+  it('states the fees as a share of a purchase that costs more than the gold is worth', async () => {
+    setup()
+    // About $108 of gold for 120 USDC.
+    previewReply = body => {
+      const r = sizedReply(body)
+      if (body.targetMinAtomsOut) r.preview = { ...r.preview, atomsIn: 120_000_000, sizedAtomsIn: 120_000_000 }
+      return r
+    }
+    await show(<BuyGold />)
+    type('grams', '0.913')
+    click('Continue')
+    fireEvent.click(screen.getByRole('radio', { name: /USD Coin/ }))
+    click('Continue')
+    await settle()
+    expect(screen.getByText('120.00 USDC')).toBeDefined()
+    expect(screen.getByText('Fees and pricing take about 10% of this purchase.')).toBeDefined()
+    expect(screen.queryByText(/of this sale\.$/)).toBeNull()
+  })
+
   it('prices the holding after a purchase per token, with PAX Gold held', async () => {
     setup({ paxg: 64_000_000 })
     await show(<BuyGold />)
@@ -770,6 +789,9 @@ describe('Sell gold', () => {
     expect(screen.getByText('likely about 234.01 USDC')).toBeInTheDocument()
     expect(screen.getByText(/^about \$0\.42, paid in ETH$/)).toBeInTheDocument()
     expect(screen.getByText('0.075 XAUT · Tether Gold')).toBeInTheDocument()
+    // The sale and purchase lines take the same argument; this is the sale's.
+    expect(screen.getByText('Fees and pricing take about 15% of this sale.')).toBeDefined()
+    expect(screen.queryByText(/of this purchase\.$/)).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: /^Sell .* of gold$/ }))
     await settle()
     expect(executeBodies).toEqual([expect.objectContaining({ originAssetID: xautID, destAssetID: usdcID, value: 75_000, minAtomsOut: 231_670_000 })])

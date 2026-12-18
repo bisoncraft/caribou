@@ -278,7 +278,7 @@ function Unavailable ({ title, retry }: { title: string, retry?: () => void }) {
     : close
   return (
     <Flow title={title} foot={foot}>
-      <p className='warn fs14'>{t('Gold trading is not available in this wallet right now.')}</p>
+      <p className='warn fs14'>{t('trade_unavailable')}</p>
     </Flow>
   )
 }
@@ -430,7 +430,7 @@ function PayRow ({ o, selected, onPick }: { o: PayOption, selected: boolean, onP
     <>
       <div className='t2 mono'>{tradeAmount(bal, a.assetID, ticker, 'floor', unitInfoFor(a))}</div>
       {o.status === 'short' && <div className='t2 warn'>{t('Not enough')}</div>}
-      {o.status === 'gas' && <div className='t2 warn'>{tvar('Not enough {{ ticker }} to cover the network fee.', { ticker: o.feeTicker })}</div>}
+      {o.status === 'gas' && <div className='t2 warn'>{tvar('fee_insufficient_balance', { ticker: o.feeTicker })}</div>}
     </>
   )
   return (

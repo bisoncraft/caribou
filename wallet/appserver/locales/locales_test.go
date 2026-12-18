@@ -309,32 +309,62 @@ var shortKey = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)+$`)
 
 // maxSentenceKey is the most code points a sentence key may have. Longer text
 // gets a short key.
-const maxSentenceKey = 60
+const maxSentenceKey = 40
 
-// TestEnglishEntryKinds requires every English entry to be a sentence key
-// with "" as its value, meaning the text is the key, or a short key with its
-// text as the value. A sentence key is at most maxSentenceKey code points.
+// entryKindErrors reports each English entry that is neither a sentence key
+// of at most maxSentenceKey code points with "" as its value, meaning the
+// text is the key, nor a short key with its text as the value. It also
+// counts the two kinds.
+func entryKindErrors(english map[string]string) (errs []string, sentences, shorts int) {
+	for _, k := range slices.Sorted(maps.Keys(english)) {
+		v := english[k]
+		switch {
+		case shortKey.MatchString(k) && v == "":
+			errs = append(errs, fmt.Sprintf("short key %q has no text", k))
+		case shortKey.MatchString(k):
+			shorts++
+		case v != "":
+			errs = append(errs, fmt.Sprintf("sentence key %q has the value %q; a sentence key's value is \"\" and its text is the key", k, v))
+		case utf8.RuneCountInString(k) > maxSentenceKey:
+			errs = append(errs, fmt.Sprintf("sentence key %q is %d code points; over %d, the text needs a short key", k, utf8.RuneCountInString(k), maxSentenceKey))
+		default:
+			sentences++
+		}
+	}
+	return errs, sentences, shorts
+}
+
+// TestEnglishEntryKinds requires every English entry to be a sentence key or
+// a short key, as entryKindErrors describes.
 func TestEnglishEntryKinds(t *testing.T) {
 	english, err := Entries(English)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var sentences, shorts int
-	for k, v := range english {
-		switch {
-		case shortKey.MatchString(k) && v == "":
-			t.Errorf("short key %q has no text", k)
-		case shortKey.MatchString(k):
-			shorts++
-		case v != "":
-			t.Errorf("sentence key %q has the value %q; a sentence key's value is \"\" and its text is the key", k, v)
-		case utf8.RuneCountInString(k) > maxSentenceKey:
-			t.Errorf("sentence key %q is %d code points; over %d, the text needs a short key", k, utf8.RuneCountInString(k), maxSentenceKey)
-		default:
-			sentences++
-		}
+	errs, sentences, shorts := entryKindErrors(english)
+	for _, e := range errs {
+		t.Error(e)
 	}
 	t.Logf("%d sentence keys, %d short keys", sentences, shorts)
+
+	// The limit is 40 code points, not bytes: "—" is one code point and
+	// three bytes.
+	at := strings.Repeat("a", 39) + "—"
+	over := strings.Repeat("a", 40) + "—"
+	for _, tc := range []struct {
+		english map[string]string
+		want    int
+	}{
+		{map[string]string{at: ""}, 0},
+		{map[string]string{over: ""}, 1},
+		{map[string]string{"long_text": over}, 0},
+		{map[string]string{"long_text": ""}, 1},
+		{map[string]string{"Short text": "Short text"}, 1},
+	} {
+		if got, _, _ := entryKindErrors(tc.english); len(got) != tc.want {
+			t.Errorf("entryKindErrors(%q) = %q, want %d errors", tc.english, got, tc.want)
+		}
+	}
 }
 
 func TestOtherLanguages(t *testing.T) {

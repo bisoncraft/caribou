@@ -16,6 +16,6 @@ export function balanceWarningText (w: BalanceWarning, ticker: string): string {
     case balanceWarningTransparentUnrecorded:
       return tvar('balance_warning_missing', { ticker })
     default:
-      return tvar('Your {{ ticker }} balance may be missing some funds.', { ticker })
+      return tvar('balance_warning_generic', { ticker })
   }
 }

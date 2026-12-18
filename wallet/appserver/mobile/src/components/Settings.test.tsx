@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { postJSON } from '@caribou/shared/http'
 import app from '@caribou/shared/application'
-import { resetApp } from '@caribou/shared/testUtils'
+import { englishStrings, loadTestLocale, resetApp } from '@caribou/shared/testUtils'
 import Settings from './Settings'
 
 vi.mock('@caribou/shared/http', () => ({ postJSON: vi.fn(), getJSON: vi.fn() }))
@@ -41,5 +41,38 @@ describe('Settings > SendPasswordRow', () => {
     expect(postJSON).toHaveBeenLastCalledWith('/api/setsendrequirespassword', { require: false, pass: 'hunter22' })
     expect(app.appSettings.sendRequiresPassword).toBe(false)
     expect(screen.queryByLabelText('Current password')).toBeNull()
+  })
+})
+
+// The two lock rows both take no arguments: the gate asks again on return,
+// eviction clears the keys from memory.
+describe('Settings > lock rows', () => {
+  beforeAll(async () => {
+    await loadTestLocale(englishStrings())
+  })
+
+  beforeEach(() => {
+    window.caribou = {
+      biometricAvailable: () => false,
+      canGate: () => true,
+      biometricEnrolled: () => false,
+      enrollBiometrics: vi.fn(),
+      disableBiometrics: vi.fn(),
+      getLockConfig: () => JSON.stringify({ gateMin: 10, evictMin: 60 }),
+      setLockConfig: vi.fn()
+    }
+  })
+
+  afterEach(() => {
+    delete window.caribou
+  })
+
+  // rowDesc is the description under the setting row with this title.
+  const rowDesc = (title: string) => screen.getByText(title, { selector: '.st' }).parentElement?.querySelector('.sd')?.textContent
+
+  it('describes the gate and the key eviction each under its own row', () => {
+    render(<Settings />)
+    expect(rowDesc('Lock after')).toBe('Ask for biometrics or the device passcode on return.')
+    expect(rowDesc('Evict keys after')).toBe('Clears keys from memory. Unlocking then needs biometrics or your password.')
   })
 })

@@ -362,5 +362,5 @@ const MINIMUM_REFUSAL = /amount is too low/i
 // service message reads as before.
 export function refusalText (err: string): string {
   if (MINIMUM_REFUSAL.test(err)) return t('trade_amount_too_small')
-  return tvar("The swap service can't do this one right now: {{ reason }}", { reason: err })
+  return tvar('trade_quote_refused', { reason: err })
 }

@@ -209,7 +209,7 @@ export default function NetworkScreen ({ assetID }: { assetID: number }) {
                         <span className='av'><Icon name='key' /></span>
                         <div className='grow'>
                           <div className='t1'>{t('Restore in another wallet')}</div>
-                          <div className='t2'>{tvar('The recovery phrase and steps for other {{ ticker }} wallets', { ticker: n.ticker })}</div>
+                          <div className='t2'>{tvar('restore_wallet_row_desc', { ticker: n.ticker })}</div>
                         </div>
                       </button>
                     </div>

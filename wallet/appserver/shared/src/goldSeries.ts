@@ -176,9 +176,9 @@ export function storeRungReached (grams: number): void {
 // a fresh quote is unlikely to fix.
 export function statusLine (f: Form, payTicker: string, unsizedAgain = false): { text: string, alert: boolean } | null {
   switch (f.formStatus) {
-    case 'select': return { text: t('Gold trading is not available in this wallet right now.'), alert: true }
+    case 'select': return { text: t('trade_unavailable'), alert: true }
     case 'amount': return { text: t('Enter an amount'), alert: false }
-    case 'balance': return { text: tvar('Not enough {{ ticker }} to cover this and the network fee.', { ticker: payTicker }), alert: true }
+    case 'balance': return { text: tvar('trade_short_for_fee', { ticker: payTicker }), alert: true }
     case 'gas': return { text: gasText(f), alert: true }
     case 'retry': return { text: refusalText(f.previewErr), alert: true }
     case 'quoting': return { text: t('Getting a price…'), alert: false }
@@ -563,7 +563,7 @@ export function useBuySeries (tok: GoldToken) {
     time: p ? aboutTime(p.timeEstimate) : DASH,
     networkFee: networkFeeText(f),
     serviceFee: f.feeBps,
-    share: share > FEE_SHARE_SHOWN && f.formStatus === 'ready' ? tvar('Fees and pricing take about {{ pct }} of this purchase.', { pct: formatPercent(share * 100) }) : '',
+    share: share > FEE_SHARE_SHOWN && f.formStatus === 'ready' ? tvar('trade_buy_fee_share', { pct: formatPercent(share * 100) }) : '',
     payTicker,
     confirm: dollarsMode ? tvar('Pay {{ usd }} for gold', { usd: dollars(amount) }) : tvar('Buy {{ weight }} of gold', { weight: fixedWeight }),
     slide: dollarsMode ? tvar('Slide to pay {{ usd }}', { usd: dollars(amount) }) : tvar('Slide to buy {{ weight }}', { weight: fixedWeight }),
@@ -826,7 +826,7 @@ export function useSellSeries (tok: GoldToken, resume?: SellResume) {
       : networkFeeText(f),
     serviceFee: f.feeBps,
     after: formatHeldWeight(afterGrams, unit, holding.stepGrams),
-    share: share > FEE_SHARE_SHOWN && f.formStatus === 'ready' ? tvar('Fees and pricing take about {{ pct }} of this sale.', { pct: formatPercent(share * 100) }) : '',
+    share: share > FEE_SHARE_SHOWN && f.formStatus === 'ready' ? tvar('trade_sell_fee_share', { pct: formatPercent(share * 100) }) : '',
     confirm: tvar('Sell {{ weight }} of gold', { weight }),
     slide: tvar('Slide to sell {{ weight }}', { weight }),
     figure: p ? `${f.sellAtoms}:${p.minAtomsOut}` : ''

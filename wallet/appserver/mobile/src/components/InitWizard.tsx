@@ -45,7 +45,7 @@ function Welcome ({ onCreate, onRestore }: { onCreate: () => void, onRestore: ()
       <div className='foot welcome-foot'>
         <button type='button' className='btn' onClick={onCreate}>{t('Create a new wallet')}</button>
         <button type='button' className='btn secondary' onClick={onRestore}>{t('Restore from seed')}</button>
-        <p className='grey fs13 center mt8'>{t('Caribou is self-custodial. Only you hold the keys.')}</p>
+        <p className='grey fs13 center mt8'>{t('welcome_self_custody_note')}</p>
       </div>
     </div>
   )
@@ -205,7 +205,7 @@ function SeedBackup ({ words, onContinue }: SeedBackupProps) {
         </div>
         <div className='mt-auto pt16'>
           <CheckRow checked={written} onChange={setWritten}>
-            {tvar('I have written down all {{ n }} words in order.', { n })}
+            {tvar('seed_backup_confirm', { n })}
           </CheckRow>
         </div>
         <button type='button' className='btn mt16' disabled={!written} onClick={onContinue}>{t('Continue')}</button>
@@ -286,7 +286,7 @@ function SeedVerify ({ words, onBack, onDone }: { words: string[], onBack: () =>
             </fieldset>
           ))}
         </div>
-        {allPicked && !correct && <div className='field-err'>{t('One or more words do not match your seed. Check your backup.')}</div>}
+        {allPicked && !correct && <div className='field-err'>{t('seed_quiz_mismatch')}</div>}
         <button type='button' className='btn mt-auto' disabled={!correct} onClick={onDone}>{t('Finish setup')}</button>
       </div>
     </div>

@@ -36,7 +36,7 @@ const tips = {
   maxIn: () => t('swap_max_cost_tip'),
   eta: () => t('Estimated time from deposit to delivery.'),
   netFee: () => t('swap_deposit_fee_tip'),
-  svcFee: () => t('Fee paid to the swap service, included in the quoted output.')
+  svcFee: () => t('swap_service_fee_tip')
 }
 
 type TipKey = keyof typeof tips
