@@ -7,11 +7,11 @@ import { getJSON, postJSON } from '@caribou/shared/http'
 import { CoreNote, SupportedAsset } from '@caribou/shared/registry'
 import { IntentsAsset, IntentsPreview, IntentsSwap } from '@caribou/shared/intents'
 import { buyAtoms, goldContent } from '@caribou/shared/gold'
-import { goldEnglishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import { fakeNav, WithNav } from '../navTestUtils'
 import { BuyGold, SellGold } from './GoldTrade'
 
-const english = goldEnglishStrings()
+const english = englishStrings()
 
 vi.mock('@caribou/shared/http', () => ({ getJSON: vi.fn(), postJSON: vi.fn() }))
 

@@ -86,7 +86,7 @@ function RestoreSheet ({ assetID, ticker, onClose }: { assetID: number, ticker: 
     >
       <div className='callout caution strong'>
         <Icon name='key' />
-        <span>{tvar('Shows the recovery phrase of this {{ ticker }} wallet and how to open it in other wallet software. Anyone who sees the phrase can take your {{ ticker }}.', { ticker })}</span>
+        <span>{tvar('restore_wallet_desc', { ticker })}</span>
       </div>
       {info
         ? info.map(r => <RestorationEntry key={r.target} r={r} />)

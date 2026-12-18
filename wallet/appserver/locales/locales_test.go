@@ -15,6 +15,7 @@ import (
 	"testing"
 	"testing/fstest"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/language"
 )
@@ -306,9 +307,13 @@ var baselinePairs = map[string]map[string]string{
 // underscores. Any other key is a sentence key, whose text is the key itself.
 var shortKey = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)+$`)
 
+// maxSentenceKey is the most code points a sentence key may have. Longer text
+// gets a short key.
+const maxSentenceKey = 60
+
 // TestEnglishEntryKinds requires every English entry to be a sentence key
 // with "" as its value, meaning the text is the key, or a short key with its
-// text as the value.
+// text as the value. A sentence key is at most maxSentenceKey code points.
 func TestEnglishEntryKinds(t *testing.T) {
 	english, err := Entries(English)
 	if err != nil {
@@ -323,6 +328,8 @@ func TestEnglishEntryKinds(t *testing.T) {
 			shorts++
 		case v != "":
 			t.Errorf("sentence key %q has the value %q; a sentence key's value is \"\" and its text is the key", k, v)
+		case utf8.RuneCountInString(k) > maxSentenceKey:
+			t.Errorf("sentence key %q is %d code points; over %d, the text needs a short key", k, utf8.RuneCountInString(k), maxSentenceKey)
 		default:
 			sentences++
 		}
@@ -416,8 +423,9 @@ func TestPlaceholderSyntax(t *testing.T) {
 	}
 }
 
-// twinSpace is the whitespace class of JavaScript's \s, so twinKey groups
-// texts as the twin report that chose the groups did.
+// twinSpace is the whitespace class twinKey collapses: tab, line feed, vertical
+// tab, form feed, carriage return, space, no-break space and the Unicode space
+// separators, line and paragraph separators and the byte order mark.
 const twinSpace = `[\t\n\v\f\r \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}]`
 
 var (
@@ -428,7 +436,12 @@ var (
 )
 
 // twinKey is the form two texts share when they differ only by case,
-// punctuation or placeholder spacing.
+// punctuation or placeholder spacing: lowercased by strings.ToLower,
+// placeholders reduced to {name}, the separators — : · ( ) replaced by a
+// space, the marks . ! ? , … removed, each run of twinSpace replaced by one
+// space, and the ends trimmed by strings.TrimSpace. It is meant for English
+// text; for other scripts, Unicode's special casing rules (such as a dotted
+// capital I or a final sigma) are not applied.
 func twinKey(s string) string {
 	s = strings.ToLower(s)
 	s = twinPlaceholder.ReplaceAllString(s, "{$1}")

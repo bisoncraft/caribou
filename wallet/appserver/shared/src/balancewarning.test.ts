@@ -1,5 +1,11 @@
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it } from 'vitest'
 import { balanceWarningText, balanceWarningTransparentStale, balanceWarningTransparentUnrecorded } from './balancewarning'
+import { englishStrings, loadTestLocale } from './testUtils'
+
+// The wording assertions read the shipped English dictionary.
+beforeAll(async () => {
+  await loadTestLocale(englishStrings())
+})
 
 describe('balanceWarningText', () => {
   it('keys the text on the code and names the asset', () => {

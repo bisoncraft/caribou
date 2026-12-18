@@ -30,20 +30,20 @@ export function bridgeTrust (chain: string): string {
     case 'ETH':
     case 'SOL':
     case 'BNB':
-      return t('bridge custody by a distributed MPC signing network (Omni)')
+      return t('bridge_custody_omni')
     case 'POL':
-      return t('bridge custody by a distributed MPC signing network (HOT)')
+      return t('bridge_custody_hot')
     case 'LTC':
     case 'DOGE':
     case 'XRP':
     case 'ZEC':
     case 'BCH':
     case 'DASH':
-      return t('bridge custody by a validator federation operated for the service')
+      return t('bridge_custody_federation')
     case 'NEAR':
-      return t('settles natively on the NEAR network, with no bridge leg')
+      return t('bridge_custody_none')
     default:
-      return t('bridge custody by a third-party bridge operator')
+      return t('bridge_custody_default')
   }
 }
 
@@ -69,13 +69,13 @@ export function custodyEntries (...assets: Array<IntentsAsset | null | undefined
 // custodyDisclosure is the lead paragraph of the custody disclosure shown
 // before a swap is confirmed.
 export function custodyDisclosure (): string {
-  return t('Swaps are executed by NEAR Intents, operated by Defuse Labs Ltd (Gibraltar). This is not an atomic swap: while it completes, typically within a few minutes, the service and its bridge operators hold the funds.')
+  return t('swap_custody_disclosure')
 }
 
 // screeningDisclosure closes the custody disclosure: compliance screening,
 // automatic refunds, and seed-derived addresses.
 export function screeningDisclosure (): string {
-  return t('Deposits are screened for sanctions compliance and may rarely be delayed or refused. If a swap cannot complete, funds are returned automatically. All refund and destination addresses are derived from the wallet seed, so funds at rest are never in third-party custody.')
+  return t('swap_screening_disclosure')
 }
 
 // gasShortText says the wallet lacks the coin that pays a token deposit's

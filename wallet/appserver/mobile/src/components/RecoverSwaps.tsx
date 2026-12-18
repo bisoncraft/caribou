@@ -54,8 +54,8 @@ export default function RecoverSwapsSheet ({ onClose }: { onClose: () => void })
         <p>{t('recover_intro')}</p>
         <ul>
           <li>{t('recover_disclosure')}</li>
-          <li>{t('Most of these addresses are ordinary payment recipients, not swap deposits, and the service can associate them with one another and with the request origin.')}</li>
-          <li>{t("Requests honor the wallet's Tor proxy, if one is configured, which limits network-level association.")}</li>
+          <li>{t('recover_privacy_note')}</li>
+          <li>{t('recover_tor_note')}</li>
           <li>{t('The service is rate-limited, so this can take a while.')}</li>
         </ul>
       </div>

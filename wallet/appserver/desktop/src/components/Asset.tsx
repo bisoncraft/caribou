@@ -296,8 +296,8 @@ export default function Asset ({ ticker }: AssetParams) {
             <div key={v.assetID} className="asset-notice d-flex align-items-center fs13 px-3 py-2 mb-3">
               <span className="flex-grow-1">
                 {tl.status === ApprovalStatus.Pending
-                  ? tvar('The {{ token }} trust line on {{ network }} is being established.', { token: ta.ticker, network: net?.name ?? '' })
-                  : tvar('{{ token }} on {{ network }} cannot receive deposits until a trust line is established.', { token: ta.ticker, network: net?.name ?? '' })}
+                  ? tvar('trustline_pending', { token: ta.ticker, network: net?.name ?? '' })
+                  : tvar('trustline_required', { token: ta.ticker, network: net?.name ?? '' })}
               </span>
               {tl.status !== ApprovalStatus.Pending && (
                 <button

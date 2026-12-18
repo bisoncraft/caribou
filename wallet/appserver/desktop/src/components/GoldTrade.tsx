@@ -260,7 +260,7 @@ function Unavailable ({ title, retry }: { title: string, retry?: () => void }) {
 function NothingToPay () {
   return (
     <>
-      <p className="fs14 mt-3 mb-0">{t("There's nothing in this wallet to pay with yet. Receive some Bitcoin, Ether or USD Coin first.")}</p>
+      <p className="fs14 mt-3 mb-0">{t('trade_nothing_to_pay')}</p>
       <div className="d-flex mt-4">
         <button type="button" className="flex-grow-1 me-2" onClick={close}>{t('Close')}</button>
         <button type="button" className="feature demi flex-grow-1" onClick={() => app.setForm({ form: 'receive', data: {} })}>{t('Receive')}</button>
@@ -580,7 +580,7 @@ function SellSeries ({ tok, resume, retry }: { tok: GoldToken, resume?: SellResu
     return (
       <Dialog title={t('Sell gold')} step={2} steps={3} onBack={() => setStep('paid')}>
         <p className="fs16 demi mt-3 mb-0">{t('What would you like for it?')}</p>
-        <p className="fs13 grey mt-1 mb-0">{t("These aren't set up in this wallet yet. Pick one to set it up, and you'll come right back here.")}</p>
+        <p className="fs13 grey mt-1 mb-0">{t('trade_setup_needed')}</p>
         <div className="gold-other-list overflow-y-auto mt-3">
           {s.others.map(a => (
             <button key={a.assetID} type="button" className="gold-pick-row w-100 d-flex align-items-center text-left px-3 py-2 mb-2"
@@ -663,11 +663,11 @@ function NoFeeCoin ({ m, loading }: { m: NoFeeCoinModel, loading: boolean }) {
   if (loading) return <Dialog title={t('Sell gold')}><div className="flex-center py-4"><Spinner size={20} /></div></Dialog>
   return (
     <Dialog title={t('Sell gold')}>
-      <p className="fs14 mt-3 mb-0">{tvar('Selling gold takes a little {{ ticker }} for the network fee, and this wallet has none yet.', { ticker: m.coin })}</p>
+      <p className="fs14 mt-3 mb-0">{tvar('trade_sell_needs_fee_asset', { ticker: m.coin })}</p>
       {m.canSwap
         ? (
           <>
-            <p className="fs14 grey mt-2 mb-0">{tvar('Swap a little of something else in this wallet for {{ ticker }} first.', { ticker: m.coin })}</p>
+            <p className="fs14 grey mt-2 mb-0">{tvar('trade_swap_for_fee', { ticker: m.coin })}</p>
             <div className="d-flex mt-4">
               <button type="button" className="flex-grow-1 me-2" onClick={close}>{t('Close')}</button>
               <button type="button" className="feature demi flex-grow-1"
@@ -679,7 +679,7 @@ function NoFeeCoin ({ m, loading }: { m: NoFeeCoinModel, loading: boolean }) {
           )
         : (
           <>
-            <p className="fs14 grey mt-2 mb-0">{tvar("This wallet holds only gold, so there's nothing to swap for {{ ticker }}. Receive a little {{ ticker }} first.", { ticker: m.coin })}</p>
+            <p className="fs14 grey mt-2 mb-0">{tvar('trade_only_gold', { ticker: m.coin })}</p>
             <div className="d-flex mt-4">
               <button type="button" className="flex-grow-1 me-2" onClick={close}>{t('Close')}</button>
               <button type="button" className="feature demi flex-grow-1"

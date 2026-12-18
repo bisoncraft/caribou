@@ -407,7 +407,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
             )}
             {minDeposit > 0 && (
               <div className="px-3 pb-2 fs13 gold text-center">
-                {tvar('This account is not on the ledger yet. The first deposit must be at least {{ amount }} {{ ticker }}; the network rejects smaller amounts.',
+                {tvar('receive_unfunded_account',
                   { amount: Doc.formatCoinValue(minDeposit, variant.ui), ticker: variant.ticker })}
               </div>
             )}

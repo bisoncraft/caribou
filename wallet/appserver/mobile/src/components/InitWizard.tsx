@@ -80,7 +80,7 @@ function SeedInput ({ setSeed, goBack }: SeedInputProps) {
       <SetupTop onBack={submitting ? undefined : goBack} step={1} steps={2} />
       <div className='setup-main'>
         <h1 className='setup-title'>{t('Restore from seed')}</h1>
-        <p className='setup-sub'>{t('Enter your recovery seed words in order, separated by spaces.')}</p>
+        <p className='setup-sub'>{t('seed_restore_hint')}</p>
         <div className={err ? 'area bad mt24' : 'area mt24'}>
           <textarea
             className='mono'
@@ -143,7 +143,7 @@ function PasswordForm ({ seed, restoring, onRegistered, goBack }: PasswordFormPr
       <SetupTop onBack={submitting ? undefined : goBack} step={restoring ? 2 : 1} steps={restoring ? 2 : 3} />
       <div className='setup-main'>
         <h1 className='setup-title'>{t('Set a password')}</h1>
-        <p className='setup-sub'>{t('It unlocks Caribou on this device and approves sends. It cannot be recovered, but your seed can always restore the wallet.')}</p>
+        <p className='setup-sub'>{t('password_purpose_desc')}</p>
         <label className='flbl mt24' htmlFor='pw1'>{t('Password')}</label>
         <PasswordField
           id='pw1'
@@ -191,10 +191,10 @@ function SeedBackup ({ words, onContinue }: SeedBackupProps) {
       <SetupTop step={2} steps={3} />
       <div className='setup-main'>
         <h1 className='setup-title'>{t('Write down your seed')}</h1>
-        <p className='setup-sub'>{tvar('These {{ n }} words restore your wallet if this device is lost. Write them on paper, in order.', { n })}</p>
+        <p className='setup-sub'>{tvar('seed_backup_intro', { n })}</p>
         <div className='callout caution strong mt16'>
           <Icon name='key' />
-          <span>{t('Anyone with these words controls this wallet\'s funds, on any device. Never photograph them or type them into another app.')}</span>
+          <span>{t('export_seed_warning')}</span>
         </div>
         <SeedWords words={words} hidden={hidden} />
         <div className='center mt8'>
@@ -262,7 +262,7 @@ function SeedVerify ({ words, onBack, onDone }: { words: string[], onBack: () =>
       <SetupTop onBack={onBack} step={3} steps={3} />
       <div className='setup-main'>
         <h1 className='setup-title'>{t('Confirm your seed')}</h1>
-        <p className='setup-sub'>{t('Pick the right word for each position to show the backup is complete.')}</p>
+        <p className='setup-sub'>{t('seed_quiz_hint')}</p>
         <div className='quiz mt24'>
           {quiz.map((q, qi) => (
             <fieldset key={q.pos} className='q'>
