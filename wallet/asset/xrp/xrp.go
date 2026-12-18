@@ -1557,7 +1557,7 @@ func (w *xrpWallet) emitBalanceChange() {
 }
 
 // storeNewTx persists wtx, setting its Timestamp from tr's close time and
-// falling back to the current wall clock when close_time_iso is absent.
+// falling back to the current wall clock when the answer carries no close time.
 func (w *xrpWallet) storeNewTx(wtx *txdb.WalletTransaction, tr *txResult) error {
 	ts := tr.closeTime()
 	if ts == 0 {

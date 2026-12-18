@@ -270,7 +270,7 @@ export function TxDetailSheet ({ assetID, tx, onClose }: { assetID: number, tx: 
           <span>{t('Network')}</span>
           <span className='kv-logo'><CoinLogo ticker={network.unitInfo.conventional.unit} alt='' className='coin-xs' />{network.name}</span>
         </div>
-        <div className='kv'><span>{t('Date')}</span><span>{dateStr}</span></div>
+        {(tx.timestamp > 0 || !tx.confirmed) && <div className='kv'><span>{t('Date')}</span><span>{dateStr}</span></div>}
         {(tx.fees > 0 || !incoming) && (
           <div className='kv'>
             <span>{t('Network fee')}</span>
