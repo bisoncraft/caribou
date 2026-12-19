@@ -51,6 +51,7 @@ type PoolHistoryClient struct {
 // NewPoolHistoryClient creates a client for the data service at baseURL
 // (Deployment.HistoryAPI). proxy is a SOCKS5 proxy address, or empty.
 func NewPoolHistoryClient(baseURL, proxy string) *PoolHistoryClient {
+	// torproxy: the proxy transport is installed below when configured
 	httpClient := &http.Client{
 		Timeout: historyRequestTimeout,
 		// The host is fixed: a redirect elsewhere is refused.
@@ -59,7 +60,6 @@ func NewPoolHistoryClient(baseURL, proxy string) *PoolHistoryClient {
 		},
 	}
 	if proxy != "" {
-		// torproxy: the proxy transport is installed when configured
 		httpClient.Transport = dexnet.ProxyTransport(proxy)
 	}
 	return &PoolHistoryClient{baseURL: baseURL, httpClient: httpClient}
