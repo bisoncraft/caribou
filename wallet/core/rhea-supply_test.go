@@ -270,6 +270,14 @@ type oneClickMock struct {
 	usdcPrice  float64
 	wnearPrice float64
 	zecNear    bool
+	// committedIn, when set, is the amountIn of committed quotes in place
+	// of the amount asked.
+	committedIn string
+	// quoteRefusal, when set, answers every quote with a 400 carrying it.
+	quoteRefusal string
+	// quoteGate, when set, runs once before the next quote is answered,
+	// outside the mock's lock.
+	quoteGate func()
 }
 
 func newOneClickMock(t *testing.T) *oneClickMock {
@@ -281,6 +289,15 @@ func newOneClickMock(t *testing.T) *oneClickMock {
 }
 
 func (m *oneClickMock) handle(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v0/quote" {
+		m.mtx.Lock()
+		gate := m.quoteGate
+		m.quoteGate = nil
+		m.mtx.Unlock()
+		if gate != nil {
+			gate()
+		}
+	}
 	if r.URL.Path == "/v0/status" {
 		m.mtx.Lock()
 		gate := m.statusGate
@@ -309,6 +326,11 @@ func (m *oneClickMock) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		m.lastReq = req
 		m.quotes++
+		if m.quoteRefusal != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": m.quoteRefusal, "error": "Bad Request", "statusCode": 400})
+			return
+		}
 		var dry bool
 		_ = json.Unmarshal(req["dry"], &dry)
 		deadline := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
@@ -320,6 +342,9 @@ func (m *oneClickMock) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		if !dry {
 			quote["depositAddress"] = supplyDepositAddr
+			if m.committedIn != "" {
+				quote["amountIn"] = m.committedIn
+			}
 		}
 		rawQuote, _ := json.Marshal(quote)
 		const ts = "2026-11-17T23:40:38.373Z"
@@ -552,18 +577,18 @@ func TestRheaSupplyExistingAccount(t *testing.T) {
 
 	// A committed quote below the previewed floor is refused before
 	// anything is persisted or sent.
-	if _, err := c.RheaSupplyExecute(nil, 0, usdtToken, 100_000, "4950001", false, ""); err == nil || !strings.Contains(err.Error(), "rate moved") {
+	if _, err := testSupplyExecute(c, nil, 0, usdtToken, 100_000, "4950001", false, ""); err == nil || !strings.Contains(err.Error(), "rate moved") {
 		t.Fatalf("floor violation: %v", err)
 	}
 	// A preview that claimed creation no longer matches.
-	if _, err := c.RheaSupplyExecute(tPW, 0, usdtToken, 100_000, pv.MinDelivered, true, "600000"); err == nil || !strings.Contains(err.Error(), "changed") {
+	if _, err := testSupplyExecute(c, tPW, 0, usdtToken, 100_000, pv.MinDelivered, true, "600000"); err == nil || !strings.Contains(err.Error(), "changed") {
 		t.Fatalf("account state mismatch: %v", err)
 	}
 	if ops, _ := r.rig.db.RheaOps(); len(ops) != 0 || r.wallet.sendCoin.val != 0 {
 		t.Fatalf("refused supplies left %d ops, sent %d", len(ops), r.wallet.sendCoin.val)
 	}
 
-	op, err := c.RheaSupplyExecute(nil, 0, usdtToken, 100_000, pv.MinDelivered, false, "")
+	op, err := testSupplyExecute(c, nil, 0, usdtToken, 100_000, pv.MinDelivered, false, "")
 	if err != nil {
 		t.Fatalf("RheaSupplyExecute: %v", err)
 	}
@@ -631,14 +656,14 @@ func TestRheaSupplyCreation(t *testing.T) {
 	}
 
 	// Creating signs with the identity, so it needs the password.
-	if _, err := c.RheaSupplyExecute(nil, 0, usdtToken, 100_000, pv.MinDelivered, true, pv.CreationFee.Amount); err == nil || !strings.Contains(err.Error(), "password") {
+	if _, err := testSupplyExecute(c, nil, 0, usdtToken, 100_000, pv.MinDelivered, true, pv.CreationFee.Amount); err == nil || !strings.Contains(err.Error(), "password") {
 		t.Fatalf("creation without a password: %v", err)
 	}
 	// A fee above the previewed one is refused.
-	if _, err := c.RheaSupplyExecute(tPW, 0, usdtToken, 100_000, pv.MinDelivered, true, "599999"); err == nil || !strings.Contains(err.Error(), "fee rose") {
+	if _, err := testSupplyExecute(c, tPW, 0, usdtToken, 100_000, pv.MinDelivered, true, "599999"); err == nil || !strings.Contains(err.Error(), "fee rose") {
 		t.Fatalf("fee increase: %v", err)
 	}
-	op, err := c.RheaSupplyExecute(tPW, 0, usdtToken, 100_000, pv.MinDelivered, true, pv.CreationFee.Amount)
+	op, err := testSupplyExecute(c, tPW, 0, usdtToken, 100_000, pv.MinDelivered, true, pv.CreationFee.Amount)
 	if err != nil {
 		t.Fatalf("RheaSupplyExecute: %v", err)
 	}
@@ -653,9 +678,34 @@ func TestRheaSupplyCreation(t *testing.T) {
 		t.Fatalf("creation op %+v", op)
 	}
 
-	// A second creation waits for the first.
-	if _, err := c.RheaSupplyPreview(tCtx, 0, usdtToken, 100_000); err == nil || !strings.Contains(err.Error(), "in progress") {
+	// A second creation waits for the first, as busy.
+	if _, err := c.RheaSupplyPreview(tCtx, 0, usdtToken, 100_000); err == nil || !strings.Contains(err.Error(), "in progress") ||
+		!errorHasCode(err, RheaBusyCode) {
 		t.Fatalf("second creation: %v", err)
+	}
+}
+
+// An amount below the swap service's minimum is too small, and the error
+// names the minimum in the source coin, rounded up to a wallet atom.
+func TestRheaSupplySwapMinimum(t *testing.T) {
+	r := newSupplyRig(t, false)
+	r.mock.mtx.Lock()
+	r.mock.quoteRefusal = "Amount is too low for bridge, try at least 1264001"
+	r.mock.mtx.Unlock()
+	_, err := r.rig.core.RheaSupplyPreview(tCtx, 0, usdtToken, 100_000)
+	if !errorHasCode(err, RheaAmountTooSmallCode) {
+		t.Fatalf("error %v without the too-small code", err)
+	}
+	if msg := UnwrapErr(err).Error(); msg != "The swap service takes at least 0.01264001 BTC." {
+		t.Fatalf("message %q", msg)
+	}
+	// Any other refusal of the service keeps its text and has no code.
+	r.mock.mtx.Lock()
+	r.mock.quoteRefusal = "Failed to get quote"
+	r.mock.mtx.Unlock()
+	if _, err = r.rig.core.RheaSupplyPreview(tCtx, 0, usdtToken, 100_000); err == nil || errorHasCode(err, RheaAmountTooSmallCode) ||
+		!strings.Contains(err.Error(), "Failed to get quote") {
+		t.Fatalf("other refusal: %v", err)
 	}
 }
 
@@ -700,17 +750,31 @@ func TestRheaSupplyRefusals(t *testing.T) {
 	a["config"].(map[string]any)["can_deposit"] = false
 	b, _ := json.Marshal(a)
 	r.chain.setView("contract.main.burrow.near", "get_asset", assetKey, string(b))
-	if err := preview(); err == nil || !strings.Contains(err.Error(), "not accepting") {
+	if err := preview(); !poolRefusal(err, RheaPoolClosed) || !strings.Contains(err.Error(), "not accepting") {
 		t.Fatalf("closed market: %v", err)
 	}
 	a["config"].(map[string]any)["can_deposit"] = true
 	a["config"].(map[string]any)["supplied_limit"] = a["supplied"].(map[string]any)["balance"]
 	b, _ = json.Marshal(a)
 	r.chain.setView("contract.main.burrow.near", "get_asset", assetKey, string(b))
-	if err := preview(); err == nil || !strings.Contains(err.Error(), "supply limit") {
+	if err := preview(); !poolRefusal(err, RheaPoolFull) || !strings.Contains(err.Error(), "supply limit") {
 		t.Fatalf("full market: %v", err)
 	}
 	r.chain.setView("contract.main.burrow.near", "get_asset", assetKey, orig)
+
+	// A contract outside Running mode refuses new deposits even with the
+	// market's flag on, and so does one whose mode can't be read.
+	cfg := string(r.chain.views["contract.main.burrow.near get_config "+rheaCanonArgs(t, []byte(`{}`))])
+	r.chain.setView("contract.main.burrow.near", "get_config", `{}`, strings.Replace(cfg, `"Running"`, `"Maintenance"`, 1))
+	if err := preview(); !poolRefusal(err, RheaPoolClosed) || !strings.Contains(err.Error(), "Maintenance mode") {
+		t.Fatalf("supply in maintenance: %v", err)
+	}
+	// A mode that can't be read is a failure, not a closed pool.
+	r.chain.setView("contract.main.burrow.near", "get_config", `{}`, strings.Replace(cfg, `"contract_mode":"Running",`, ``, 1))
+	if err := preview(); err == nil || errorHasCode(err, RheaUnavailableCode) || !strings.Contains(err.Error(), "contract_mode") {
+		t.Fatalf("supply without a mode: %v", err)
+	}
+	r.chain.setView("contract.main.burrow.near", "get_config", `{}`, cfg)
 
 	// Unsupported markets and a failed discovery are refused.
 	if _, err := c.RheaSupplyPreview(tCtx, 0, "eth.bridge.near", 100_000); err == nil {
@@ -746,7 +810,16 @@ func TestRheaSupplyCreationMinimum(t *testing.T) {
 	refused := func(token, want string) {
 		t.Helper()
 		if _, err := c.RheaSupplyPreview(tCtx, 0, token, 100_000); err == nil || !strings.Contains(err.Error(), want) {
-			t.Fatalf("below the minimum: %v, want %q", err, want)
+			t.Fatalf("refused preview: %v, want %q", err, want)
+		}
+	}
+	// A preview below the minimum is served, flagged, with the minimum as
+	// a figure.
+	tooSmall := func(token, amount string) {
+		t.Helper()
+		pv := preview(token)
+		if !pv.BelowCreationMinimum || pv.CreationMinimum == nil || pv.CreationMinimum.Amount != amount {
+			t.Fatalf("below the minimum: flag %v, minimum %+v, want %s", pv.BelowCreationMinimum, pv.CreationMinimum, amount)
 		}
 	}
 
@@ -759,11 +832,14 @@ func TestRheaSupplyCreationMinimum(t *testing.T) {
 	r.mock.setQuote("5500000", "5000000")
 	pv := preview(usdcTokenForTest)
 	wantMin(pv, "5000000", "5.00")
+	if pv.BelowCreationMinimum {
+		t.Fatalf("a delivery equal to the minimum flagged as below it")
+	}
 	if pv.CreationFee.Amount != "600000" || pv.CreationFee.USD != "0.60" || pv.CreationFee.Components[1].USD != "0.30" {
 		t.Fatalf("creation fee %+v", pv.CreationFee)
 	}
 	r.mock.setQuote("5500000", "4999999")
-	refused(usdcTokenForTest, "must guarantee a delivery of at least 5 USDC ($5.00), the larger of twice the 0.6 USDC account creation fee and $5; this quote guarantees 4.999999 USDC")
+	tooSmall(usdcTokenForTest, "5000000")
 
 	// A 2.70 USDC fixed fee makes the creation fee 3.00 USDC, and twice
 	// the fee wins.
@@ -772,7 +848,7 @@ func TestRheaSupplyCreationMinimum(t *testing.T) {
 	r.mock.setQuote("6500000", "6000000")
 	wantMin(preview(usdcTokenForTest), "6000000", "6.00")
 	r.mock.setQuote("6500000", "5999999")
-	refused(usdcTokenForTest, "at least 6 USDC ($6.00), the larger of twice the 3 USDC account creation fee")
+	tooSmall(usdcTokenForTest, "6000000")
 	r.chain.setView("multica.near", "get_create_mca_fee", feeArgs, `"300000"`)
 
 	// ZEC at 900 USD (the catalog says 1): 5 USD is 0.00555556 ZEC, above
@@ -791,7 +867,7 @@ func TestRheaSupplyCreationMinimum(t *testing.T) {
 		t.Fatalf("ZEC creation fee %+v", pv.CreationFee)
 	}
 	r.mock.setQuote("600000", "555555")
-	refused("zec.omft.near", "at least 0.00555556 ZEC ($5.00)")
+	tooSmall("zec.omft.near", "555556")
 
 	// No fresh fiat rate for USDC: refused, whatever the quote.
 	r.setRate("USDC", 0)
@@ -811,19 +887,19 @@ func TestRheaSupplyCreationMinimumExecute(t *testing.T) {
 		t.Fatalf("RheaSupplyPreview: %v", err)
 	}
 	execute := func() (*RheaOp, error) {
-		return c.RheaSupplyExecute(tPW, 0, usdcTokenForTest, 100_000, pv.MinDelivered, true, pv.CreationFee.Amount)
+		return testSupplyExecute(c, tPW, 0, usdcTokenForTest, 100_000, pv.MinDelivered, true, pv.CreationFee.Amount)
 	}
 
 	// The committed quote guarantees less than the minimum.
 	r.mock.setQuote("5500000", "4999999")
-	if _, err := execute(); err == nil || !strings.Contains(err.Error(), "at least 5 USDC ($5.00)") {
+	if _, err := execute(); !errorHasCode(err, rheaAmountTooSmallErr) || !strings.Contains(err.Error(), "at least 5 USDC ($5.00)") {
 		t.Fatalf("committed quote below the minimum: %v", err)
 	}
 	// The previewed quote at a lower rate: 5 USD is now 5.555556 USDC,
 	// above the guaranteed 5 USDC the preview floor still accepts.
 	r.mock.setQuote("5500000", "5000000")
 	r.setRate("USDC", 0.9)
-	if _, err := execute(); err == nil || !strings.Contains(err.Error(), "at least 5.555556 USDC ($5.00)") {
+	if _, err := execute(); !errorHasCode(err, rheaAmountTooSmallErr) || !strings.Contains(err.Error(), "at least 5.555556 USDC ($5.00)") {
 		t.Fatalf("rate drop below the minimum: %v", err)
 	}
 	// The rate lost since the preview: refused.
@@ -864,14 +940,14 @@ func TestRheaSupplyNoRate(t *testing.T) {
 		t.Fatalf("RheaSupplyPreview: %v", err)
 	}
 	r.setRate("USDT", 0)
-	if _, err := c.RheaSupplyExecute(nil, 0, usdtToken, 100_000, pv.MinDelivered, false, ""); err == nil || err.Error() != want {
+	if _, err := testSupplyExecute(c, nil, 0, usdtToken, 100_000, pv.MinDelivered, false, ""); err == nil || err.Error() != want {
 		t.Fatalf("execute after the rate was lost: %v", err)
 	}
 	if ops, _ := r.rig.db.RheaOps(); len(ops) != 0 || r.wallet.sendCoin.val != 0 || r.mock.submitted != 0 {
 		t.Fatalf("refused supply left %d ops, sent %d, submitted %d", len(ops), r.wallet.sendCoin.val, r.mock.submitted)
 	}
 	r.setRate("USDT", 1)
-	if _, err := c.RheaSupplyExecute(nil, 0, usdtToken, 100_000, pv.MinDelivered, false, ""); err != nil {
+	if _, err := testSupplyExecute(c, nil, 0, usdtToken, 100_000, pv.MinDelivered, false, ""); err != nil {
 		t.Fatalf("RheaSupplyExecute with the rate back: %v", err)
 	}
 }
@@ -952,7 +1028,7 @@ func TestRheaSupplyLegRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	op, err := c.RheaSupplyExecute(nil, 0, usdtToken, 100_000, pv.MinDelivered, false, "")
+	op, err := testSupplyExecute(c, nil, 0, usdtToken, 100_000, pv.MinDelivered, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -989,7 +1065,7 @@ func TestRheaSupplyLegRules(t *testing.T) {
 
 	// A second supply times out and retires past the horizon.
 	r.eng.tickerRates = rates
-	op2, err := c.RheaSupplyExecute(nil, 0, usdtToken, 100_000, pv.MinDelivered, false, "")
+	op2, err := testSupplyExecute(c, nil, 0, usdtToken, 100_000, pv.MinDelivered, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1078,8 +1154,10 @@ func TestRheaAttributeOp(t *testing.T) {
 	}
 }
 
-// TestRheaSupplyConcurrentCreation runs two creation supplies for one
-// identity past the planning guard at once: only one may be funded.
+// TestRheaSupplyConcurrentCreation starts a creation supply and, while it
+// waits for its quote, asks again with its previewID and with another one.
+// The same previewID waits and gets the same operation; the other is
+// refused as busy, for good. One operation is stored and one deposit sent.
 func TestRheaSupplyConcurrentCreation(t *testing.T) {
 	r := newSupplyRig(t, true)
 	r.mock.setQuote("5500000", "5445000")
@@ -1099,34 +1177,56 @@ func TestRheaSupplyConcurrentCreation(t *testing.T) {
 	ieng, _ := r.eng.oneClick()
 	ieng.client = client
 
-	results := make(chan error, 2)
-	for range 2 {
-		go func() {
-			_, err := r.rig.core.RheaSupplyExecute(tPW, 0, usdtToken, 100_000, "5445000", true, "600000")
-			results <- err
-		}()
-	}
-	for range 2 {
-		select {
-		case <-entered:
-		case <-time.After(5 * time.Second):
-			close(release)
-			t.Fatal("the two supplies did not both reach the quote")
+	c := r.rig.core
+	approve := func() string {
+		t.Helper()
+		id, err := testApprove(c, db.RheaOpSupply, func(ap *rheaApproval) {
+			ap.supply = &rheaSupplyArgs{tokenID: usdtToken, atoms: 100_000, minDelivered: "5445000", creating: true, maxCreationFee: "600000"}
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
+		return id
+	}
+	idA, idB := approve(), approve()
+	type result struct {
+		op  *RheaOp
+		err error
+	}
+	execute := func(id string) chan result {
+		ch := make(chan result, 1)
+		go func() {
+			op, err := c.RheaSupplyExecute(id, RheaPW(tPW))
+			ch <- result{op, err}
+		}()
+		return ch
+	}
+	first := execute(idA)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("the supply did not reach the quote")
+	}
+	// The same previewID waits for the call being prepared; another one is
+	// refused as busy without asking for a quote.
+	again := execute(idA)
+	if _, err := c.RheaSupplyExecute(idB, RheaPW(tPW)); !errorHasCode(err, rheaBusyErr) || !RheaRefusal(err) {
+		close(release)
+		t.Fatalf("another preview while one is prepared: %v", err)
 	}
 	close(release)
-	var failed int
-	for range 2 {
-		if err := <-results; err != nil {
-			if !strings.Contains(err.Error(), "in progress") {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			failed++
-		}
+	r1, r2 := <-first, <-again
+	if r1.err != nil || r2.err != nil || r1.op == nil || r2.op == nil || r1.op.ID != r2.op.ID || r1.op.PreviewID != idA {
+		t.Fatalf("same previewID: %+v, %+v", r1, r2)
+	}
+	// Busy is final for its previewID, also once nothing is being prepared.
+	if _, err := c.RheaSupplyExecute(idB, RheaPW(tPW)); !errorHasCode(err, rheaBusyErr) {
+		t.Fatalf("busy previewID asked again: %v", err)
 	}
 	ops, err := r.rig.db.RheaOps()
-	if failed != 1 || err != nil || len(ops) != 1 || r.mock.submitted != 1 {
-		t.Fatalf("%d refused, %d ops, %d deposits", failed, len(ops), r.mock.submitted)
+	if err != nil || len(ops) != 1 || r.mock.submitted != 1 || len(entered) != 0 {
+		t.Fatalf("%d ops, %d deposits, %d more quotes", len(ops), r.mock.submitted, len(entered))
 	}
 }
 
@@ -1432,5 +1532,33 @@ func TestRheaSupplyDecimalsMismatch(t *testing.T) {
 	r.chain.viewErr[usdtToken+" ft_metadata"] = errors.New("endpoint down")
 	if _, err = r.rig.core.RheaSupplyPreview(tCtx, 0, usdtToken, 100_000); err == nil || !strings.Contains(err.Error(), "metadata") {
 		t.Fatalf("unreadable metadata: %v", err)
+	}
+}
+
+// poolRefusal reports whether err is the coded refusal for a pool that
+// isn't taking money, with reason.
+func poolRefusal(err error, reason string) bool {
+	d := RheaErrorDetailsOf(err)
+	return errorHasCode(err, RheaUnavailableCode) && d != nil && d.Reason == reason
+}
+
+// TestRheaSupplyExecutePoolClosed refuses an execute with the same coded
+// refusal as a preview when the pool closed after the preview, and sends
+// nothing.
+func TestRheaSupplyExecutePoolClosed(t *testing.T) {
+	r := newSupplyRig(t, false)
+	c := r.rig.core
+	pv, err := c.RheaSupplyPreview(tCtx, 0, usdtToken, 100_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := string(r.chain.views["contract.main.burrow.near get_config "+rheaCanonArgs(t, []byte(`{}`))])
+	r.chain.setView("contract.main.burrow.near", "get_config", `{}`, strings.Replace(cfg, `"Running"`, `"Maintenance"`, 1))
+	_, err = c.RheaSupplyExecute(pv.PreviewID, RheaPW(tPW))
+	if !poolRefusal(err, RheaPoolClosed) {
+		t.Fatalf("execute in maintenance: %v", err)
+	}
+	if len(r.ops(t)) != 0 || r.mock.submitted != 0 || r.wallet.sendCoin.val != 0 {
+		t.Fatalf("refused supply left %d ops, %d deposits", len(r.ops(t)), r.mock.submitted)
 	}
 }

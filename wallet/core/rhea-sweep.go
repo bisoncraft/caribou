@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,10 +65,97 @@ func (e *rheaEngine) readUnlockedNEAR(ctx context.Context, mca, B string) (*big.
 }
 
 // rheaFundNEAR is the refusal for an MCA whose own NEAR cannot pay what a
-// business attaches: it names the account to fund.
+// business attaches, with the NEAR missing and the account to send it to.
 func rheaFundNEAR(mca string, have, need *big.Int) error {
-	return fmt.Errorf("the lending account %s has %s NEAR unlocked and needs %s for this operation's deposits and fees; "+
-		"send NEAR to %s and try again", mca, formatYoctoNEAR(have), formatYoctoNEAR(need), mca)
+	missing := new(big.Int).Sub(need, have)
+	return withRheaDetails(newError(rheaFundNEARErr, "the lending account needs %s more NEAR for the fees", formatYoctoNEAR(missing)),
+		&RheaErrorDetails{NEARMissing: missing.String(), Account: mca})
+}
+
+// rheaNotAdmitted is the refusal for a withdrawal or sweep while the
+// admission gate is closed: busy while an earlier business may still be
+// admitted, and not admitted otherwise, with the gate's codes.
+func rheaNotAdmitted(adm *RheaAdmission) error {
+	codes := append([]string(nil), adm.Codes...)
+	if slices.Contains(codes, RheaAdmitPending) {
+		return withRheaDetails(newError(rheaBusyErr, "another transfer from the lending account is still under way"),
+			&RheaErrorDetails{Admission: codes})
+	}
+	return withRheaDetails(newError(rheaNotAdmittedErr, "taking money out isn't possible right now"), &RheaErrorDetails{Admission: codes})
+}
+
+// rheaUnavailable is the refusal for a withdrawal, sweep or supply that
+// isn't possible now for reason (RheaFeeAboveCap and the rest).
+func rheaUnavailable(reason, format string, args ...any) error {
+	return withRheaDetails(newError(rheaUnavailableErr, format, args...), &RheaErrorDetails{Reason: reason})
+}
+
+// rheaLeastAmount is the least amount of a withdrawal or sweep whose
+// relayer fee is worth feeInToken of the market token: the largest of 50
+// times the fee, one base unit and the swap service's minimum, swapMin
+// (nil when unknown), with the fee added where the amount includes it (a
+// withdrawal's amount leaving the lent balance). The fee is then no more
+// than 2% of what is moved. by is what set it (RheaLeastByFee,
+// RheaLeastBySwap), or empty for one base unit.
+func rheaLeastAmount(feeInToken *big.Int, feeIncluded bool, swapMin *big.Int) (least *big.Int, by string) {
+	least = new(big.Int).Mul(feeInToken, big.NewInt(50))
+	by = RheaLeastByFee
+	if least.Sign() < 1 {
+		least.SetInt64(1)
+		by = ""
+	}
+	if swapMin != nil && swapMin.Cmp(least) > 0 {
+		least.Set(swapMin)
+		by = RheaLeastBySwap
+	}
+	if feeIncluded {
+		least.Add(least, feeInToken)
+	}
+	return least, by
+}
+
+// rheaCheckLeast refuses amount below least. A least amount above most,
+// the most that can be taken out now, is refused for any amount with
+// reason (RheaLeastAboveBalance or RheaLeastAbovePool), since asking for
+// more can't help.
+func rheaCheckLeast(amount, least *big.Int, by string, most *big.Int, reason string) error {
+	if least.Cmp(most) > 0 {
+		return withRheaDetails(newError(rheaUnavailableErr, "only %s can be taken out now, less than the least amount of %s", most, least),
+			&RheaErrorDetails{Reason: reason, LeastAmount: least.String(), MaxAmount: most.String(), LeastBy: by})
+	}
+	if amount != nil && amount.Cmp(least) < 0 {
+		return withRheaDetails(newError(rheaAmountTooSmallErr, "the least amount is %s", least),
+			&RheaErrorDetails{LeastAmount: least.String(), LeastBy: by})
+	}
+	return nil
+}
+
+// rheaCheckPayout refuses a quote whose least delivery isn't above zero
+// and at most its expected delivery, or whose expected delivery a
+// JavaScript number can't hold. It is checked before anything asks for
+// NEAR or issues an approval.
+func rheaCheckPayout(atomsOut, minAtomsOut uint64) error {
+	if minAtomsOut == 0 || minAtomsOut > atomsOut {
+		return rheaUnavailable(RheaQuoteUnusable, "the swap quote's least delivery %d is not above zero and at most its expected delivery %d", minAtomsOut, atomsOut)
+	}
+	if atomsOut > maxSafeJSInt {
+		return rheaUnavailable(RheaQuoteUnusable, "the swap quote's delivery %d is too large", atomsOut)
+	}
+	return nil
+}
+
+// rheaSwapMinimum reads the swap service's minimum from a quote error, or
+// nil.
+func rheaSwapMinimum(err error) *big.Int {
+	s, ok := intents.QuoteMinimum(err)
+	if !ok {
+		return nil
+	}
+	min, ok := new(big.Int).SetString(s, 10)
+	if !ok || min.Sign() <= 0 {
+		return nil
+	}
+	return min
 }
 
 // formatYoctoNEAR formats a yoctoNEAR amount in NEAR, trimming trailing
@@ -85,9 +173,9 @@ type RheaSweepPreview struct {
 	Symbol   string `json:"symbol"`
 	Decimals uint8  `json:"decimals"`
 	// ToSupply is set for a sweep back into supply; otherwise DestAssetID
-	// is the wallet asset 1Click pays.
-	ToSupply    bool   `json:"toSupply"`
-	DestAssetID uint32 `json:"destAssetID,omitempty"`
+	// is the wallet asset 1Click pays, sent even when it is 0 (Bitcoin).
+	ToSupply    bool    `json:"toSupply"`
+	DestAssetID *uint32 `json:"destAssetID"`
 	// Balance is the MCA's plain balance of the token. Attributed is the
 	// part earlier operations recorded as left in the account; the rest is
 	// recovered balance of unknown origin.
@@ -100,15 +188,29 @@ type RheaSweepPreview struct {
 	// FeeCapSource names (RheaFeeCapFiatRate, or RheaFeeCapCatalog for the
 	// catalog's wNEAR price); FeeInToken the fee valued in the token for
 	// the 2 % cap; and NEARAvailable the MCA's unlocked NEAR.
-	Fee           string    `json:"fee"`
-	FeeCap        string    `json:"feeCap"`
-	FeeCapSource  string    `json:"feeCapSource"`
-	FeeInToken    string    `json:"feeInToken"`
-	NEARAvailable string    `json:"nearAvailable"`
-	AtomsOut      uint64    `json:"atomsOut,omitempty"`
-	MinAtomsOut   uint64    `json:"minAtomsOut,omitempty"`
-	TimeEstimate  int64     `json:"timeEstimate,omitempty"`
-	Block         RheaBlock `json:"block"`
+	Fee           string `json:"fee"`
+	FeeCap        string `json:"feeCap"`
+	FeeCapSource  string `json:"feeCapSource"`
+	FeeInToken    string `json:"feeInToken"`
+	NEARAvailable string `json:"nearAvailable"`
+	// FeeUSD is Fee at the NEAR price FeeCapSource names.
+	FeeUSD string `json:"feeUSD,omitempty"`
+	// AmountInUSD and AmountOutUSD are the quote's own dollar values of
+	// what goes into the swap and what comes out, and CaribouFee is
+	// Caribou's part of the swap in token base units, for a sweep to a
+	// wallet.
+	AmountInUSD  string      `json:"amountInUSD,omitempty"`
+	AmountOutUSD string      `json:"amountOutUSD,omitempty"`
+	CaribouFee   *RheaAppFee `json:"caribouFee,omitempty"`
+	AtomsOut     uint64      `json:"atomsOut,omitempty"`
+	MinAtomsOut  uint64      `json:"minAtomsOut,omitempty"`
+	TimeEstimate int64       `json:"timeEstimate,omitempty"`
+	Block        RheaBlock   `json:"block"`
+	// PreviewID is the approval execute takes (see rhea-approval.go): the
+	// Amount, at most Fee, and at least MinAtomsOut. RheaRecentOps are the
+	// operations under way or just ended.
+	PreviewID string `json:"previewID"`
+	RheaRecentOps
 }
 
 type rheaSweepPlan struct {
@@ -157,7 +259,7 @@ func supplyDelivering(ops []*RheaOp, mca, identity, am, tokenID string) error {
 		if op.MCA != mca && (op.MCA != "" || op.NoAccountProof != nil || overriddenCreationSettled(ops, op, mca, identity, am)) {
 			continue
 		}
-		return fmt.Errorf("supply %s of this token is still being delivered", op.ID)
+		return rheaUnavailable(RheaSupplyArriving, "supply %s of this token is still being delivered", op.ID)
 	}
 	return nil
 }
@@ -256,15 +358,22 @@ func (c *Core) planSweep(ctx context.Context, tokenID string, dest *uint32, amou
 	if p.nonce, _, err = eng.reader.Nonce(ctx, p.mca, B); err != nil {
 		return nil, err
 	}
-	adm := rheaAdmission(&rheaAdmissionInput{
-		discovery: disc.Status, mca: p.mca, account: acct, nonce: p.nonce,
-		blockTime: p.block.Timestamp, now: eng.now(), activeOps: active,
-	})
+	admIn, err := eng.admissionInput(disc.Status, p.mca, acct, p.nonce, p.block.Timestamp, active)
+	if err != nil {
+		return nil, err
+	}
+	adm := rheaAdmission(admIn)
 	if !adm.Open {
 		if adm.RecoveryUnresolved {
 			eng.poke()
 		}
-		return nil, fmt.Errorf("sweeps are not admitted now: %s", strings.Join(adm.Reasons, "; "))
+		eng.log.Infof("Sweep not admitted now: %s", strings.Join(adm.Reasons, "; "))
+		return nil, rheaNotAdmitted(adm)
+	}
+	if p.toSupply {
+		// A sweep into supply is a deposit from the account's own balance:
+		// the position is read first, as a withdrawal's is.
+		eng.takeReadings(ctx, acct, rheaBlock(p.block), p.nonce, tokenID)
 	}
 	all, err := eng.db.RheaOps()
 	if err != nil {
@@ -305,6 +414,9 @@ func (c *Core) planSweep(ctx context.Context, tokenID string, dest *uint32, amou
 		return nil, fmt.Errorf("the account holds no %s to sweep", p.market.Symbol)
 	}
 	if p.amount.Cmp(p.balance) > 0 {
+		if !dry {
+			return nil, newError(rheaPreviewAgainErr, "the account holds only %s; preview again", p.balance)
+		}
 		return nil, fmt.Errorf("the account holds only %s", p.balance)
 	}
 	if p.toSupply {
@@ -313,10 +425,16 @@ func (c *Core) planSweep(ctx context.Context, tokenID string, dest *uint32, amou
 			return nil, err
 		}
 		if !asset.Config.CanDeposit {
-			return nil, fmt.Errorf("the %s market is not accepting deposits", p.market.Symbol)
+			return nil, rheaUnavailable(RheaPoolClosed, "the %s market is not accepting deposits", p.market.Symbol)
+		}
+		if err := eng.depositsOpen(ctx, B); err != nil {
+			if errors.Is(err, errRheaDepositsClosed) {
+				return nil, rheaUnavailable(RheaPoolClosed, "%v", err)
+			}
+			return nil, err
 		}
 		if h := asset.SupplyHeadroom(); h != nil && rhea.ToInternal(p.amount, asset.Config.ExtraDecimals).Cmp(h) > 0 {
-			return nil, fmt.Errorf("the %s market's supply limit has no room for %s", p.market.Symbol, p.amount)
+			return nil, rheaUnavailable(RheaPoolFull, "the %s market's supply limit has no room for %s", p.market.Symbol, p.amount)
 		}
 		pos, _, err := eng.reader.AccountPositions(ctx, p.mca, B)
 		if err != nil {
@@ -354,11 +472,17 @@ func (c *Core) planSweep(ctx context.Context, tokenID string, dest *uint32, amou
 	if p.fee, err = rhea.RelayerFee(gasFee, yoctoPerNEARBig, storage); err != nil {
 		return nil, err
 	}
-	if p.nearAvail, err = eng.readUnlockedNEAR(ctx, p.mca, B); err != nil {
-		return nil, err
-	}
-	if need := new(big.Int).Add(p.fee, deposits); p.nearAvail.Cmp(need) < 0 {
-		return nil, rheaFundNEAR(p.mca, p.nearAvail, need)
+	// The account's NEAR is checked last in a preview, so that an amount
+	// that can't be moved is never answered with a request for NEAR, and
+	// before the binding quote in an execute.
+	checkNEAR := func() error {
+		if p.nearAvail, err = eng.readUnlockedNEAR(ctx, p.mca, B); err != nil {
+			return err
+		}
+		if need := new(big.Int).Add(p.fee, deposits); p.nearAvail.Cmp(need) < 0 {
+			return rheaFundNEAR(p.mca, p.nearAvail, need)
+		}
+		return nil
 	}
 
 	// The catalog is read when the cap needs its wNEAR price or a sweep out
@@ -389,7 +513,7 @@ func (c *Core) planSweep(ctx context.Context, tokenID string, dest *uint32, amou
 	}
 	p.feeCapSource, p.feeCapPrice = source, nearPrice
 	if p.fee.Cmp(p.feeCap) > 0 {
-		return nil, fmt.Errorf("the relayer fee of %s yoctoNEAR exceeds the 2 USD cap", p.fee)
+		return nil, rheaUnavailable(RheaFeeAboveCap, "the relayer fee of %s yoctoNEAR exceeds the 2 USD cap", p.fee)
 	}
 	if tokenID == eng.dep.WrappedNEAR {
 		p.feeInToken = new(big.Int).Set(p.fee)
@@ -399,11 +523,15 @@ func (c *Core) planSweep(ctx context.Context, tokenID string, dest *uint32, amou
 		}
 		p.feeInToken = ceilDivBig(new(big.Int).Mul(p.fee, p.nearValue), yoctoPerNEARBig)
 	}
-	if new(big.Int).Mul(p.feeInToken, big.NewInt(50)).Cmp(p.amount) > 0 {
-		return nil, fmt.Errorf("the relayer fee, worth %s, exceeds 2%% of %s", p.feeInToken, p.amount)
+	// The fee comes from the account's NEAR, not from the amount.
+	least, by := rheaLeastAmount(p.feeInToken, false, nil)
+	if err := rheaCheckLeast(p.amount, least, by, p.balance, RheaLeastAboveBalance); err != nil {
+		eng.log.Infof("Sweep of %s refused: %v (relayer fee worth %s)", p.amount, err, p.feeInToken)
+		return nil, err
 	}
 
 	var depositAddress string
+	nearChecked := false
 	if !p.toSupply {
 		cat, err := catalog()
 		if err != nil {
@@ -411,14 +539,14 @@ func (c *Core) planSweep(ctx context.Context, tokenID string, dest *uint32, amou
 		}
 		mtok := cat.ByAssetID(p.market.OneClickAssetID)
 		if mtok == nil {
-			return nil, fmt.Errorf("the %s market token is not in the swap catalog", p.market.Symbol)
+			return nil, rheaUnavailable(RheaNoRoute, "the %s market token is not in the swap catalog", p.market.Symbol)
 		}
 		var found bool
 		if p.wallet, found = c.wallet(p.destAssetID); !found {
 			return nil, newError(missingWalletErr, "no wallet found for %s", unbip(p.destAssetID))
 		}
 		if p.dest = resolveIntentsAsset(cat, p.destAssetID); p.dest == nil {
-			return nil, fmt.Errorf("%s is not supported for cross-chain swaps", unbip(p.destAssetID))
+			return nil, rheaUnavailable(RheaNoRoute, "%s is not supported for cross-chain swaps", unbip(p.destAssetID))
 		}
 		recipient, err := intentsWalletAddress(p.wallet, false)
 		if err != nil {
@@ -439,7 +567,19 @@ func (c *Core) planSweep(ctx context.Context, tokenID string, dest *uint32, amou
 			Deadline:          time.Now().Add(intentsDeadline(rheaNEARChainID)).UTC().Format("2006-01-02T15:04:05.000Z"),
 			NoAppFee:          true,
 		}
+		if !dry {
+			if err := checkNEAR(); err != nil {
+				return nil, err
+			}
+			nearChecked = true
+		}
 		if p.resp, err = ieng.client.Quote(ctx, p.req); err != nil {
+			if min := rheaSwapMinimum(err); min != nil {
+				least, by := rheaLeastAmount(p.feeInToken, false, min)
+				if err := rheaCheckLeast(p.amount, least, by, p.balance, RheaLeastAboveBalance); err != nil {
+					return nil, err
+				}
+			}
 			return nil, err
 		}
 		if err := verifyMarketAsset(cat, p.resp.Request.OriginAsset, p.market); err != nil {
@@ -460,11 +600,19 @@ func (c *Core) planSweep(ctx context.Context, tokenID string, dest *uint32, amou
 		if p.minAtomsOut, err = fromIntentsAmount(q.MinAmountOut, units, p.dest.Decimals); err != nil {
 			return nil, err
 		}
+		if err := rheaCheckPayout(p.atomsOut, p.minAtomsOut); err != nil {
+			return nil, err
+		}
 		if !dry {
 			if q.DepositAddress == "" || q.DepositMemo != "" {
 				return nil, errors.New("committed quote carries no usable deposit address")
 			}
 			depositAddress = q.DepositAddress
+		}
+	}
+	if !nearChecked {
+		if err := checkNEAR(); err != nil {
+			return nil, err
 		}
 	}
 	if dry {
@@ -502,7 +650,6 @@ func (c *Core) RheaSweepPreview(ctx context.Context, tokenID string, destAssetID
 		Symbol:        p.market.Symbol,
 		Decimals:      p.decimals,
 		ToSupply:      p.toSupply,
-		DestAssetID:   p.destAssetID,
 		Balance:       p.balance.String(),
 		Attributed:    p.attributed.String(),
 		Recovered:     new(big.Int).Sub(p.balance, p.attributed).String(),
@@ -512,19 +659,66 @@ func (c *Core) RheaSweepPreview(ctx context.Context, tokenID string, destAssetID
 		FeeCapSource:  p.feeCapSource,
 		FeeInToken:    p.feeInToken.String(),
 		NEARAvailable: p.nearAvail.String(),
+		FeeUSD:        rheaUSD(p.fee, 24, p.feeCapPrice),
 		Block:         rheaBlock(p.block),
 	}
-	if p.resp != nil {
-		pv.AtomsOut, pv.MinAtomsOut, pv.TimeEstimate = p.atomsOut, p.minAtomsOut, p.resp.Quote.TimeEstimate
+	if !p.toSupply {
+		dest := p.destAssetID
+		pv.DestAssetID = &dest
 	}
+	if p.resp != nil {
+		q := &p.resp.Quote
+		pv.AtomsOut, pv.MinAtomsOut, pv.TimeEstimate = p.atomsOut, p.minAtomsOut, q.TimeEstimate
+		pv.AmountInUSD, pv.AmountOutUSD = q.AmountInUsd, q.AmountOutUsd
+		pv.CaribouFee = caribouAppFee(p.resp.Request.AppFees, p.amount, q.AmountInUsd)
+	}
+	if p.atomsOut > maxSafeJSInt {
+		return nil, errors.New("amount too large")
+	}
+	var dest *uint32
+	if destAssetID != nil {
+		d := *destAssetID
+		dest = &d
+	}
+	direction := db.RheaToWallet
+	if p.toSupply {
+		direction = db.RheaIntoPool
+	}
+	id, recent, err := c.approve(p.eng, db.RheaOpSweep, direction, func(ap *rheaApproval) {
+		ap.sweep = &rheaSweepArgs{
+			tokenID:     tokenID,
+			destAssetID: dest,
+			amount:      p.amount.String(),
+			minAtomsOut: p.minAtomsOut,
+			maxFee:      p.fee.String(),
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	pv.PreviewID, pv.RheaRecentOps = id, *recent
 	return pv, nil
 }
 
-// RheaSweepExecute signs and submits a sweep, bound to the preview the
-// caller displayed: the fee may not exceed maxFee and, for a sweep to a
-// wallet, the committed quote must guarantee at least minAtomsOut. The app
-// password is always required.
-func (c *Core) RheaSweepExecute(pw []byte, tokenID string, destAssetID *uint32, amount string, minAtomsOut uint64, maxFee string) (*RheaOp, error) {
+// RheaSweepExecute executes the sweep the preview previewID approved (see
+// rhea-approval.go for the answers it gives). The app password is always
+// required.
+func (c *Core) RheaSweepExecute(previewID string, password RheaPassword) (*RheaOp, error) {
+	return c.rheaExecute(previewID, db.RheaOpSweep, password, func(_ *rheaEngine, ap *rheaApproval, pw []byte) (*RheaOp, error) {
+		return c.rheaSweepExecute(pw, ap, ap.sweep)
+	})
+}
+
+// rheaSweepExecute signs and submits a sweep of the approved amount, bound
+// to the preview: the fee may not exceed maxFee and, for a sweep to a
+// wallet, the committed quote must guarantee at least minAtomsOut. An
+// error means as for rheaWithdrawExecute, and a refusal for bounds the
+// fresh quote or fee moved past carries the code rheaPreviewAgainErr.
+func (c *Core) rheaSweepExecute(pw []byte, ap *rheaApproval, a *rheaSweepArgs) (*RheaOp, error) {
+	tokenID, destAssetID, amount, minAtomsOut, maxFee := a.tokenID, a.destAssetID, a.amount, a.minAtomsOut, a.maxFee
+	if amount == "" {
+		return nil, errors.New("no amount to sweep")
+	}
 	feeBound, err := parseTokenAmount(maxFee)
 	if err != nil {
 		return nil, errors.New("no previewed fee supplied")
@@ -547,11 +741,11 @@ func (c *Core) RheaSweepExecute(pw []byte, tokenID string, destAssetID *uint32, 
 		return nil, err
 	}
 	if p.fee.Cmp(feeBound) > 0 {
-		return nil, fmt.Errorf("the relayer fee rose to %s since the preview; preview again", p.fee)
+		return nil, newError(rheaPreviewAgainErr, "the relayer fee rose to %s since the preview; preview again", p.fee)
 	}
 	if !p.toSupply && p.minAtomsOut < minAtomsOut {
 		units := &p.wallet.Info().UnitInfo
-		return nil, fmt.Errorf("the rate moved: the committed quote guarantees only %s, below the previewed minimum of %s; preview again",
+		return nil, newError(rheaPreviewAgainErr, "the rate moved: the committed quote guarantees only %s, below the previewed minimum of %s; preview again",
 			units.FormatAtoms(p.minAtomsOut), units.FormatAtoms(minAtomsOut))
 	}
 	eng := p.eng
@@ -572,6 +766,7 @@ func (c *Core) RheaSweepExecute(pw []byte, tokenID string, destAssetID *uint32, 
 	}
 	op := &RheaOp{
 		ID:                opID,
+		PreviewID:         ap.id,
 		Kind:              db.RheaOpSweep,
 		State:             db.RheaStateSigned,
 		AccountManager:    eng.dep.AccountManager,
@@ -581,6 +776,7 @@ func (c *Core) RheaSweepExecute(pw []byte, tokenID string, destAssetID *uint32, 
 		TokenID:           tokenID,
 		Amount:            p.amount.String(),
 		Fee:               p.fee.String(),
+		TokenDecimals:     &p.decimals,
 		GasToken:          rhea.GasTokenNEAR,
 		Relayer: &db.RheaRelayerLeg{
 			SignedRequest: reqJSON,
@@ -600,6 +796,7 @@ func (c *Core) RheaSweepExecute(pw []byte, tokenID string, destAssetID *uint32, 
 			legDeadline = time.Now().Add(intentsDeadline(rheaNEARChainID))
 		}
 		op.WalletAssetID = p.destAssetID
+		op.ServiceDecimals = decimalsOf(p.dest.Decimals)
 		op.Leg = &db.RheaLeg{
 			DepositAddress: q.DepositAddress,
 			OriginAsset:    p.req.OriginAsset,
@@ -616,6 +813,10 @@ func (c *Core) RheaSweepExecute(pw []byte, tokenID string, destAssetID *uint32, 
 		op.USDOut = parseUSD(q.AmountOutUsd)
 	}
 	eng.opMtx.Lock()
+	if err := eng.claimApproval(ap); err != nil {
+		eng.opMtx.Unlock()
+		return nil, err
+	}
 	if err := eng.checkPendingBusiness(p.mca, p.nonce); err != nil {
 		eng.opMtx.Unlock()
 		return nil, err
@@ -631,7 +832,7 @@ func (c *Core) RheaSweepExecute(pw []byte, tokenID string, destAssetID *uint32, 
 	// Claimed before the SIGNED operation is visible to the poller; see
 	// RheaWithdrawExecute.
 	eng.claimSubmit(op.ID, true)
-	if err := eng.db.StoreRheaOp(op); err != nil {
+	if err := eng.storeNewOp(op); err != nil {
 		eng.opMtx.Unlock()
 		eng.abandonSubmit(op.ID)
 		return nil, fmt.Errorf("error persisting lending operation: %w", err)
@@ -839,16 +1040,22 @@ func (e *rheaEngine) attributeSweepExec(ctx context.Context, op *RheaOp, x *rhea
 	if err != nil {
 		return fmt.Errorf("sweep %s exec %s: %w", op.ID, x.txHash, err)
 	}
+	// A sweep into supply deposits into the pool in its exec; a sweep out
+	// has no pool flows. The flows are known once the outcome is settled.
+	flows, err := e.poolFlows(ctx, x.tree, sub, op.TokenID, op.MCA)
+	if err != nil {
+		return fmt.Errorf("sweep %s exec %s: %w", op.ID, x.txHash, err)
+	}
 	var ledgerErr error
 	updated, err := e.updateOp(op.ID, func(o *RheaOp) bool {
 		if !sweepResolving(o) {
 			return false
 		}
 		if state == db.RheaStateExecuted && o.State == state && o.Relayer.TxHash == x.txHash && o.Notes == noteText && o.EvidenceFinal &&
-			o.ExecMovement != nil && *o.ExecMovement == *movement && ledgerHas(o, ledger) {
+			o.ExecMovement != nil && *o.ExecMovement == *movement && ledgerHas(o, ledger) && poolFlowsHave(o, flows) {
 			return false
 		}
-		if _, err := e.storeLedger(o, ledger); err != nil {
+		if err := e.storePhase(o, ledger, flows, state != db.RheaStateExecuted); err != nil {
 			ledgerErr = err
 			return false
 		}

@@ -1,7 +1,9 @@
+import { cashHolding, leftoverOnly } from '@caribou/shared/cash'
 import { tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import Doc from '@caribou/shared/doc'
-import { TickerAsset } from '@caribou/shared/assets'
+import { TickerAsset, coinTotalNote } from '@caribou/shared/assets'
+import { unpricedValue } from '@caribou/shared/totals'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import Spinner from './Spinner'
 
@@ -37,8 +39,18 @@ export default function AssetRow ({ asset, fiatRate, portfolioPct }: AssetRowPro
   // BALANCE shows the total the VALUE column prices, so the two agree; the
   // part that is not spendable (a network reserve, funds still confirming) is
   // broken out beneath it rather than silently subtracted.
-  const usdValue = asset.total * fiatRate
-  const totalFmt = Doc.formatConventionalValue(asset.total, asset.precision)
+  // While the lending value is withheld or can't be read, the row shows the
+  // last complete total with a note, or the note alone; the parts below stay.
+  const shown = asset.shownTotal
+  const note = coinTotalNote(asset)
+  const totalFmt = shown === null ? '—' : Doc.formatConventionalValue(shown, asset.precision)
+  // Lent money shows where locked money does: in the balance, broken out
+  // beneath it.
+  // A leftover after everything was taken out (leftoverOnly) isn't said to
+  // be earning; the total still counts it. The holding is asked only of a
+  // row with money lent.
+  const lent = asset.lent !== null && asset.lent > 0 && leftoverOnly(cashHolding()) ? null : asset.lent
+  const earningFmt = lent !== null && lent > 0 ? Doc.formatConventionalValue(lent, asset.precision) : ''
   const lockedFmt = asset.locked > 0 ? Doc.formatConventionalValue(asset.locked, asset.precision) : ''
   const immatureFmt = asset.immature > 0 ? Doc.formatConventionalValue(asset.immature, asset.precision) : ''
   const pctDisplay = portfolioPct !== null ? `${portfolioPct.toFixed(1)}%` : '—'
@@ -61,10 +73,16 @@ export default function AssetRow ({ asset, fiatRate, portfolioPct }: AssetRowPro
         </div>
       </td>
       <td className="asset-row-num">
-        {fiatRate > 0 ? Doc.formatUSD(usdValue) : '—'}
+        {shown === null
+          ? <span className="grey fs13">{note}</span>
+          : fiatRate > 0 ? Doc.formatUSD(shown * fiatRate) : unpricedValue()}
+        {shown !== null && note && <div className="grey fs11">{note}</div>}
       </td>
       <td className="asset-row-num">
         <span className="mono">{totalFmt}</span>
+        {earningFmt && (
+          <div className="accent-green fs11 mono">{tvar('{{ amount }} earning', { amount: earningFmt })}</div>
+        )}
         {lockedFmt && (
           <div className="grey fs11 mono">{tvar('{{ amount }} locked', { amount: lockedFmt })}</div>
         )}

@@ -5,7 +5,9 @@ package intents
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
 )
 
 // Swap type values for QuoteRequest.SwapType.
@@ -248,4 +250,27 @@ type apiError struct {
 
 func (e *apiError) Error() string {
 	return fmt.Sprintf("1Click API error %d (%s): %s", e.StatusCode, e.ErrorName, e.Message)
+}
+
+// minimumRefusal matches the service's refusal of a quote amount below its
+// minimum, "Amount is too low for bridge, try at least 1264000", and
+// captures the minimum in the origin asset's service units. Only a plain
+// whole number counts: after it may come only the end, white space, or a
+// full stop, comma or bracket that isn't followed by a digit or letter.
+// "1,264,000", "1.25", "1e6" and "1_000" are not matched.
+var minimumRefusal = regexp.MustCompile(`(?i)amount is too low\b.*?\btry at least (\d+)(?:$|\s|[.,)\]](?:$|[^\p{L}\p{N}]))`)
+
+// QuoteMinimum reports whether err is the service's refusal of a quote amount
+// below its minimum, and the minimum it names in the origin asset's service
+// units.
+func QuoteMinimum(err error) (string, bool) {
+	var ae *apiError
+	if !errors.As(err, &ae) {
+		return "", false
+	}
+	m := minimumRefusal.FindStringSubmatch(ae.Message)
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
 }

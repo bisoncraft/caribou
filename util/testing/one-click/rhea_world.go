@@ -75,6 +75,14 @@ type RheaFaults struct {
 	// forwards of a creation delivery, so the tokens return to the
 	// account manager.
 	RejectForwards int `json:"rejectForwards"`
+	// NumericBorrowRate: get_asset gives borrow_apr as a JSON number,
+	// not a string, as a changed contract might.
+	NumericBorrowRate bool `json:"numericBorrowRate"`
+	// ListAllRequests: the relayer history lists every request submitted
+	// while it is set. Without it, the history lists only the requests
+	// submitted with page_display_data, as RHEA's site submits them, and
+	// omits Caribou's, as the mainnet relayer does.
+	ListAllRequests bool `json:"listAllRequests"`
 }
 
 // Fixed parameters of the simulated deployment.
@@ -107,11 +115,14 @@ type rheaMarket struct {
 	extraDecimals int
 }
 
-// rheaAsset is Burrow's state for one token, in internal units.
+// rheaAsset is Burrow's state for one token, in internal units. supplied
+// is the pool's supplied balance and suppliedShares its shares; interest
+// (Accrue) raises the balance alone, so each share is worth more.
 type rheaAsset struct {
-	supplied, borrowed, reserved *big.Int
-	canDeposit, canWithdraw      bool
-	suppliedLimit                *big.Int
+	supplied, suppliedShares *big.Int
+	borrowed, reserved       *big.Int
+	canDeposit, canWithdraw  bool
+	suppliedLimit            *big.Int
 }
 
 // rheaState is the RHEA world's state at one point in the chain.
@@ -124,22 +135,32 @@ type rheaState struct {
 	nonces    map[string]uint64
 	nextMCA   int
 	assets    map[string]*rheaAsset
-	supplied  map[string]map[string]*big.Int // account → token → internal
+	supplied  map[string]map[string]*big.Int // account → token → supplied shares
 	burrowReg map[string]bool
+	// collateral is each account's collateral (internal units, one share
+	// per unit) in its REGULAR position, set through SetCollateral; the
+	// mock simulates no borrowing.
+	collateral map[string]map[string]*big.Int // account → token → internal
+	// contractMode is Burrow's get_config contract_mode, "Running" unless
+	// set through POST /test/rhea/mode.
+	contractMode string
 }
 
 func newRheaState() *rheaState {
 	return &rheaState{
-		ft:        make(map[string]map[string]*big.Int),
-		ftReg:     make(map[string]map[string]bool),
-		nearBal:   make(map[string]*big.Int),
-		mcaByID:   make(map[string]string),
-		wallets:   make(map[string][]string),
-		nonces:    make(map[string]uint64),
-		nextMCA:   1,
-		assets:    make(map[string]*rheaAsset),
-		supplied:  make(map[string]map[string]*big.Int),
-		burrowReg: make(map[string]bool),
+		ft:      make(map[string]map[string]*big.Int),
+		ftReg:   make(map[string]map[string]bool),
+		nearBal: make(map[string]*big.Int),
+		mcaByID: make(map[string]string),
+		wallets: make(map[string][]string),
+		nonces:  make(map[string]uint64),
+		nextMCA: 1,
+		assets:  make(map[string]*rheaAsset),
+
+		contractMode: rhea.ContractRunning,
+		supplied:     make(map[string]map[string]*big.Int),
+		burrowReg:    make(map[string]bool),
+		collateral:   make(map[string]map[string]*big.Int),
 	}
 }
 
@@ -179,9 +200,11 @@ func (s *rheaState) clone() *rheaState {
 		c.nonces[k] = v
 	}
 	c.nextMCA = s.nextMCA
+	c.contractMode = s.contractMode
 	for tok, a := range s.assets {
 		ca := *a
 		ca.supplied, ca.borrowed, ca.reserved = cloneBig(a.supplied), cloneBig(a.borrowed), cloneBig(a.reserved)
+		ca.suppliedShares = cloneBig(a.suppliedShares)
 		ca.suppliedLimit = cloneBig(a.suppliedLimit)
 		c.assets[tok] = &ca
 	}
@@ -191,6 +214,13 @@ func (s *rheaState) clone() *rheaState {
 			cm[t] = cloneBig(v)
 		}
 		c.supplied[acct] = cm
+	}
+	for acct, m := range s.collateral {
+		cm := make(map[string]*big.Int, len(m))
+		for t, v := range m {
+			cm[t] = cloneBig(v)
+		}
+		c.collateral[acct] = cm
 	}
 	for k, v := range s.burrowReg {
 		c.burrowReg[k] = v
@@ -237,13 +267,33 @@ func (s *rheaState) register(token, account string) {
 	m[account] = true
 }
 
-func (s *rheaState) suppliedOf(account, token string) *big.Int {
+// sharesOf is an account's supplied shares of token.
+func (s *rheaState) sharesOf(account, token string) *big.Int {
 	if v := s.supplied[account][token]; v != nil {
 		return new(big.Int).Set(v)
 	}
 	return new(big.Int)
 }
 
+// suppliedOf is an account's supplied balance of token (internal units):
+// its shares at the pool's share price, rounded down, as Burrow rounds.
+func (s *rheaState) suppliedOf(account, token string) *big.Int {
+	return s.sharesToBalance(token, s.sharesOf(account, token))
+}
+
+func (s *rheaState) sharesToBalance(token string, shares *big.Int) *big.Int {
+	a := s.assets[token]
+	if a == nil || a.suppliedShares.Sign() == 0 {
+		return new(big.Int).Set(shares)
+	}
+	v := new(big.Int).Mul(shares, a.supplied)
+	return v.Quo(v, a.suppliedShares)
+}
+
+// addSupplied adds delta (internal units; negative for a withdrawal) to an
+// account's supplied balance of token. A deposit receives the shares its
+// amount buys, rounded down; a withdrawal gives up the shares its amount
+// costs, rounded up and at most the account's own.
 func (s *rheaState) addSupplied(account, token string, delta *big.Int) {
 	m := s.supplied[account]
 	if m == nil {
@@ -253,10 +303,38 @@ func (s *rheaState) addSupplied(account, token string, delta *big.Int) {
 	if m[token] == nil {
 		m[token] = new(big.Int)
 	}
-	m[token].Add(m[token], delta)
-	if a := s.assets[token]; a != nil {
-		a.supplied.Add(a.supplied, delta)
+	a := s.assets[token]
+	shares := new(big.Int).Set(delta)
+	if a != nil && a.suppliedShares.Sign() > 0 && a.supplied.Sign() > 0 {
+		abs := new(big.Int).Abs(delta)
+		shares.Mul(abs, a.suppliedShares)
+		if delta.Sign() < 0 {
+			shares.Add(shares, new(big.Int).Sub(a.supplied, big.NewInt(1)))
+		}
+		shares.Quo(shares, a.supplied)
+		if delta.Sign() < 0 {
+			if shares.Cmp(m[token]) > 0 {
+				shares.Set(m[token])
+			}
+			shares.Neg(shares)
+		}
 	}
+	m[token].Add(m[token], shares)
+	if a != nil {
+		a.supplied.Add(a.supplied, delta)
+		a.suppliedShares.Add(a.suppliedShares, shares)
+	}
+}
+
+// accrue adds interest to token's pool: the supplied balance grows and the
+// shares do not.
+func (s *rheaState) accrue(token string, internal *big.Int) error {
+	a := s.assets[token]
+	if a == nil {
+		return fmt.Errorf("unknown market %s", token)
+	}
+	a.supplied.Add(a.supplied, internal)
+	return nil
 }
 
 // unlockedNEAR is an MCA's NEAR balance less its storage staking.
@@ -333,6 +411,9 @@ type rheaHistory struct {
 	id                       int64
 	mca, wallet, txHash      string
 	batchID, status, created string
+	// listed is whether the history lists the record (see
+	// RheaFaults.ListAllRequests).
+	listed bool
 }
 
 // rheaWorld is the simulated deployment and chain.
@@ -348,9 +429,12 @@ type rheaWorld struct {
 	st  *rheaState
 	// intents maps a payout transaction to the intent hash its ft_withdraw
 	// event carries, which the swap's status lists in intentHashes.
-	intents   map[string]string
-	blocks    []*rheaBlock
-	byHash    map[string]*rheaBlock
+	intents map[string]string
+	blocks  []*rheaBlock
+	byHash  map[string]*rheaBlock
+	// genesis is the first block, kept after pruning: the pool history
+	// before it is derived from its state (rhea_history.go).
+	genesis   *rheaBlock
 	warp      time.Duration
 	queue     []*rheaReceipt
 	pendingTx []*rheaTx
@@ -393,14 +477,18 @@ func newRheaWorld(cfg *RheaConfig, logger *log.Logger) *rheaWorld {
 		// Ample liquidity: ten million tokens supplied by others.
 		liquidity := new(big.Int).Mul(big.NewInt(10_000_000), tenPow(mk.decimals+mk.extraDecimals))
 		w.st.assets[m.TokenID] = &rheaAsset{
-			supplied: liquidity, borrowed: new(big.Int), reserved: new(big.Int),
+			supplied: liquidity, suppliedShares: new(big.Int).Set(liquidity),
+			borrowed: new(big.Int), reserved: new(big.Int),
 			canDeposit: true, canWithdraw: true,
 			suppliedLimit: new(big.Int).Mul(liquidity, big.NewInt(100)),
 		}
 	}
-	genesis := &rheaBlock{height: 1, hash: randomHash(), ts: time.Now(), state: w.st.clone()}
+	// Heights below genesis are the past the history service and archival
+	// reads describe.
+	genesis := &rheaBlock{height: rheaGenesisHeight, hash: randomHash(), ts: time.Now(), state: w.st.clone()}
 	w.blocks = []*rheaBlock{genesis}
 	w.byHash[genesis.hash] = genesis
+	w.genesis = genesis
 	return w
 }
 
@@ -747,8 +835,8 @@ func (w *rheaWorld) debugState() map[string]any {
 	accounts := make([]any, 0, len(mcas))
 	for _, m := range mcas {
 		supplied := map[string]string{}
-		for t, v := range st.supplied[m] {
-			supplied[t] = v.String()
+		for t := range st.supplied[m] {
+			supplied[t] = st.suppliedOf(m, t).String()
 		}
 		plain := map[string]string{}
 		for t := range w.markets {

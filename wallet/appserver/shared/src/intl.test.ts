@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import t, { installLocale, loadLocale, resetLocale, tplural, tvar } from './intl'
+import t, { installLocale, linkParts, loadLocale, resetLocale, tplural, tvar } from './intl'
 import type * as IntlModule from './intl'
 import { loadTestLocale } from './testUtils'
 
@@ -198,5 +198,24 @@ describe('tplural', () => {
     expect(tplural('pear', 2, { n: '2' })).toBe('2 pears')
     expect(logSpy).not.toHaveBeenCalled()
     window.recordMissingTranslations(false)
+  })
+})
+
+describe('linkParts', () => {
+  // A sentence keeps its links inline, so it is translated whole.
+  it('splits a sentence into its text and its marked links', () => {
+    expect(linkParts('I have read <terms>the terms</terms> and <privacy>the policy</privacy>, and agree')).toEqual([
+      { text: 'I have read ' }, { text: 'the terms', tag: 'terms' }, { text: ' and ' }, { text: 'the policy', tag: 'privacy' }, { text: ', and agree' }
+    ])
+  })
+
+  it('splits a translation, links and all', () => {
+    installLocale({ read_terms_first: "Lisez d'abord les <terms>conditions</terms>" })
+    expect(linkParts(t('read_terms_first'))).toEqual([{ text: "Lisez d'abord les " }, { text: 'conditions', tag: 'terms' }])
+  })
+
+  it('leaves a sentence without marks whole, and an unclosed mark as text', () => {
+    expect(linkParts('No links here')).toEqual([{ text: 'No links here' }])
+    expect(linkParts('Half <terms>open')).toEqual([{ text: 'Half <terms>open' }])
   })
 })

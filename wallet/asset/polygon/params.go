@@ -96,7 +96,7 @@ var (
 		EVMFactor: new(int64),
 		Token: &util.Token{
 			NetworkID:  PolygonBipID,
-			Name:       "Tether",
+			Name:       "USDT",
 			AssetClass: util.AssetClassCash,
 			UnitInfo: util.UnitInfo{
 				AtomicUnit: "microUSD",

@@ -277,7 +277,7 @@ func (e *rheaEngine) overrideOp(ctx context.Context, id, acknowledge string) (*R
 			op.State, o.ServiceStatus, o.NoAccountBlockHeight)
 	}
 	op.Override = o
-	if err := e.db.StoreRheaOp(op); err != nil {
+	if err := e.storeOp(op); err != nil {
 		op.Override = nil
 		return nil, fmt.Errorf("error storing the override: %w", err)
 	}

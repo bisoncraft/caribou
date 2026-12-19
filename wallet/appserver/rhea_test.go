@@ -8,10 +8,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/bisoncraft/caribou/util/encode"
+	"github.com/bisoncraft/caribou/util/encrypt"
 	"github.com/bisoncraft/caribou/wallet/core"
 )
 
@@ -19,6 +21,8 @@ func TestAPIRhea(t *testing.T) {
 	s, c, shutdown := newTServer(t, false)
 	defer shutdown()
 	c.rheaMarkets = &core.RheaMarketsView{Markets: []*core.RheaMarket{{Symbol: "USDC"}}}
+	rate := 0.0887
+	c.rheaRates = &core.RheaRates{Markets: []*core.RheaMarketRates{{Symbol: "USDC", Last30Days: &core.RheaRateWindow{Rate: &rate, Checked: true}}}}
 	c.rheaAccount = &core.RheaAccountView{Discovery: core.RheaFound, MCA: "rhea000001.multica.near",
 		Admission: &core.RheaAdmission{Reasons: []string{"window"}}}
 	c.rheaOps = []*core.RheaOp{{ID: "op1", Kind: "withdraw"}}
@@ -39,11 +43,20 @@ func TestAPIRhea(t *testing.T) {
 	if string(resp["ok"]) != "true" || json.Unmarshal(resp["markets"], &markets) != nil || markets.Markets[0].Symbol != "USDC" {
 		t.Fatalf("markets response %v", resp)
 	}
+	resp = get(s.apiRheaRates, "/api/rhea/rates")
+	var rates core.RheaRates
+	if string(resp["ok"]) != "true" || json.Unmarshal(resp["rates"], &rates) != nil || *rates.Markets[0].Last30Days.Rate != 0.0887 || !rates.Markets[0].Last30Days.Checked {
+		t.Fatalf("rates response %v", resp)
+	}
 	resp = get(s.apiRheaAccount, "/api/rhea/account")
 	var account core.RheaAccountView
 	if string(resp["ok"]) != "true" || json.Unmarshal(resp["account"], &account) != nil ||
 		account.MCA != "rhea000001.multica.near" || account.Admission.Open || len(account.Admission.Reasons) != 1 {
 		t.Fatalf("account response %v", resp)
+	}
+	resp = get(s.apiRheaPortfolio, "/api/rhea/portfolio")
+	if string(resp["ok"]) != "true" || resp["portfolio"] == nil {
+		t.Fatalf("portfolio response %v", resp)
 	}
 	resp = get(s.apiRheaOps, "/api/rhea/ops")
 	var ops []*core.RheaOp
@@ -53,9 +66,11 @@ func TestAPIRhea(t *testing.T) {
 
 	c.rheaErr = errors.New("RHEA lending is not available")
 	for path, h := range map[string]http.HandlerFunc{
-		"/api/rhea/markets": s.apiRheaMarkets,
-		"/api/rhea/account": s.apiRheaAccount,
-		"/api/rhea/ops":     s.apiRheaOps,
+		"/api/rhea/markets":   s.apiRheaMarkets,
+		"/api/rhea/rates":     s.apiRheaRates,
+		"/api/rhea/account":   s.apiRheaAccount,
+		"/api/rhea/ops":       s.apiRheaOps,
+		"/api/rhea/portfolio": s.apiRheaPortfolio,
 	} {
 		if resp := get(h, path); string(resp["ok"]) == "true" {
 			t.Fatalf("%s: error reported as ok: %v", path, resp)
@@ -63,153 +78,197 @@ func TestAPIRhea(t *testing.T) {
 	}
 }
 
-func TestAPIRheaSupply(t *testing.T) {
+// rheaPost posts body to h and returns the decoded response.
+func rheaPost(t *testing.T, h http.HandlerFunc, body any) map[string]json.RawMessage {
+	t.Helper()
+	b, _ := json.Marshal(body)
+	rec := httptest.NewRecorder()
+	h(rec, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(b)))
+	var resp map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("bad response %q: %v", rec.Body.String(), err)
+	}
+	return resp
+}
+
+func TestAPIRheaPreviews(t *testing.T) {
 	s, c, shutdown := newTServer(t, false)
 	defer shutdown()
-	post := func(h http.HandlerFunc, body any) bool {
+	ok := func(h http.HandlerFunc, body any) bool {
 		t.Helper()
-		b, _ := json.Marshal(body)
-		rec := httptest.NewRecorder()
-		h(rec, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(b)))
-		var resp standardResponse
-		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("bad response %q: %v", rec.Body.String(), err)
-		}
-		return resp.OK
+		return string(rheaPost(t, h, body)["ok"]) == "true"
 	}
 	src := uint32(0)
-
-	if post(s.apiRheaSupplyPreview, map[string]any{"tokenID": "usdt.tether-token.near", "value": 1}) {
-		t.Fatalf("preview without a source asset accepted")
+	if ok(s.apiRheaSupplyPreview, map[string]any{"tokenID": "usdt.tether-token.near", "value": 1}) {
+		t.Fatalf("supply preview without a source asset accepted")
 	}
-	if !post(s.apiRheaSupplyPreview, map[string]any{"sourceAssetID": src, "tokenID": "usdt.tether-token.near", "value": 1}) || c.rheaPreviewCalls != 1 {
-		t.Fatalf("preview not served")
-	}
-
-	type execBody struct {
-		SourceAssetID  *uint32          `json:"sourceAssetID"`
-		TokenID        string           `json:"tokenID"`
-		Value          uint64           `json:"value"`
-		MinDelivered   string           `json:"minDelivered"`
-		Creating       bool             `json:"creating"`
-		MaxCreationFee string           `json:"maxCreationFee"`
-		Pass           encode.PassBytes `json:"pass"`
-	}
-	body := &execBody{SourceAssetID: &src, TokenID: "usdt.tether-token.near", Value: 1}
-	if post(s.apiRheaSupplyExecute, body) {
-		t.Fatalf("execute without a previewed minimum accepted")
-	}
-	body.MinDelivered, body.Creating = "1", true
-	if post(s.apiRheaSupplyExecute, body) {
-		t.Fatalf("creation without a previewed fee accepted")
-	}
-	body.MaxCreationFee = "600000"
-
-	// With sends requiring the password, none supplied is refused before
-	// Core is called.
-	c.sendRequiresPW = true
-	if post(s.apiRheaSupplyExecute, body) || c.rheaExecuteCalls != 0 {
-		t.Fatalf("execute without a required password")
-	}
-	body.Pass = encode.PassBytes("apppass")
-	if !post(s.apiRheaSupplyExecute, body) || c.rheaExecuteCalls != 1 || c.rheaExecutePass != "apppass" {
-		t.Fatalf("execute with a password: calls %d, pass %q", c.rheaExecuteCalls, c.rheaExecutePass)
-	}
-	c.verifyPasswordErr = errors.New("wrong password")
-	if post(s.apiRheaSupplyExecute, body) || c.rheaExecuteCalls != 1 {
-		t.Fatalf("execute with a wrong password")
-	}
-}
-
-func TestAPIRheaWithdraw(t *testing.T) {
-	s, c, shutdown := newTServer(t, false)
-	defer shutdown()
-	post := func(h http.HandlerFunc, body any) bool {
-		t.Helper()
-		b, _ := json.Marshal(body)
-		rec := httptest.NewRecorder()
-		h(rec, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(b)))
-		var resp standardResponse
-		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("bad response %q: %v", rec.Body.String(), err)
-		}
-		return resp.OK
+	if !ok(s.apiRheaSupplyPreview, map[string]any{"sourceAssetID": src, "tokenID": "usdt.tether-token.near", "value": 1}) || c.rheaPreviewCalls != 1 {
+		t.Fatalf("supply preview not served")
 	}
 	dest := uint32(0)
-	if post(s.apiRheaWithdrawPreview, map[string]any{"tokenID": "usdt.tether-token.near"}) {
-		t.Fatalf("preview without a destination accepted")
+	if ok(s.apiRheaWithdrawPreview, map[string]any{"tokenID": "usdt.tether-token.near"}) {
+		t.Fatalf("withdraw preview without a destination accepted")
 	}
-	if !post(s.apiRheaWithdrawPreview, map[string]any{"tokenID": "usdt.tether-token.near", "destAssetID": dest}) || c.rheaPreviewCalls != 1 {
-		t.Fatalf("preview not served")
+	if !ok(s.apiRheaWithdrawPreview, map[string]any{"tokenID": "usdt.tether-token.near", "destAssetID": dest}) || c.rheaPreviewCalls != 2 {
+		t.Fatalf("withdraw preview not served")
 	}
-	type execBody struct {
-		TokenID     string           `json:"tokenID"`
-		DestAssetID *uint32          `json:"destAssetID"`
-		Amount      string           `json:"amount"`
-		MinAtomsOut uint64           `json:"minAtomsOut"`
-		MaxFee      string           `json:"maxFee"`
-		Pass        encode.PassBytes `json:"pass"`
+	if !ok(s.apiRheaWithdrawPreview, map[string]any{"tokenID": "usdt.tether-token.near", "destAssetID": dest, "includesFee": true}) ||
+		c.rheaPreviewCalls != 3 || c.rheaGrossCalls != 1 {
+		t.Fatalf("fee-inclusive preview: calls %d, gross calls %d", c.rheaPreviewCalls, c.rheaGrossCalls)
 	}
-	body := &execBody{TokenID: "usdt.tether-token.near", DestAssetID: &dest, Amount: "1000000"}
-	if post(s.apiRheaWithdrawExecute, body) {
-		t.Fatalf("execute without previewed bounds accepted")
+	if ok(s.apiRheaWithdrawResult, map[string]any{}) {
+		t.Fatalf("result without an operation ID accepted")
 	}
-	body.MinAtomsOut, body.MaxFee = 1, "4750"
-	c.sendRequiresPW = true
-	if post(s.apiRheaWithdrawExecute, body) || c.rheaExecuteCalls != 0 {
-		t.Fatalf("execute without a required password")
+	if !ok(s.apiRheaWithdrawResult, map[string]any{"id": "wd"}) {
+		t.Fatalf("result not served")
 	}
-	body.Pass = encode.PassBytes("apppass")
-	if !post(s.apiRheaWithdrawExecute, body) || c.rheaExecuteCalls != 1 || c.rheaExecutePass != "apppass" {
-		t.Fatalf("execute with a password: calls %d, pass %q", c.rheaExecuteCalls, c.rheaExecutePass)
-	}
-}
-
-func TestAPIRheaSweep(t *testing.T) {
-	s, c, shutdown := newTServer(t, false)
-	defer shutdown()
-	post := func(h http.HandlerFunc, body any) bool {
-		t.Helper()
-		b, _ := json.Marshal(body)
-		rec := httptest.NewRecorder()
-		h(rec, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(b)))
-		var resp standardResponse
-		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("bad response %q: %v", rec.Body.String(), err)
-		}
-		return resp.OK
-	}
-	if post(s.apiRheaSweepPreview, map[string]any{}) {
-		t.Fatalf("preview without a market accepted")
+	if ok(s.apiRheaSweepPreview, map[string]any{}) {
+		t.Fatalf("sweep preview without a market accepted")
 	}
 	// No destination is a sweep back into supply.
-	if !post(s.apiRheaSweepPreview, map[string]any{"tokenID": "usdt.tether-token.near"}) || c.rheaPreviewCalls != 1 {
-		t.Fatalf("preview not served")
+	if !ok(s.apiRheaSweepPreview, map[string]any{"tokenID": "usdt.tether-token.near"}) || c.rheaPreviewCalls != 4 {
+		t.Fatalf("sweep preview not served")
 	}
-	type execBody struct {
-		TokenID     string           `json:"tokenID"`
-		DestAssetID *uint32          `json:"destAssetID"`
-		MinAtomsOut uint64           `json:"minAtomsOut"`
-		MaxFee      string           `json:"maxFee"`
-		Pass        encode.PassBytes `json:"pass"`
+
+	// A refusal's figures come with its code.
+	c.rheaErr = core.NewRheaDetailedRefusal(core.RheaFundNEARCode, "needs NEAR",
+		&core.RheaErrorDetails{NEARMissing: "2000000000000000000000", Account: "a.multica.near"})
+	resp := rheaPost(t, s.apiRheaSweepPreview, map[string]any{"tokenID": "usdt.tether-token.near", "destAssetID": dest})
+	if string(resp["ok"]) == "true" || string(resp["code"]) != strconv.Itoa(core.RheaFundNEARCode) ||
+		string(resp["details"]) != `{"nearMissing":"2000000000000000000000","account":"a.multica.near"}` {
+		t.Fatalf("sweep preview refusal: %v", resp)
 	}
-	dest := uint32(0)
-	body := &execBody{TokenID: "usdt.tether-token.near"}
-	if post(s.apiRheaSweepExecute, body) {
-		t.Fatalf("execute without a previewed fee accepted")
+	c.rheaErr = core.NewRheaDetailedRefusal(core.RheaUnavailableCode, "least above the pool",
+		&core.RheaErrorDetails{Reason: core.RheaLeastAbovePool, LeastAmount: "242250", MaxAmount: "199999"})
+	resp = rheaPost(t, s.apiRheaWithdrawPreview, map[string]any{"tokenID": "usdt.tether-token.near", "destAssetID": dest})
+	if string(resp["details"]) != `{"reason":"leastAbovePool","leastAmount":"242250","maxAmount":"199999"}` {
+		t.Fatalf("withdraw preview refusal: %v", resp)
 	}
-	body.DestAssetID, body.MaxFee = &dest, "1000000000000000000000"
-	if post(s.apiRheaSweepExecute, body) {
-		t.Fatalf("sweep out without a previewed minimum accepted")
+	c.rheaErr = errors.New("plain")
+	if resp := rheaPost(t, s.apiRheaWithdrawPreview, map[string]any{"tokenID": "usdt.tether-token.near", "destAssetID": dest}); resp["details"] != nil {
+		t.Fatalf("details on a plain error: %v", resp)
 	}
-	body.DestAssetID = nil
-	c.sendRequiresPW = true
-	if post(s.apiRheaSweepExecute, body) || c.rheaExecuteCalls != 0 {
-		t.Fatalf("execute without a required password")
-	}
-	body.Pass = encode.PassBytes("apppass")
-	if !post(s.apiRheaSweepExecute, body) || c.rheaExecuteCalls != 1 || c.rheaExecutePass != "apppass" {
-		t.Fatalf("execute with a password: calls %d, pass %q", c.rheaExecuteCalls, c.rheaExecutePass)
+	c.rheaErr = nil
+}
+
+// TestAPIRheaExecute covers the three execute requests, {previewID, pass}:
+// a stored operation and core's answers before the password come back
+// without one, the password follows the send setting, an incorrect one
+// carries its code, and a refusal is marked "refused" while any other
+// error is not.
+func TestAPIRheaExecute(t *testing.T) {
+	s, c, shutdown := newTServer(t, false)
+	defer shutdown()
+	for _, tt := range []struct {
+		name string
+		h    http.HandlerFunc
+		opID string
+	}{
+		{"supply", s.apiRheaSupplyExecute, "op"},
+		{"withdraw", s.apiRheaWithdrawExecute, "wd"},
+		{"sweep", s.apiRheaSweepExecute, "sw"},
+	} {
+		c.rheaExecuteCalls, c.rheaExecutePass, c.rheaExecuteRequest = 0, "", ""
+		c.rheaErr, c.verifyPasswordErr, c.rheaStoredOp, c.rheaLookupErr = nil, nil, nil, nil
+		c.sendRequiresPW = true
+		c.rheaSettleCalls, c.rheaSettleOp, c.rheaSettleErr = 0, nil, nil
+		type body struct {
+			PreviewID string           `json:"previewID"`
+			Pass      encode.PassBytes `json:"pass,omitempty"`
+			Settle    bool             `json:"settle,omitempty"`
+		}
+		opOf := func(resp map[string]json.RawMessage) string {
+			var op core.RheaOp
+			if string(resp["ok"]) != "true" || json.Unmarshal(resp["op"], &op) != nil {
+				return ""
+			}
+			return op.ID
+		}
+
+		if resp := rheaPost(t, tt.h, &body{Pass: encode.PassBytes("apppass")}); string(resp["ok"]) == "true" || c.rheaExecuteCalls != 0 {
+			t.Fatalf("%s: execute without a preview ID accepted", tt.name)
+		}
+		// A stored operation is the answer, with no password and no call.
+		c.rheaStoredOp = &core.RheaOp{ID: "stored"}
+		if resp := rheaPost(t, tt.h, &body{PreviewID: "p1"}); opOf(resp) != "stored" || c.rheaExecuteCalls != 0 {
+			t.Fatalf("%s: stored operation: %v, calls %d", tt.name, resp, c.rheaExecuteCalls)
+		}
+		c.rheaStoredOp = nil
+		// A failed lookup is an error, not a miss.
+		c.rheaLookupErr = errors.New("db read failed")
+		if resp := rheaPost(t, tt.h, &body{PreviewID: "p1", Pass: encode.PassBytes("apppass")}); string(resp["ok"]) == "true" ||
+			resp["refused"] != nil || c.rheaExecuteCalls != 0 {
+			t.Fatalf("%s: failed lookup: %v, calls %d", tt.name, resp, c.rheaExecuteCalls)
+		}
+		c.rheaLookupErr = nil
+		if resp := rheaPost(t, tt.h, &body{PreviewID: "p1"}); string(resp["ok"]) == "true" || resp["refused"] != nil || c.rheaExecuteCalls != 0 {
+			t.Fatalf("%s: execute without a required password: %v", tt.name, resp)
+		}
+		c.verifyPasswordErr = errors.New("wrong password")
+		if resp := rheaPost(t, tt.h, &body{PreviewID: "p1", Pass: encode.PassBytes("bad")}); string(resp["ok"]) == "true" ||
+			resp["refused"] != nil || c.rheaExecuteCalls != 0 {
+			t.Fatalf("%s: wrong password: %v", tt.name, resp)
+		}
+		// An incorrect password carries its code, and is not a refusal.
+		c.verifyPasswordErr = encrypt.ErrIncorrectPassword
+		resp := rheaPost(t, tt.h, &body{PreviewID: "p1", Pass: encode.PassBytes("bad")})
+		var code int
+		if string(resp["ok"]) == "true" || resp["refused"] != nil || json.Unmarshal(resp["code"], &code) != nil ||
+			code != core.RheaWrongPasswordCode || c.rheaExecuteCalls != 0 {
+			t.Fatalf("%s: incorrect password: %v", tt.name, resp)
+		}
+		c.verifyPasswordErr = nil
+		s.routeThrottle.succeed()
+		// Core's answers before the password come back without one.
+		c.rheaAdmitErr = core.NewRheaRefusal(core.RheaPreviewAgainCode, "ended")
+		if resp := rheaPost(t, tt.h, &body{PreviewID: "p1"}); string(resp["refused"]) != "true" || c.rheaExecuteCalls != 0 {
+			t.Fatalf("%s: ended approval without a password: %v", tt.name, resp)
+		}
+		c.rheaAdmitErr = nil
+		if resp := rheaPost(t, tt.h, &body{PreviewID: "p1", Pass: encode.PassBytes("apppass")}); opOf(resp) != tt.opID ||
+			c.rheaExecuteCalls != 1 || c.rheaExecutePass != "apppass" || c.rheaExecuteRequest != "p1" {
+			t.Fatalf("%s: execute: %v, calls %d, pass %q, preview %q", tt.name, resp, c.rheaExecuteCalls, c.rheaExecutePass, c.rheaExecuteRequest)
+		}
+		for _, code := range []int{core.RheaPreviewAgainCode, core.RheaAmountTooSmallCode, core.RheaBusyCode,
+			core.RheaNotAdmittedCode, core.RheaFundNEARCode, core.RheaUnavailableCode} {
+			c.rheaErr = core.NewRheaRefusal(code, "refused")
+			resp := rheaPost(t, tt.h, &body{PreviewID: "p1", Pass: encode.PassBytes("apppass")})
+			var got int
+			if string(resp["ok"]) == "true" || string(resp["refused"]) != "true" || json.Unmarshal(resp["code"], &got) != nil || got != code {
+				t.Fatalf("%s: refusal %d: %v", tt.name, code, resp)
+			}
+		}
+		c.rheaErr = core.NewRheaDetailedRefusal(core.RheaNotAdmittedCode, "not admitted", &core.RheaErrorDetails{Admission: []string{core.RheaAdmitWindow}})
+		if resp := rheaPost(t, tt.h, &body{PreviewID: "p1", Pass: encode.PassBytes("apppass")}); string(resp["refused"]) != "true" ||
+			string(resp["details"]) != `{"admission":["window"]}` {
+			t.Fatalf("%s: refusal details: %v", tt.name, resp)
+		}
+		c.rheaErr = errors.New("quote service unreachable")
+		if resp := rheaPost(t, tt.h, &body{PreviewID: "p1", Pass: encode.PassBytes("apppass")}); string(resp["ok"]) == "true" || resp["refused"] != nil {
+			t.Fatalf("%s: other error marked: %v", tt.name, resp)
+		}
+		// Settle needs no password and never executes: it answers the
+		// stored operation or core's settled answer.
+		calls := c.rheaExecuteCalls
+		c.rheaSettleOp = &core.RheaOp{ID: "settled"}
+		if resp := rheaPost(t, tt.h, &body{PreviewID: "p2", Settle: true}); opOf(resp) != "settled" ||
+			c.rheaSettleCalls != 1 || c.rheaExecuteCalls != calls || c.rheaExecuteRequest != "p2" {
+			t.Fatalf("%s: settle: %v, settle calls %d", tt.name, resp, c.rheaSettleCalls)
+		}
+		c.rheaSettleOp, c.rheaSettleErr = nil, core.NewRheaRefusal(core.RheaPreviewAgainCode, "settled")
+		if resp := rheaPost(t, tt.h, &body{PreviewID: "p2", Settle: true, Pass: encode.PassBytes("apppass")}); string(resp["refused"]) != "true" ||
+			c.rheaExecuteCalls != calls {
+			t.Fatalf("%s: settle refusal: %v", tt.name, resp)
+		}
+		c.rheaSettleErr = errors.New("db read failed")
+		if resp := rheaPost(t, tt.h, &body{PreviewID: "p2", Settle: true}); string(resp["ok"]) == "true" || resp["refused"] != nil {
+			t.Fatalf("%s: settle error marked: %v", tt.name, resp)
+		}
+		c.rheaStoredOp = &core.RheaOp{ID: "stored"}
+		if resp := rheaPost(t, tt.h, &body{PreviewID: "p2", Settle: true}); opOf(resp) != "stored" || c.rheaSettleCalls != 3 {
+			t.Fatalf("%s: settle with a stored operation: %v", tt.name, resp)
+		}
+		c.rheaStoredOp = nil
 	}
 }
 

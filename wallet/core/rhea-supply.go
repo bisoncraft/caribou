@@ -21,15 +21,19 @@ import (
 	"math"
 	"math/big"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/bisoncraft/caribou/util"
 	"github.com/bisoncraft/caribou/util/encode"
 	"github.com/bisoncraft/caribou/util/encrypt"
+	"github.com/bisoncraft/caribou/wallet/asset"
 	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 	"github.com/bisoncraft/caribou/wallet/db"
 	"github.com/bisoncraft/caribou/wallet/intents"
 	"github.com/bisoncraft/caribou/wallet/rhea"
+	"github.com/decred/base58"
 )
 
 const (
@@ -91,16 +95,34 @@ type RheaSupplyPreview struct {
 	// the delivery and shown as its own line; MinSupplied is the supply
 	// left at the delivery floor after it. Execute is bound to
 	// CreationFee.Amount (maxCreationFee). CreationMinimum is the least
-	// MinDelivered a creating supply accepts.
-	Creating        bool                 `json:"creating"`
-	MCA             string               `json:"mca,omitempty"`
-	CreationFee     *RheaFeeLine         `json:"creationFee,omitempty"`
-	CreationMinimum *RheaCreationMinimum `json:"creationMinimum,omitempty"`
-	MinSupplied     string               `json:"minSupplied"`
-	SupplyAPR       string               `json:"supplyAPR"`
-	AppFees         []intents.AppFee     `json:"appFees"`
-	TimeEstimate    int64                `json:"timeEstimate"`
-	Block           RheaBlock            `json:"block"`
+	// MinDelivered a creating supply accepts, and BelowCreationMinimum is
+	// set when this quote's MinDelivered is below it: execute would refuse
+	// the amount as too small.
+	Creating             bool                 `json:"creating"`
+	BelowCreationMinimum bool                 `json:"belowCreationMinimum,omitempty"`
+	MCA                  string               `json:"mca,omitempty"`
+	CreationFee          *RheaFeeLine         `json:"creationFee,omitempty"`
+	CreationMinimum      *RheaCreationMinimum `json:"creationMinimum,omitempty"`
+	MinSupplied          string               `json:"minSupplied"`
+	SupplyAPR            string               `json:"supplyAPR"`
+	AppFees              []intents.AppFee     `json:"appFees"`
+	// CaribouFee is Caribou's part of the swap, in source atoms; nil when
+	// the quote has no entry for Caribou's recipient.
+	CaribouFee *RheaAppFee `json:"caribouFee,omitempty"`
+	// NetworkFee is the wallet's estimate for this deposit; nil when the
+	// wallet gave none, which is unknown, not free.
+	NetworkFee *RheaNetworkFee `json:"networkFee,omitempty"`
+	// FeeShort is set when the coin that pays the network fee doesn't
+	// cover it (with the amount, for a native coin). NetworkFee is then
+	// the wallet's estimate without the balance checks, and execute
+	// refuses until the balance covers it.
+	FeeShort bool `json:"feeShort,omitempty"`
+	// PreviewID is the approval execute takes (see rhea-approval.go), and
+	// RheaRecentOps the operations under way or just ended.
+	PreviewID string `json:"previewID"`
+	RheaRecentOps
+	TimeEstimate int64     `json:"timeEstimate"`
+	Block        RheaBlock `json:"block"`
 }
 
 // RheaCreationMinimum is the least guaranteed delivery an account-creating
@@ -141,6 +163,12 @@ type rheaSupplyPlan struct {
 	resp         *intents.QuoteResponse
 	delivered    *big.Int
 	minDelivered *big.Int
+	// belowMinimum is set on a dry plan whose guaranteed delivery is below
+	// the creation minimum.
+	belowMinimum bool
+	// startReading is the creating supply's starting reading: zero shares
+	// and the pool at the block where the account was shown not to exist.
+	startReading *db.RheaReadingPoint
 }
 
 // placeholderCreationSig stands in for the creation signature in a dry
@@ -188,6 +216,17 @@ func (c *Core) planSupply(ctx context.Context, sourceAssetID uint32, tokenID str
 	case RheaFound:
 		p.mca, p.recipient = disc.found.MCA, disc.found.MCA
 		p.identity = rheaIdentity{Version: rhea.DerivationVersion(disc.found.Version), Identity: rhea.Identity(disc.found.Identity)}
+		// The position is read before the supply, as a withdrawal's is,
+		// so its interest is checked from a reading and not from zero.
+		acct, err := eng.recordAccount(disc.found, p.block)
+		if err != nil {
+			return nil, fmt.Errorf("error recording the lending account: %w", err)
+		}
+		nonce, _, err := eng.reader.Nonce(ctx, p.mca, B)
+		if err != nil {
+			return nil, err
+		}
+		eng.takeReadings(ctx, acct, rheaBlock(p.block), nonce, tokenID)
 	case RheaNone:
 		p.creating = true
 		p.identity = ids[len(ids)-1] // the newest derivation version
@@ -211,8 +250,17 @@ func (c *Core) planSupply(ctx context.Context, sourceAssetID uint32, tokenID str
 	if p.asset, _, err = eng.reader.Asset(ctx, tokenID, B); err != nil {
 		return nil, err
 	}
+	// A closed pool or a full one is a coded refusal (RheaPoolClosed,
+	// RheaPoolFull), as for a sweep into supply, so the screens can word
+	// it from the code. A failure to read the mode is not one.
 	if !p.asset.Config.CanDeposit {
-		return nil, fmt.Errorf("the %s market is not accepting deposits", p.market.Symbol)
+		return nil, rheaUnavailable(RheaPoolClosed, "the %s market is not accepting deposits", p.market.Symbol)
+	}
+	if err := eng.depositsOpen(ctx, B); err != nil {
+		if errors.Is(err, errRheaDepositsClosed) {
+			return nil, rheaUnavailable(RheaPoolClosed, "%v", err)
+		}
+		return nil, err
 	}
 	if p.creating {
 		if p.creationCost, err = eng.creationCost(ctx, tokenID, B); err != nil {
@@ -246,6 +294,23 @@ func (c *Core) planSupply(ctx context.Context, sourceAssetID uint32, tokenID str
 			p.market.Symbol, p.dest.Decimals, md.Decimals)
 	}
 	p.decimals = int(md.Decimals)
+	if p.creating {
+		p.startReading = &db.RheaReadingPoint{
+			Height:        p.block.Height,
+			Hash:          p.block.Hash,
+			Time:          p.block.Timestamp,
+			Balance:       "0",
+			Shares:        "0",
+			Collateral:    "0",
+			Debt:          "0",
+			Plain:         "0",
+			PoolBalance:   p.asset.Supplied.Balance.String(),
+			PoolShares:    p.asset.Supplied.Shares.String(),
+			ExtraDecimals: p.asset.Config.ExtraDecimals,
+			Decimals:      md.Decimals,
+			ReadAt:        eng.now(),
+		}
+	}
 	var found bool
 	if p.wallet, found = c.wallet(sourceAssetID); !found {
 		return nil, newError(missingWalletErr, "no wallet found for %s", unbip(sourceAssetID))
@@ -296,6 +361,9 @@ func (c *Core) planSupply(ctx context.Context, sourceAssetID uint32, tokenID str
 		CustomRecipientMsg: p.msg,
 	}
 	if p.resp, err = ieng.client.Quote(ctx, p.req); err != nil {
+		if min, ok := intents.QuoteMinimum(err); ok {
+			return nil, swapMinimumError(&p.wallet.Info().UnitInfo, p.source, min, err)
+		}
 		return nil, err
 	}
 	if err := verifyQuoteAsset(cat, p.resp.Request.OriginAsset, sourceAssetID); err != nil {
@@ -316,7 +384,7 @@ func (c *Core) planSupply(ctx context.Context, sourceAssetID uint32, tokenID str
 
 	if headroom := p.asset.SupplyHeadroom(); headroom != nil {
 		if rhea.ToInternal(p.delivered, p.asset.Config.ExtraDecimals).Cmp(headroom) > 0 {
-			return nil, fmt.Errorf("the %s market's supply limit leaves room for only %s", p.market.Symbol,
+			return nil, rheaUnavailable(RheaPoolFull, "the %s market's supply limit leaves room for only %s", p.market.Symbol,
 				rhea.FromInternal(headroom, p.asset.Config.ExtraDecimals))
 		}
 	}
@@ -325,7 +393,12 @@ func (c *Core) planSupply(ctx context.Context, sourceAssetID uint32, tokenID str
 			return nil, err
 		}
 		if p.minDelivered.Cmp(p.creationMin) < 0 {
-			return nil, p.creationMinimumError()
+			// A preview reports it with the minimum as a figure
+			// (RheaSupplyPreview.BelowCreationMinimum).
+			if !dry {
+				return nil, newError(rheaAmountTooSmallErr, "%w", p.creationMinimumError())
+			}
+			p.belowMinimum = true
 		}
 	}
 	return p, nil
@@ -521,6 +594,19 @@ func (e *rheaEngine) noAccountProof(ctx context.Context, op *RheaOp, delivery *r
 	return &db.RheaNoAccountProof{DeliveryTx: delivery.Hash, BlockHeight: block.Height, BlockHash: block.Hash}, nil
 }
 
+// swapMinimumError is the error for a supply amount below the swap service's
+// minimum, min in the source asset's service units. It carries
+// rheaAmountTooSmallErr and names the minimum in the wallet's conventional
+// units, rounded up to a wallet atom, with the service's symbol.
+func swapMinimumError(ui *util.UnitInfo, source *intents.Token, min string, err error) error {
+	atoms, convErr := fromIntentsAmountCeil(min, ui, source.Decimals)
+	if convErr != nil {
+		return newError(rheaAmountTooSmallErr, "%v", err)
+	}
+	amt := strings.TrimRight(strings.TrimRight(ui.ConventionalString(atoms), "0"), ".")
+	return newError(rheaAmountTooSmallErr, "The swap service takes at least %s %s.", amt, source.Symbol)
+}
+
 // checkCreationGuard refuses a second creation supply for an identity
 // while an earlier one is unresolved locally. A creation that can no longer
 // create the account (RheaOp.NoAccountProof), or whose guard the user
@@ -536,7 +622,7 @@ func (e *rheaEngine) checkCreationGuard(id rheaIdentity) error {
 	for _, op := range active {
 		if op.Kind == db.RheaOpSupply && op.Creation && op.Identity == string(id.Identity) && op.NoAccountProof == nil &&
 			(op.Override == nil || op.Override.Kind != db.RheaOverrideCreationGuard) {
-			return fmt.Errorf("an account creation supply (%s) is still in progress", op.ID)
+			return newError(rheaBusyErr, "an account creation supply (%s) is still in progress", op.ID)
 		}
 	}
 	return nil
@@ -739,6 +825,9 @@ func ceilDivBig(a, b *big.Int) *big.Int {
 // RheaSupplyPreview obtains a dry quote for a supply of atoms of the
 // source wallet asset to a market.
 func (c *Core) RheaSupplyPreview(ctx context.Context, sourceAssetID uint32, tokenID string, atoms uint64) (*RheaSupplyPreview, error) {
+	if atoms > maxSafeJSInt {
+		return nil, errors.New("amount too large")
+	}
 	p, err := c.planSupply(ctx, sourceAssetID, tokenID, atoms, true, nil)
 	if err != nil {
 		return nil, err
@@ -747,6 +836,9 @@ func (c *Core) RheaSupplyPreview(ctx context.Context, sourceAssetID uint32, toke
 	atomsIn, err := fromIntentsAmount(q.AmountIn, &p.wallet.Info().UnitInfo, p.source.Decimals)
 	if err != nil {
 		return nil, err
+	}
+	if atomsIn != atoms {
+		return nil, fmt.Errorf("the quote is for %d, not the %d asked", atomsIn, atoms)
 	}
 	pv := &RheaSupplyPreview{
 		SourceAssetID: sourceAssetID,
@@ -763,17 +855,263 @@ func (c *Core) RheaSupplyPreview(ctx context.Context, sourceAssetID uint32, toke
 		MinSupplied:   p.minSupplied().String(),
 		SupplyAPR:     p.asset.SupplyAPR,
 		AppFees:       p.resp.Request.AppFees,
+		CaribouFee:    caribouAppFee(p.resp.Request.AppFees, new(big.Int).SetUint64(atomsIn), q.AmountInUsd),
 		TimeEstimate:  q.TimeEstimate,
 		Block:         rheaBlock(p.block),
 	}
+	pv.NetworkFee, pv.FeeShort = c.previewDepositFee(p.wallet, atoms)
+	args := &rheaSupplyArgs{
+		sourceAssetID: sourceAssetID,
+		tokenID:       tokenID,
+		atoms:         atoms,
+		minDelivered:  p.minDelivered.String(),
+		creating:      p.creating,
+		fee:           pv.NetworkFee,
+	}
+	if p.creating {
+		args.maxCreationFee = p.creationFee.String()
+	}
+	id, recent, err := c.approve(p.eng, db.RheaOpSupply, db.RheaIntoPool, func(ap *rheaApproval) { ap.supply = args })
+	if err != nil {
+		return nil, err
+	}
+	pv.PreviewID, pv.RheaRecentOps = id, *recent
 	if p.creating {
 		pv.CreationFee = creationFeeLine(p.market, p.decimals, p.creationCost, p.usdRate)
+		pv.BelowCreationMinimum = p.belowMinimum
 		pv.CreationMinimum = &RheaCreationMinimum{
 			Amount: p.creationMin.String(),
 			USD:    rheaUSD(p.creationMin, p.decimals, p.usdRate),
 		}
 	}
 	return pv, nil
+}
+
+// depositFee is the wallet's own estimate of the network fee for sending
+// atoms to address at feeRate, with the asset that pays it. With
+// checkAddress, an address the wallet doesn't accept is refused with
+// rheaPreviewAgainErr; a preview's stand-in address isn't checked.
+func (c *Core) depositFee(w *xcWallet, address string, atoms, feeRate uint64, checkAddress bool) (*RheaNetworkFee, error) {
+	est, ok := w.Wallet.(asset.TxFeeEstimator)
+	if !ok {
+		return nil, fmt.Errorf("the %s wallet gives no fee estimate", unbip(w.AssetID))
+	}
+	if feeRate == 0 && w.Info().BlockchainClass == asset.BlockchainClassUTXO {
+		return nil, fmt.Errorf("no live fee-rate estimate for %s", unbip(w.AssetID))
+	}
+	fee, validAddress, err := est.EstimateSendTxFee(address, atoms, feeRate, false, false)
+	if err != nil {
+		return nil, fmt.Errorf("error estimating the %s deposit fee: %w", unbip(w.AssetID), err)
+	}
+	if checkAddress && !validAddress {
+		return nil, newError(rheaPreviewAgainErr, "the %s wallet doesn't accept the deposit address; preview again", unbip(w.AssetID))
+	}
+	feeAsset := w.AssetID
+	if tkn := asset.TokenInfo(w.AssetID); tkn != nil {
+		feeAsset = tkn.NetworkID
+	}
+	nf := &RheaNetworkFee{AssetID: feeAsset, Amount: fee}
+	if usd := c.atomsUSD(feeAsset, fee); usd > 0 {
+		nf.USD = strconv.FormatFloat(usd, 'f', 4, 64)
+	}
+	return nf, nil
+}
+
+// fullEstimateWithoutAddress reports whether a wallet's estimate without
+// an address is the whole cost of a deposit, with no balance checks: only
+// on the EVM networks. Elsewhere it checks the balance anyway, or leaves
+// part of the cost out, as Solana's leaves out a new token account.
+func fullEstimateWithoutAddress(w *xcWallet) bool {
+	return w.Info().BlockchainClass.IsEVM()
+}
+
+// previewDepositFee is a supply preview's deposit fee, for the preview's
+// stand-in address, and whether the coin that pays it falls short. On the
+// EVM networks an estimate that fails, as one does when the balance can't
+// pay the fee, is asked again without an address, which skips the balance
+// checks (fullEstimateWithoutAddress); a fee known that way is checked
+// against the balance here. nil when no full fee is known, or when the
+// balance to check it against can't be read.
+func (c *Core) previewDepositFee(w *xcWallet, atoms uint64) (*RheaNetworkFee, bool) {
+	rate := w.usableFeeRate()
+	nf, err := c.depositFee(w, previewDepositAddress(w), atoms, rate, false)
+	if err == nil {
+		return nf, false
+	}
+	if !fullEstimateWithoutAddress(w) {
+		c.log.Warnf("No deposit fee estimate for the %s supply preview: %v", unbip(w.AssetID), err)
+		return nil, false
+	}
+	nf, err2 := c.depositFee(w, "", atoms, rate, false)
+	if err2 != nil {
+		c.log.Warnf("No deposit fee estimate for the %s supply preview: %v; without an address: %v", unbip(w.AssetID), err, err2)
+		return nil, false
+	}
+	short, err := c.depositFeeShort(w, atoms, nf)
+	if err != nil {
+		c.log.Warnf("No deposit fee estimate for the %s supply preview: %v", unbip(w.AssetID), err)
+		return nil, false
+	}
+	return nf, short
+}
+
+// depositFeeShort reports whether the coin that pays a deposit's fee can't
+// cover it: the source coin itself, with the amount, or a token's parent
+// chain coin. A balance that can't be read is an error, not a shortfall.
+func (c *Core) depositFeeShort(w *xcWallet, atoms uint64, nf *RheaNetworkFee) (bool, error) {
+	payer, need := w, nf.Amount
+	if nf.AssetID == w.AssetID {
+		need += atoms
+	} else {
+		parent, found := c.wallet(nf.AssetID)
+		if !found {
+			return false, fmt.Errorf("no %s wallet to pay the deposit fee", unbip(nf.AssetID))
+		}
+		payer = parent
+	}
+	bal, err := payer.Wallet.Balance()
+	if err != nil {
+		return false, fmt.Errorf("error checking the %s balance: %w", unbip(payer.AssetID), err)
+	}
+	return bal.Available < need, nil
+}
+
+// atomsUSD values atoms of an asset at its fiat rate; zero when there is
+// none.
+func (c *Core) atomsUSD(assetID uint32, atoms uint64) float64 {
+	rate := c.fiatConversions()[assetID]
+	ui, err := asset.UnitInfo(assetID)
+	if rate <= 0 || err != nil || ui.Conventional.ConversionFactor == 0 {
+		return 0
+	}
+	return float64(atoms) / float64(ui.Conventional.ConversionFactor) * rate
+}
+
+var solBipID, _ = util.BipSymbolID("sol")
+
+// previewDepositAddress is the stand-in for a deposit address in a supply
+// preview, whose dry quote has none: the wallet's own address, or on
+// Solana a fresh random key, so the estimate includes opening the token
+// account a new deposit address needs.
+func previewDepositAddress(w *xcWallet) string {
+	chain := w.AssetID
+	if tkn := asset.TokenInfo(w.AssetID); tkn != nil {
+		chain = tkn.NetworkID
+	}
+	if chain == solBipID {
+		return base58.Encode(encode.RandomBytes(32))
+	}
+	return w.currentDepositAddress()
+}
+
+// Deposit fee rises a supply execute tolerates over the fee shown: up to a
+// quarter, or up to $0.10.
+const (
+	rheaDepositFeeSlackRatio = 1.25
+	rheaDepositFeeSlackUSD   = 0.10
+)
+
+// depositFeeRose reports whether a deposit fee rose past what a supply
+// execute tolerates over the fee shown: more than a quarter, and more than
+// $0.10 or by an unknown dollar amount (riseUSD zero).
+func depositFeeRose(shown, fee uint64, riseUSD float64) bool {
+	if float64(fee) <= float64(shown)*rheaDepositFeeSlackRatio {
+		return false
+	}
+	return riseUSD <= 0 || riseUSD > rheaDepositFeeSlackUSD
+}
+
+// checkDepositFee checks the wallet's own estimate for the exact deposit
+// at feeRate, the rate the send then uses, before a supply is stored: the
+// wallet accepts the address, the source balance covers the amount, the
+// asset that pays the fee covers the fee by itself, and the fee is not
+// more than a quarter and more than $0.10 above the one shown. A preview
+// that showed no fee, an address the wallet doesn't accept, a shortfall or
+// such a rise is refused with rheaPreviewAgainErr.
+func (c *Core) checkDepositFee(w *xcWallet, address string, atoms, feeRate uint64, shown *RheaNetworkFee) error {
+	if shown == nil {
+		return newError(rheaPreviewAgainErr, "the preview had no deposit fee estimate; preview again")
+	}
+	fee, err := c.depositFee(w, address, atoms, feeRate, true)
+	if err != nil {
+		if errorHasCode(err, rheaPreviewAgainErr) {
+			return err
+		}
+		// Where the estimate without an address isn't the whole cost, a
+		// failed estimate is refused, so that a new preview shows what is
+		// known.
+		if !fullEstimateWithoutAddress(w) {
+			return newError(rheaPreviewAgainErr, "%v; preview again", err)
+		}
+		// An estimate that fails because the fee coin falls short is a
+		// refusal, as for a preview that showed the shortfall.
+		if nf, err2 := c.depositFee(w, "", atoms, feeRate, false); err2 == nil {
+			if short, err3 := c.depositFeeShort(w, atoms, nf); err3 == nil && short {
+				return newError(rheaPreviewAgainErr, "the %s balance doesn't cover the deposit fee; preview again", unbip(nf.AssetID))
+			}
+		}
+		return err
+	}
+	bal, err := w.Wallet.Balance()
+	if err != nil {
+		return fmt.Errorf("error checking the %s balance: %w", unbip(w.AssetID), err)
+	}
+	need := atoms
+	if fee.AssetID == w.AssetID {
+		need += fee.Amount
+	}
+	if bal.Available < need {
+		return newError(rheaPreviewAgainErr, "the %s balance doesn't cover the deposit and its fee; preview again", unbip(w.AssetID))
+	}
+	if fee.AssetID != w.AssetID {
+		parent, found := c.wallet(fee.AssetID)
+		if !found {
+			return fmt.Errorf("no %s wallet to pay the deposit fee", unbip(fee.AssetID))
+		}
+		pbal, err := parent.Wallet.Balance()
+		if err != nil {
+			return fmt.Errorf("error checking the %s balance: %w", unbip(fee.AssetID), err)
+		}
+		if pbal.Available < fee.Amount {
+			return newError(rheaPreviewAgainErr, "the %s balance doesn't cover the deposit fee; preview again", unbip(fee.AssetID))
+		}
+	}
+	if shown.AssetID != fee.AssetID {
+		return newError(rheaPreviewAgainErr, "the deposit fee is paid in another asset than shown; preview again")
+	}
+	var riseUSD float64
+	if fee.Amount > shown.Amount {
+		riseUSD = c.atomsUSD(fee.AssetID, fee.Amount-shown.Amount)
+	}
+	if !depositFeeRose(shown.Amount, fee.Amount, riseUSD) {
+		return nil
+	}
+	return newError(rheaPreviewAgainErr, "the deposit fee rose to %d from the %d shown; preview again", fee.Amount, shown.Amount)
+}
+
+// recordSendError records on a stored supply's leg why its deposit send
+// failed, and returns the operation. The send may still have been
+// broadcast; the leg's poller settles it from the deposit address, and an
+// unfunded quote expires.
+func (e *rheaEngine) recordSendError(op *RheaOp, sendErr error) *RheaOp {
+	e.log.Errorf("Supply %s stored, but its deposit send failed: %v", op.ID, sendErr)
+	updated, err := e.updateOp(op.ID, func(o *RheaOp) bool {
+		if o.Leg == nil || o.Leg.SendError != "" {
+			return false
+		}
+		o.Leg.SendError = sendErr.Error()
+		return true
+	})
+	if err != nil {
+		e.log.Errorf("Error recording the deposit send failure of supply %s: %v", op.ID, err)
+	}
+	if updated != nil {
+		return updated
+	}
+	if op.Leg != nil && op.Leg.SendError == "" {
+		op.Leg.SendError = sendErr.Error()
+	}
+	return op
 }
 
 // rheaCreationSig signs the creation message for an identity with the key
@@ -791,23 +1129,44 @@ func (c *Core) rheaCreationSig(crypter encrypt.Crypter, id rheaIdentity) (string
 	return sig, err
 }
 
-// RheaSupplyExecute obtains a committed quote and funds it. It is bound to
-// the terms of the preview the caller displayed: the committed quote's
-// minimum delivery must clear minDelivered, the account state must be the
-// one previewed (creating or not), and a creation fee may not exceed
-// maxCreationFee. Planning again requires a current fiat rate, and the
-// creation minimum is re-checked against the committed quote at that rate,
-// before anything is persisted or sent. Creating the account signs with
-// the lending identity, so it requires the app password whether or not
-// sends do.
-func (c *Core) RheaSupplyExecute(pw []byte, sourceAssetID uint32, tokenID string, atoms uint64, minDelivered string, creating bool, maxCreationFee string) (*RheaOp, error) {
-	floor, err := parseTokenAmount(minDelivered)
+// RheaSupplyExecute executes the supply the preview previewID approved
+// (see rhea-approval.go for the answers it gives). Creating the account
+// signs with the lending identity, so it requires the app password whether
+// or not sends do.
+func (c *Core) RheaSupplyExecute(previewID string, password RheaPassword) (*RheaOp, error) {
+	return c.rheaExecute(previewID, db.RheaOpSupply, password, func(_ *rheaEngine, ap *rheaApproval, pw []byte) (*RheaOp, error) {
+		return c.rheaSupplyExecute(pw, ap, ap.supply)
+	})
+}
+
+// rheaSupplyExecute obtains a committed quote and funds it, bound to the
+// approved preview: the committed quote's input must be exactly the
+// approved amount and its minimum delivery must clear minDelivered, the
+// account state must be the one previewed (creating or not), a creation
+// fee may not exceed maxCreationFee, and the wallet's estimate for the
+// exact deposit must be payable and not materially above the fee shown.
+// Planning again requires a current fiat rate, and the creation minimum is
+// re-checked against the committed quote at that rate, before anything is
+// stored or sent.
+//
+// An error means no operation was stored and no deposit sent; a local
+// signature, a quote or an account record may exist. Once the operation is
+// stored, the answer is the operation, with a deposit send that then failed
+// recorded on its leg (RheaLeg.SendError). A refusal for bounds the fresh
+// quote or fee moved past carries the code rheaPreviewAgainErr, and one for
+// a first supply below the creation minimum rheaAmountTooSmallErr.
+func (c *Core) rheaSupplyExecute(pw []byte, ap *rheaApproval, a *rheaSupplyArgs) (*RheaOp, error) {
+	sourceAssetID, tokenID, atoms, creating := a.sourceAssetID, a.tokenID, a.atoms, a.creating
+	if atoms == 0 {
+		return nil, errors.New("no amount to supply")
+	}
+	floor, err := parseTokenAmount(a.minDelivered)
 	if err != nil || floor.Sign() == 0 {
 		return nil, errors.New("no previewed minimum delivery supplied")
 	}
 	var maxFee *big.Int
 	if creating {
-		if maxFee, err = parseTokenAmount(maxCreationFee); err != nil {
+		if maxFee, err = parseTokenAmount(a.maxCreationFee); err != nil {
 			return nil, errors.New("no previewed creation fee supplied")
 		}
 	}
@@ -830,13 +1189,13 @@ func (c *Core) RheaSupplyExecute(pw []byte, sourceAssetID uint32, tokenID string
 		return nil, err
 	}
 	if p.creating != creating {
-		return nil, errors.New("the lending account changed since the preview; preview again")
+		return nil, newError(rheaPreviewAgainErr, "the lending account changed since the preview; preview again")
 	}
 	if p.creating && p.creationFee.Cmp(maxFee) > 0 {
-		return nil, fmt.Errorf("the account creation fee rose to %s since the preview; preview again", p.creationFee)
+		return nil, newError(rheaPreviewAgainErr, "the account creation fee rose to %s since the preview; preview again", p.creationFee)
 	}
 	if p.minDelivered.Cmp(floor) < 0 {
-		return nil, fmt.Errorf("the rate moved: the committed quote guarantees only %s, below the previewed minimum of %s; preview again",
+		return nil, newError(rheaPreviewAgainErr, "the rate moved: the committed quote guarantees only %s, below the previewed minimum of %s; preview again",
 			p.minDelivered, floor)
 	}
 	quote := &p.resp.Quote
@@ -851,8 +1210,8 @@ func (c *Core) RheaSupplyExecute(pw []byte, sourceAssetID uint32, tokenID string
 	if err != nil {
 		return nil, fmt.Errorf("bad committed amountIn: %w", err)
 	}
-	if committedIn > atoms {
-		return nil, fmt.Errorf("the rate moved: the committed quote requires %s, above the authorized input of %s; preview again",
+	if committedIn != atoms {
+		return nil, newError(rheaPreviewAgainErr, "the committed quote is for %s, not the approved %s; preview again",
 			units.FormatAtoms(committedIn), units.FormatAtoms(atoms))
 	}
 	if err := c.connectAndUnlock(crypter, p.wallet); err != nil {
@@ -863,6 +1222,9 @@ func (c *Core) RheaSupplyExecute(pw []byte, sourceAssetID uint32, tokenID string
 	}
 	feeRate, err := c.legDepositFeeRate(p.wallet, quote.DepositAddress, atoms)
 	if err != nil {
+		return nil, err
+	}
+	if err := c.checkDepositFee(p.wallet, quote.DepositAddress, atoms, feeRate, a.fee); err != nil {
 		return nil, err
 	}
 	envelope, err := p.resp.Envelope()
@@ -877,6 +1239,7 @@ func (c *Core) RheaSupplyExecute(pw []byte, sourceAssetID uint32, tokenID string
 
 	op := &RheaOp{
 		ID:                hex.EncodeToString(encode.RandomBytes(16)),
+		PreviewID:         ap.id,
 		Kind:              db.RheaOpSupply,
 		State:             IntentsStateQuoted,
 		AccountManager:    p.eng.dep.AccountManager,
@@ -887,7 +1250,10 @@ func (c *Core) RheaSupplyExecute(pw []byte, sourceAssetID uint32, tokenID string
 		WalletAssetID:     sourceAssetID,
 		Amount:            p.delivered.String(),
 		Creation:          p.creating,
+		StartReading:      p.startReading,
 		MinDelivered:      p.minDelivered.String(),
+		ServiceDecimals:   decimalsOf(p.source.Decimals),
+		TokenDecimals:     decimalsOf(p.decimals),
 		Leg: &db.RheaLeg{
 			DepositAddress:     quote.DepositAddress,
 			OriginAsset:        p.source.AssetID,
@@ -910,6 +1276,7 @@ func (c *Core) RheaSupplyExecute(pw []byte, sourceAssetID uint32, tokenID string
 		op.CreationFee = p.creationFee.String()
 	}
 	eng := p.eng
+	var stored bool
 	_, err = p.ieng.fundLeg(ctx, &legFunding{
 		wallet:         p.wallet,
 		depositAddress: quote.DepositAddress,
@@ -921,15 +1288,21 @@ func (c *Core) RheaSupplyExecute(pw []byte, sourceAssetID uint32, tokenID string
 			// Every operation write holds opMtx, so rechecking the creation
 			// guard here makes check-and-store atomic: of two concurrent
 			// creation supplies for one identity, only the first to persist
-			// is funded.
+			// is funded. The approval is claimed here too: a previewID
+			// stored meanwhile stops the call before the send, with that
+			// operation.
+			if err := eng.claimApproval(ap); err != nil {
+				return err
+			}
 			if op.Creation {
 				if err := eng.checkCreationGuard(p.identity); err != nil {
 					return err
 				}
 			}
-			if err := eng.db.StoreRheaOp(op); err != nil {
+			if err := eng.storeNewOp(op); err != nil {
 				return fmt.Errorf("error persisting lending operation: %w", err)
 			}
+			stored = true
 			eng.log.Infof("Committed supply %s: %s to %s %s (guaranteed delivery %s), deposit address %s, deadline %s",
 				op.ID, units.FormatAtoms(atoms), p.market.Symbol, p.recipient, p.minDelivered,
 				quote.DepositAddress, deadline.Format(time.RFC3339))
@@ -954,7 +1327,7 @@ func (c *Core) RheaSupplyExecute(pw []byte, sourceAssetID uint32, tokenID string
 			if fresh.Leg.DepositTxFee == 0 {
 				fresh.Leg.DepositTxFee, fresh.Leg.USDDepositFee = fee, feeUSD
 			}
-			if err := eng.db.StoreRheaOp(fresh); err != nil {
+			if err := eng.storeOp(fresh); err != nil {
 				eng.log.Errorf("Error storing lending operation %s after deposit: %v", op.ID, err)
 			}
 			op = fresh
@@ -962,7 +1335,10 @@ func (c *Core) RheaSupplyExecute(pw []byte, sourceAssetID uint32, tokenID string
 	})
 	if err != nil {
 		eng.pokeOps()
-		return nil, err
+		if !stored {
+			return nil, err
+		}
+		return eng.recordSendError(op, err), nil
 	}
 	eng.log.Infof("Supply %s deposit broadcast: %s tx %s", op.ID, unbip(sourceAssetID), op.Leg.DepositTxID)
 	c.notify(newRheaOpNote(op, "Supply deposit sent",
@@ -1021,6 +1397,22 @@ func holdForAttribution(o *RheaOp) bool {
 		return false
 	}
 	o.State = db.RheaStateDelivered
+	return true
+}
+
+// retireSupply makes a supply's inferred terminal leg state final. One
+// whose expiry was inferred from QUOTED never had a deposit seen by the
+// service; it ends unconfirmed (RheaLeg.Unconfirmed), not as unsent.
+func retireSupply(o *RheaOp) bool {
+	l := opLeg(o)
+	fromQuoted := l.InferredFrom == IntentsStateQuoted
+	if !l.retire() {
+		return false
+	}
+	setOpLeg(o, l)
+	if fromQuoted {
+		o.Leg.Unconfirmed = true
+	}
 	return true
 }
 
@@ -1198,7 +1590,7 @@ func (e *rheaEngine) updateOp(id string, f func(op *RheaOp) bool) (*RheaOp, erro
 	if !f(op) {
 		return nil, nil
 	}
-	if err := e.db.StoreRheaOp(op); err != nil {
+	if err := e.storeOp(op); err != nil {
 		return nil, err
 	}
 	if op.State != prev {
@@ -1259,27 +1651,26 @@ func (e *rheaEngine) pollSupply(ctx context.Context, op *RheaOp) error {
 		}
 		return nil
 	}
-	if opLeg(op).retireDue(e.now()) {
-		_, err := e.updateOp(op.ID, func(o *RheaOp) bool {
-			l := opLeg(o)
-			if !l.retire() {
-				return false
-			}
-			setOpLeg(o, l)
-			e.log.Infof("Supply %s retired as %s: no service status superseded the inferred state", o.ID, o.State)
-			return true
-		})
-		return err
-	}
 	ieng, err := e.oneClick()
 	if err != nil {
 		return err
 	}
+	// The status is read before an inferred state is made final, so a
+	// supply that spent its correction window offline gets one more look.
 	status, err := e.legStatus(ctx, ieng, op)
 	if err != nil && !errors.Is(err, intents.ErrSwapNotFound) {
 		return err
 	}
-	if err != nil || status.Status == intents.StatusPendingDeposit {
+	reported := err == nil && status.Status != intents.StatusPendingDeposit
+	if (!reported || !opLeg(op).canAdopt(status.Status)) && opLeg(op).retireDue(e.now()) {
+		updated, err := e.updateOp(op.ID, retireSupply)
+		if err == nil && updated != nil {
+			e.log.Infof("Supply %s retired: no service status superseded the inferred state", op.ID)
+			e.notifyOp(updated)
+		}
+		return err
+	}
+	if !reported {
 		if !e.applyOpRejection(ctx, op) {
 			e.applyOpTimeout(op.ID)
 		}
@@ -1313,6 +1704,9 @@ func (e *rheaEngine) pollSupply(ctx context.Context, op *RheaOp) error {
 		}
 		setOpLeg(o, l)
 		o.Leg.NearTxHashes, o.Leg.IntentHashes = hashes, intentHashes
+		if status.Status == intents.StatusRefunded {
+			o.Leg.RefundTxIDs = refundTxHashes(status.SwapDetails.OriginChainTxs, o.Leg.DepositTxID)
+		}
 		if o.State != prev {
 			e.log.Infof("Supply %s: %s → %s", o.ID, prev, o.State)
 		}
@@ -1325,6 +1719,7 @@ func (e *rheaEngine) pollSupply(ctx context.Context, op *RheaOp) error {
 		e.notifyOp(updated)
 		if updated.State == intents.StatusRefunded && e.c != nil {
 			e.c.updateAssetBalance(updated.WalletAssetID)
+			e.recordLegPayout(updated)
 		}
 		if updated.State == db.RheaStateDelivered {
 			if status.Status != intents.StatusSuccess {
@@ -1339,7 +1734,22 @@ func (e *rheaEngine) pollSupply(ctx context.Context, op *RheaOp) error {
 	return nil
 }
 
+// notifyOp announces a supply's new state. A supply whose expiry was
+// inferred with no deposit seen is still followed, so it is announced as
+// being checked; when it ends unconfirmed, that is announced.
 func (e *rheaEngine) notifyOp(op *RheaOp) {
+	if op.State == IntentsStateExpired && op.Leg != nil {
+		switch {
+		case op.Leg.Unconfirmed:
+			e.notify(newRheaOpNote(op, "Supply couldn't be confirmed",
+				fmt.Sprintf("Supply %s: no sign of the deposit arriving", op.ID), db.WarningLevel))
+			return
+		case op.Leg.Inferred && op.Leg.InferredFrom == IntentsStateQuoted:
+			e.notify(newRheaOpNote(op, "Checking on supply",
+				fmt.Sprintf("Supply %s: checking whether its deposit was sent", op.ID), db.Data))
+			return
+		}
+	}
 	subject := "Supply update"
 	severity := db.Data
 	switch op.State {
@@ -1390,6 +1800,14 @@ func (e *rheaEngine) applyOpTimeout(id string) {
 		l := opLeg(o)
 		if outcome = l.applyTimeout(e.now()); outcome == legTimeoutNone {
 			return false
+		}
+		if outcome == legTimeoutExpired {
+			// A supply is stored before its deposit is sent, so one with
+			// no transaction ID may still have been sent. Its expiry is
+			// inferred, and the leg is followed until the service reports
+			// or the correction window closes (retireSupply).
+			l.Inferred, l.InferredFrom = true, IntentsStateQuoted
+			l.RefundReason = ""
 		}
 		setOpLeg(o, l)
 		return true
@@ -2234,6 +2652,7 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, status *intent
 	// opMtx; until every one resolves nothing is stored and the pass is
 	// retried.
 	var ledger []db.RheaLedgerEvent
+	var flows []db.RheaPoolFlow
 	ledgerMCA := result.MCA
 	if ledgerMCA == "" && !op.Creation {
 		ledgerMCA = op.MCA
@@ -2244,8 +2663,16 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, status *intent
 			if ledger, lerr = e.ledgerEvents(ctx, matches[0], matches[0].Subtree(root), op.TokenID, ledgerMCA); lerr != nil {
 				return fmt.Errorf("supply %s delivery %s: %w", op.ID, matches[0].Hash, lerr)
 			}
+			// The delivery's Burrow deposit is the supply's pool flow.
+			if flows, lerr = e.poolFlows(ctx, matches[0], matches[0].Subtree(root), op.TokenID, ledgerMCA); lerr != nil {
+				return fmt.Errorf("supply %s delivery %s: %w", op.ID, matches[0].Hash, lerr)
+			}
 		}
 	}
+	// The delivery is the supply's only phase in the pool: once it is
+	// settled the flows are known.
+	flowsFinal := deliveryFinal && !overBound && (result.State == db.RheaStateSupplied || result.State == db.RheaStatePartial ||
+		result.State == db.RheaStateStranded)
 	var ledgerErr error
 	var proof *db.RheaNoAccountProof
 	if fresh && evidenceFinal && !overBound && len(matches) == 1 && op.Creation && op.NoAccountProof == nil && result.MCA == "" {
@@ -2286,11 +2713,12 @@ func (e *rheaEngine) attributeOp(ctx context.Context, op *RheaOp, status *intent
 			}
 			o.Leg.CreditedTx, o.Leg.CreditedIntent = result.tx, result.intent
 		}
-		added, err := e.storeLedger(o, ledger)
-		if err != nil {
+		had, hadFlows, knew := len(o.Ledger), len(o.PoolFlows), o.PoolFlowsKnown
+		if err := e.storePhase(o, ledger, flows, flowsFinal && !unresolvedState); err != nil {
 			ledgerErr = err
 			return false
 		}
+		added := len(o.Ledger) != had || len(o.PoolFlows) != hadFlows || o.PoolFlowsKnown != knew
 		changed := observedAdded || added || o.State != result.State || o.Notes != result.Reason || o.EvidenceFinal != evidenceFinal
 		o.State = result.State
 		o.Notes = result.Reason

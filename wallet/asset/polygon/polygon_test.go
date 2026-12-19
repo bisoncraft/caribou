@@ -179,7 +179,7 @@ func TestTokenRegistration(t *testing.T) {
 		name string
 	}{
 		{usdcTokenID, "USDC"},
-		{usdtTokenID, "Tether"},
+		{usdtTokenID, "USDT"},
 	}
 	for _, tc := range cases {
 		tok := asset.TokenInfo(tc.id)

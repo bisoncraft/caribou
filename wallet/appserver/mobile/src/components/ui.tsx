@@ -155,8 +155,8 @@ export function CheckRow ({ checked, onChange, disabled, children }: CheckRowPro
   )
 }
 
-export function Spinner ({ gold, small, large }: { gold?: boolean, small?: boolean, large?: boolean }) {
-  return <span className={`spin${gold ? ' gold' : ''}${small ? ' sm' : ''}${large ? ' lg' : ''}`} aria-hidden='true' />
+export function Spinner ({ gold, small, large, className }: { gold?: boolean, small?: boolean, large?: boolean, className?: string }) {
+  return <span className={`spin${gold ? ' gold' : ''}${small ? ' sm' : ''}${large ? ' lg' : ''}${className ? ` ${className}` : ''}`} aria-hidden='true' />
 }
 
 interface PasswordFieldProps {
@@ -321,6 +321,9 @@ interface SlideToConfirmProps {
   // resetKey names the figures being confirmed. A change cancels a drag in
   // progress and returns the thumb.
   resetKey?: string
+  // onDrop is called when a change of resetKey drops a drag in progress,
+  // so the screen can say why the thumb went back.
+  onDrop?: () => void
 }
 
 // releaseCommits decides whether a drag released at x, of travel t, commits:
@@ -335,17 +338,20 @@ export function releaseCommits (dragKey: string | undefined, resetKey: string | 
 // SlideToConfirm is a deliberate-confirmation control for actions that move
 // funds: drag the thumb across the track to commit. A release short of the
 // threshold springs back, and a tap only nudges the thumb as a hint, so a
-// stray touch can never commit. The thumb is an adjustable slider for
+// stray touch can never commit. A drag follows the one pointer that started
+// it: another pointer's moves and lifts are ignored, a lost capture ends the
+// drag without committing, and the position at the lift decides. The thumb is an adjustable slider for
 // assistive technology and keyboards: arrow keys step it, and reaching the end
 // commits. It returns to the start whenever it is not busy and not held (for
 // example after a failed attempt).
-export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, resetKey }: SlideToConfirmProps) {
+export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, resetKey, onDrop }: SlideToConfirmProps) {
   const trackRef = useRef<HTMLDivElement | null>(null)
   const [x, setX] = useState(0)
   const [dragging, setDragging] = useState(false)
   const xRef = useRef(0)
-  // key is the resetKey the drag began on.
-  const dragRef = useRef<{ startX: number, from: number, moved: boolean, key?: string } | null>(null)
+  // key is the resetKey the drag began on, and pointerId the pointer that
+  // began it.
+  const dragRef = useRef<{ startX: number, from: number, moved: boolean, key?: string, pointerId: number } | null>(null)
   const nudgeRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const inert = Boolean(disabled || busy)
 
@@ -364,14 +370,18 @@ export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, re
   // key the drag began on with the current one, so a release handled before
   // this effect runs cannot confirm figures that changed under the thumb.
   const keyRef = useRef(resetKey)
+  const onDropRef = useRef(onDrop)
+  onDropRef.current = onDrop
   useEffect(() => {
     if (keyRef.current === resetKey) return
     keyRef.current = resetKey
     if (busyRef.current) return
     clearTimeout(nudgeRef.current)
+    const held = dragRef.current !== null
     dragRef.current = null
     setDragging(false)
     move(0)
+    if (held) onDropRef.current?.()
   }, [resetKey])
   useEffect(() => {
     mountedRef.current = true
@@ -386,27 +396,31 @@ export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, re
   }
 
   const onPointerDown = (e: ReactPointerEvent<HTMLSpanElement>) => {
-    if (inert) return
+    if (inert || dragRef.current) return
     clearTimeout(nudgeRef.current)
     e.currentTarget.setPointerCapture(e.pointerId)
-    dragRef.current = { startX: e.clientX, from: xRef.current, moved: false, key: resetKey }
+    dragRef.current = { startX: e.clientX, from: xRef.current, moved: false, key: resetKey, pointerId: e.pointerId }
     setDragging(true)
   }
 
   const onPointerMove = (e: ReactPointerEvent<HTMLSpanElement>) => {
     const d = dragRef.current
-    if (!d) return
+    if (!d || e.pointerId !== d.pointerId) return
     const dx = e.clientX - d.startX
     if (Math.abs(dx) > 4) d.moved = true
     move(Math.min(travel(), Math.max(0, d.from + dx)))
   }
 
-  const onPointerUp = () => {
+  const onPointerUp = (e: ReactPointerEvent<HTMLSpanElement>) => {
     const d = dragRef.current
-    if (!d) return
+    if (!d || e.pointerId !== d.pointerId) return
     dragRef.current = null
     setDragging(false)
     const t = travel()
+    // The lift's own position decides, not the last move.
+    const dx = e.clientX - d.startX
+    if (Math.abs(dx) > 4) d.moved = true
+    move(Math.min(t, Math.max(0, d.from + dx)))
     if (!d.moved) {
       // A tap: nudge as a hint that the thumb slides.
       move(12)
@@ -414,15 +428,26 @@ export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, re
     } else if (releaseCommits(d.key, resetKey, xRef.current, t, Boolean(disabled || busy))) {
       commit()
     } else {
+      // A release past the threshold whose figures changed before the
+      // reset effect ran is a drop too.
+      const dropped = d.key !== resetKey && xRef.current >= t * COMMIT_AT
       move(0)
+      if (dropped) onDropRef.current?.()
     }
   }
 
-  const onPointerCancel = () => {
+  // The drag's own pointer cancelled, or its capture lost while it is
+  // still down, ends the drag without committing. Another pointer's leaves
+  // it be. After a lift the drag is already over.
+  const endDrag = (e: ReactPointerEvent<HTMLSpanElement>) => {
+    const d = dragRef.current
+    if (!d || e.pointerId !== d.pointerId) return
     dragRef.current = null
     setDragging(false)
     move(0)
   }
+  const onPointerCancel = endDrag
+  const onLostPointerCapture = endDrag
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLSpanElement>) => {
     if (inert) return
@@ -481,6 +506,7 @@ export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, re
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerCancel}
+        onLostPointerCapture={onLostPointerCapture}
         onKeyDown={onKeyDown}
       >
         {busy ? <span className='spin on-fill' aria-hidden='true' /> : <Icon name='chevron-left' className='mirror' />}

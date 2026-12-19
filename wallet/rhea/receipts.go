@@ -557,6 +557,10 @@ func (t *TxTree) FTTransfers() ([]*FTTransfer, error) {
 // increase_collateral, and similar.
 type BurrowEvent struct {
 	ReceiptID string
+	// LogIndex and ItemIndex place the event among its receipt's logs and
+	// the item among the event's data.
+	LogIndex  int
+	ItemIndex int
 	Event     string
 	AccountID string
 	TokenID   string
@@ -581,7 +585,7 @@ func (t *TxTree) BurrowEvents(burrow string) ([]*BurrowEvent, error) {
 		Amount    string `json:"amount"`
 	}
 	var out []*BurrowEvent
-	err := eventItems(t, burrow, "burrow", "", func(e *Event, _ int, it *item) error {
+	err := eventItems(t, burrow, "burrow", "", func(e *Event, idx int, it *item) error {
 		if it.AccountID == "" || it.TokenID == "" || it.Amount == "" {
 			return nil
 		}
@@ -589,7 +593,8 @@ func (t *TxTree) BurrowEvents(burrow string) ([]*BurrowEvent, error) {
 		if err != nil {
 			return err
 		}
-		out = append(out, &BurrowEvent{ReceiptID: e.ReceiptID, Event: e.Event, AccountID: it.AccountID, TokenID: it.TokenID, Amount: amt})
+		out = append(out, &BurrowEvent{ReceiptID: e.ReceiptID, LogIndex: e.LogIndex, ItemIndex: idx, Event: e.Event,
+			AccountID: it.AccountID, TokenID: it.TokenID, Amount: amt})
 		return nil
 	})
 	return out, err

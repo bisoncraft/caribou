@@ -81,7 +81,7 @@ type Step = 'to' | 'amount'
 // sendableAssets lists the assets with a spendable balance, highest fiat
 // value first.
 function sendableAssets (): TickerAsset[] {
-  return (app.tickerList ?? []).filter(item => item.avail > 0).sort(compareByFiatValue)
+  return (app.tickerList ?? []).filter(item => item.spendable > 0).sort(compareByFiatValue)
 }
 
 // Send walks asset -> network -> recipient -> amount -> review. The shared
@@ -125,7 +125,7 @@ export default function Send ({ ticker, assetID }: SendProps) {
   }
 
   const balanceDetail = (x: TickerAsset) => (
-    <span className='mono grey fs14'>{Doc.formatConventionalValue(x.avail, x.precision)} {x.ticker}</span>
+    <span className='mono grey fs14'>{Doc.formatConventionalValue(x.spendable, x.precision)} {x.ticker}</span>
   )
 
   const pickers = (

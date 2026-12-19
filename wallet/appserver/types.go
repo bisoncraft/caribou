@@ -6,6 +6,7 @@ package appserver
 import (
 	"github.com/bisoncraft/caribou/util/encode"
 	pi "github.com/bisoncraft/caribou/util/politeia/pitypes"
+	"github.com/bisoncraft/caribou/wallet/core"
 )
 
 // standardResponse is a basic API response when no data needs to be returned.
@@ -13,6 +14,8 @@ type standardResponse struct {
 	OK   bool   `json:"ok"`
 	Msg  string `json:"msg,omitempty"`
 	Code *int   `json:"code,omitempty"`
+	// Details are a lending refusal's figures, beside its code.
+	Details *core.RheaErrorDetails `json:"details,omitempty"`
 }
 
 // simpleAck is a plain standardResponse with "ok" = true.

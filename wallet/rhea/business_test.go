@@ -392,11 +392,11 @@ func TestSignWithdraw(t *testing.T) {
 
 func TestRelayerFee(t *testing.T) {
 	tests := []struct {
-		name      string
-		gasFee    int64
-		nearValue int64
-		deposits  int
-		want      int64
+		name     string
+		gasFee   int64
+		perNEAR  int64
+		deposits int
+		want     int64
 	}{
 		// USDC: 0.001 USDC base fee plus 0.00125 NEAR at 3 USDC/NEAR.
 		{"usdc one deposit", 1000, 3_000_000, 1, 1000 + 3750},
@@ -404,9 +404,12 @@ func TestRelayerFee(t *testing.T) {
 		{"zec", 300, 300_000, 1, 300 + 375},
 		{"rounds up", 0, 1, 1, 1},
 		{"no deposits", 1000, 3_000_000, 0, 1000},
+		// A mainnet withdrawal through RHEA's site: GAS_FEE 3000 and
+		// 0.00125 NEAR at 2.168 USD per NEAR and 1 USD per USDC.
+		{"site withdrawal", 3000, 2_168_000, 1, 5710},
 	}
 	for _, tt := range tests {
-		got, err := RelayerFee(big.NewInt(tt.gasFee), big.NewInt(tt.nearValue), tt.deposits)
+		got, err := RelayerFee(big.NewInt(tt.gasFee), big.NewInt(tt.perNEAR), tt.deposits)
 		if err != nil || got.Int64() != tt.want {
 			t.Fatalf("%s: RelayerFee = %v, %v; want %d", tt.name, got, err, tt.want)
 		}

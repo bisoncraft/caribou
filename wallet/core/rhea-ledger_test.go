@@ -403,7 +403,7 @@ func TestRheaLedgerSweepPreview(t *testing.T) {
 	if pv.Attributed != "500000" || pv.Recovered != "500000" {
 		t.Fatalf("preview %+v", pv)
 	}
-	op, err := r.rig.core.RheaSweepExecute(tPW, usdcTokenForTest, nil, "", 0, sweepGasFeeNEAR)
+	op, err := testSweepExecute(r.rig.core, tPW, usdcTokenForTest, nil, "", 0, sweepGasFeeNEAR)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -447,7 +447,7 @@ func TestRheaLedgerSweepPreview(t *testing.T) {
 // return land in their own blocks, at the heights given, and resolves it.
 func runSweepAt(t *testing.T, r *withdrawRig, hash, amount, used string, out, back uint64) *RheaOp {
 	t.Helper()
-	s, err := r.rig.core.RheaSweepExecute(tPW, usdcTokenForTest, nil, "", 0, sweepGasFeeNEAR)
+	s, err := testSweepExecute(r.rig.core, tPW, usdcTokenForTest, nil, "", 0, sweepGasFeeNEAR)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +512,7 @@ func TestRheaLedgerOverlappingSweepsFlow(t *testing.T) {
 func TestRheaLedgerLateEarlierWithdrawal(t *testing.T) {
 	r := newSweepRig(t)
 	storeStrandedSupply(t, r, "old", "1000000", 100)
-	w, err := r.rig.core.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
+	w, err := testWithdrawExecute(r.rig.core, tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -677,7 +677,7 @@ func TestRheaLedgerConflictFastPath(t *testing.T) {
 func TestRheaLedgerSweepRefund(t *testing.T) {
 	r := newSweepRig(t)
 	r.chain.blockHeights = map[string]uint64{"b": 100, "payout-block": 200}
-	op, err := r.rig.core.RheaSweepExecute(tPW, usdcTokenForTest, sweepDest(), "", 4950000, sweepOutFee)
+	op, err := testSweepExecute(r.rig.core, tPW, usdcTokenForTest, sweepDest(), "", 4950000, sweepOutFee)
 	if err != nil {
 		t.Fatal(err)
 	}

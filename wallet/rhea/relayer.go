@@ -116,6 +116,7 @@ func (c *RelayerClient) do(ctx context.Context, method, path string, body, out a
 		return fmt.Errorf("%s response exceeds the %d-byte limit", path, relayerResponseLimit)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		c.log.Warnf("%s %s: HTTP %d: %s", method, path, resp.StatusCode, ErrorText(string(respBody)))
 		return fmt.Errorf("HTTP status %d from %s: %s", resp.StatusCode, path, ErrorText(string(respBody)))
 	}
 	if err := json.Unmarshal(respBody, out); err != nil {
@@ -219,6 +220,7 @@ func (c *RelayerClient) Submit(ctx context.Context, mcaID string, req *SignedReq
 		return "", errors.New("relayer reply lacks a code")
 	}
 	if *resp.Code != 0 {
+		c.log.Warnf("Relay refused the business for %s: code %d: %s", mcaID, *resp.Code, ErrorText(resp.Msg))
 		return "", &RelayerError{Code: *resp.Code, Msg: ErrorText(resp.Msg)}
 	}
 	if resp.Data == "" {

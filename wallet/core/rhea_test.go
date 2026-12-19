@@ -359,6 +359,87 @@ type rheaTestRig struct {
 	now     time.Time
 }
 
+// testApprove registers an approval for kind with the inputs set gives,
+// as a preview would, and returns its previewID. A supply without a shown
+// fee gets one no estimate rises past.
+func testApprove(c *Core, kind string, set func(*rheaApproval)) (string, error) {
+	eng, err := c.rheaEngine()
+	if err != nil {
+		return "", err
+	}
+	direction := db.RheaToWallet
+	if kind == db.RheaOpSupply {
+		direction = db.RheaIntoPool
+	}
+	id, _, err := c.approve(eng, kind, direction, func(ap *rheaApproval) {
+		set(ap)
+		if a := ap.supply; a != nil && a.fee == nil {
+			feeAsset := a.sourceAssetID
+			if tkn := asset.TokenInfo(feeAsset); tkn != nil {
+				feeAsset = tkn.NetworkID
+			}
+			a.fee = &RheaNetworkFee{AssetID: feeAsset, Amount: 1 << 40}
+		}
+	})
+	return id, err
+}
+
+// testSupplyExecute executes a supply with the given inputs and bounds
+// through an approval registered for them.
+func testSupplyExecute(c *Core, pw []byte, sourceAssetID uint32, tokenID string, atoms uint64, minDelivered string, creating bool, maxCreationFee string) (*RheaOp, error) {
+	id, err := testApprove(c, db.RheaOpSupply, func(ap *rheaApproval) {
+		ap.supply = &rheaSupplyArgs{sourceAssetID: sourceAssetID, tokenID: tokenID, atoms: atoms,
+			minDelivered: minDelivered, creating: creating, maxCreationFee: maxCreationFee}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return c.RheaSupplyExecute(id, RheaPW(pw))
+}
+
+// testWithdrawExecute executes a withdrawal of a net amount through an
+// approval registered for it.
+func testWithdrawExecute(c *Core, pw []byte, tokenID string, destAssetID uint32, amount string, minAtomsOut uint64, maxFee string) (*RheaOp, error) {
+	return testWithdraw(c, pw, tokenID, destAssetID, amount, false, minAtomsOut, maxFee)
+}
+
+// testWithdrawGrossExecute is testWithdrawExecute for a gross amount.
+func testWithdrawGrossExecute(c *Core, pw []byte, tokenID string, destAssetID uint32, amount string, minAtomsOut uint64, maxFee string) (*RheaOp, error) {
+	return testWithdraw(c, pw, tokenID, destAssetID, amount, true, minAtomsOut, maxFee)
+}
+
+func testWithdraw(c *Core, pw []byte, tokenID string, destAssetID uint32, amount string, gross bool, minAtomsOut uint64, maxFee string) (*RheaOp, error) {
+	id, err := testApprove(c, db.RheaOpWithdraw, func(ap *rheaApproval) {
+		ap.withdraw = &rheaWithdrawArgs{tokenID: tokenID, destAssetID: destAssetID, amount: amount,
+			gross: gross, minAtomsOut: minAtomsOut, maxFee: maxFee}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return c.RheaWithdrawExecute(id, RheaPW(pw))
+}
+
+// testSweepExecute executes a sweep through an approval registered for its
+// inputs.
+func testSweepExecute(c *Core, pw []byte, tokenID string, destAssetID *uint32, amount string, minAtomsOut uint64, maxFee string) (*RheaOp, error) {
+	if amount == "" {
+		// The whole plain balance, as a preview gives it.
+		pv, err := c.RheaSweepPreview(c.ctx, tokenID, destAssetID, "")
+		if err != nil {
+			return nil, err
+		}
+		amount = pv.Amount
+	}
+	id, err := testApprove(c, db.RheaOpSweep, func(ap *rheaApproval) {
+		ap.sweep = &rheaSweepArgs{tokenID: tokenID, destAssetID: destAssetID, amount: amount,
+			minAtomsOut: minAtomsOut, maxFee: maxFee}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return c.RheaSweepExecute(id, RheaPW(pw))
+}
+
 func newRheaTestRig(t *testing.T) *rheaTestRig {
 	r := &rheaTestRig{
 		chain:   newFakeRheaChain(t),
@@ -488,22 +569,28 @@ func TestRheaAdmission(t *testing.T) {
 		name       string
 		mutate     func(in *rheaAdmissionInput)
 		unresolved bool
+		code       string
 	}{
-		{"not found", func(in *rheaAdmissionInput) { in.discovery = RheaNone }, false},
-		{"unavailable", func(in *rheaAdmissionInput) { in.discovery = RheaUnavailable }, false},
-		{"multiple", func(in *rheaAdmissionInput) { in.discovery = RheaMultiple }, false},
-		{"no account record", func(in *rheaAdmissionInput) { in.account = nil }, false},
+		{"not found", func(in *rheaAdmissionInput) { in.discovery = RheaNone }, false, RheaAdmitDiscovery},
+		{"unavailable", func(in *rheaAdmissionInput) { in.discovery = RheaUnavailable }, false, RheaAdmitDiscovery},
+		{"multiple", func(in *rheaAdmissionInput) { in.discovery = RheaMultiple }, false, RheaAdmitDiscovery},
+		{"no account record", func(in *rheaAdmissionInput) { in.account = nil }, false, RheaAdmitNoRecord},
 		{"window not passed", func(in *rheaAdmissionInput) {
 			in.account.FirstSeenTime = rheaTestBlockTime.Add(-rhea.MaxDeadlineWindow - rheaWindowMargin)
-		}, false},
-		{"nonces unverified", func(in *rheaAdmissionInput) { in.account.VerifiedBelow = 88 }, true},
-		{"nothing verified", func(in *rheaAdmissionInput) { in.account.VerifiedBelow = 0 }, true},
-		{"checkpoint above nonce", func(in *rheaAdmissionInput) { in.account.VerifiedBelow = 91 }, true},
-		{"clock ahead", func(in *rheaAdmissionInput) { in.now = rheaTestBlockTime.Add(rhea.MaxClockSkew + time.Second) }, false},
-		{"clock behind", func(in *rheaAdmissionInput) { in.now = rheaTestBlockTime.Add(-rhea.MaxClockSkew - time.Second) }, false},
+		}, false, RheaAdmitWindow},
+		{"nonces unverified", func(in *rheaAdmissionInput) { in.account.VerifiedBelow = 88 }, true, RheaAdmitGap},
+		{"nothing verified", func(in *rheaAdmissionInput) { in.account.VerifiedBelow = 0 }, true, RheaAdmitGap},
+		{"nonces unverified within the window", func(in *rheaAdmissionInput) {
+			// The window alone says why, and the gap still asks for a walk.
+			in.account.VerifiedBelow = 88
+			in.account.FirstSeenTime = rheaTestBlockTime.Add(-rhea.MaxDeadlineWindow - rheaWindowMargin)
+		}, true, RheaAdmitWindow},
+		{"checkpoint above nonce", func(in *rheaAdmissionInput) { in.account.VerifiedBelow = 91 }, true, RheaAdmitCheckpoint},
+		{"clock ahead", func(in *rheaAdmissionInput) { in.now = rheaTestBlockTime.Add(rhea.MaxClockSkew + time.Second) }, false, RheaAdmitClock},
+		{"clock behind", func(in *rheaAdmissionInput) { in.now = rheaTestBlockTime.Add(-rhea.MaxClockSkew - time.Second) }, false, RheaAdmitClock},
 		{"pending business", func(in *rheaAdmissionInput) {
 			in.activeOps = []*db.RheaOp{{ID: "op", MCA: rheaTestMCA, Kind: db.RheaOpWithdraw, State: db.RheaStateSubmitUnknown}}
-		}, false},
+		}, false, RheaAdmitPending},
 	}
 	for _, tt := range tests {
 		in := base()
@@ -514,6 +601,9 @@ func TestRheaAdmission(t *testing.T) {
 		}
 		if adm.RecoveryUnresolved != tt.unresolved {
 			t.Errorf("%s: recovery unresolved %t, want %t", tt.name, adm.RecoveryUnresolved, tt.unresolved)
+		}
+		if len(adm.Codes) != len(adm.Reasons) || len(adm.Codes) != 1 || adm.Codes[0] != tt.code {
+			t.Errorf("%s: codes %v for reasons %v, want [%s]", tt.name, adm.Codes, adm.Reasons, tt.code)
 		}
 	}
 	// A fresh MCA at nonce 0 needs no history.
@@ -538,7 +628,8 @@ func TestRheaAdmission(t *testing.T) {
 	in.nonce = 92
 	in.localNonces = map[uint64]string{90: "a", 91: "b"}
 	adm := rheaAdmission(in)
-	if adm.Open || adm.RecoveryUnresolved || len(adm.Reasons) != 1 || !strings.Contains(adm.Reasons[0], "verifying the last operation (a, b)") {
+	if adm.Open || adm.RecoveryUnresolved || len(adm.Reasons) != 1 || !strings.Contains(adm.Reasons[0], "verifying the last operation (a, b)") ||
+		len(adm.Codes) != 1 || adm.Codes[0] != RheaAdmitVerifying {
 		t.Fatalf("own operations: %+v", adm)
 	}
 	in.localNonces = map[uint64]string{91: "b"}
@@ -783,9 +874,11 @@ func TestRheaAccountView(t *testing.T) {
 		t.Fatalf("unlisted holdings %+v", view.Unlisted)
 	}
 	// Just discovered: the signature window has not passed and no nonce
-	// is verified, so the gate is closed and a walk is requested.
+	// is verified, so the gate is closed, for the window alone, and a walk
+	// is requested.
 	adm := view.Admission
-	if adm.Open || !adm.RecoveryUnresolved || adm.WindowOpensAt == nil || len(adm.Reasons) != 2 {
+	if adm.Open || !adm.RecoveryUnresolved || adm.WindowOpensAt == nil || len(adm.Reasons) != 1 ||
+		strings.Join(adm.Codes, ",") != RheaAdmitWindow {
 		t.Fatalf("admission %+v", adm)
 	}
 	select {
@@ -1044,26 +1137,34 @@ func TestRheaRefreshNeedsEngagement(t *testing.T) {
 		t.Fatalf("engaged refresh did not run")
 	}
 
-	// So does an active operation, or opening the account view.
+	// So does a stored operation for one of the identities, or opening the
+	// account view.
 	r = newRheaTestRig(t)
-	_ = r.db.StoreRheaOp(&db.RheaOp{ID: "op", Kind: db.RheaOpSupply, State: db.IntentsStateDepositSent})
-	if !r.eng.engaged(r.ids) {
+	_ = r.db.StoreRheaOp(&db.RheaOp{ID: "op", Kind: db.RheaOpSupply, State: db.IntentsStateDepositSent, Identity: string(r.ids[0].Identity)})
+	if !mustEngaged(t, r.eng, r.ids) {
 		t.Fatalf("active operation did not engage")
 	}
+	// Another seed's operation does not.
 	r = newRheaTestRig(t)
-	if r.eng.engaged(r.ids) {
+	_ = r.db.StoreRheaOp(&db.RheaOp{ID: "op", Kind: db.RheaOpSupply, State: db.IntentsStateDepositSent, Identity: "7e5f4552091a69125d5dfcb7b8c2659029395bdf"})
+	if mustEngaged(t, r.eng, r.ids) {
+		t.Fatalf("another identity's operation engaged")
+	}
+	r = newRheaTestRig(t)
+	if mustEngaged(t, r.eng, r.ids) {
 		t.Fatalf("engaged with no history")
 	}
 	if _, err := r.eng.account(ctx); err != nil {
 		t.Fatalf("account: %v", err)
 	}
-	if !r.eng.engaged(r.ids) {
+	if !mustEngaged(t, r.eng, r.ids) {
 		t.Fatalf("account view did not engage")
 	}
 	r = newRheaTestRig(t)
 	r.db.rheaErr = errors.New("db down")
-	if r.eng.engaged(r.ids) {
-		t.Fatalf("engaged on a database error")
+	// A database error is reported, never read as lending unused.
+	if engaged, err := r.eng.engaged(r.ids); err == nil || engaged {
+		t.Fatalf("database error: engaged %t, %v", engaged, err)
 	}
 }
 
@@ -1076,9 +1177,46 @@ func TestRheaMarkets(t *testing.T) {
 	if len(view.Markets) != len(rhea.Mainnet.Markets) || view.Block.Hash != rheaTestBlockHash {
 		t.Fatalf("markets %+v", view)
 	}
+	if view.ContractMode != rhea.ContractRunning || view.ContractModeUnavailable != "" {
+		t.Fatalf("contract mode %q (%s)", view.ContractMode, view.ContractModeUnavailable)
+	}
 	usdc := view.Markets[0]
 	if usdc.Symbol != "USDC" || usdc.Decimals != 6 || usdc.ExtraDecimals != 12 || !usdc.CanDeposit || !usdc.CanWithdraw {
 		t.Fatalf("USDC market %+v", usdc)
+	}
+	// From 2026-04-29 the markets' flags were on while the contract was
+	// still in Maintenance: no market then accepts deposits, and
+	// withdrawals follow each market's flag.
+	cfgKey := rheaCanonArgs(t, []byte(`{}`))
+	origCfg := string(r.chain.views[rhea.Mainnet.Burrow+" get_config "+cfgKey])
+	r.chain.setView(rhea.Mainnet.Burrow, "get_config", `{}`, strings.Replace(origCfg, `"contract_mode":"Running"`, `"contract_mode":"Maintenance"`, 1))
+	if view, err = r.eng.markets(context.Background()); err != nil {
+		t.Fatalf("markets in maintenance: %v", err)
+	}
+	if view.ContractMode != rhea.ContractMaintenance {
+		t.Fatalf("contract mode %q", view.ContractMode)
+	}
+	for _, mk := range view.Markets {
+		if mk.CanDeposit || !mk.CanWithdraw || mk.Unavailable != "" {
+			t.Fatalf("market in maintenance %+v", mk)
+		}
+	}
+	// An unreadable mode closes deposits too, and is reported.
+	r.chain.setView(rhea.Mainnet.Burrow, "get_config", `{}`, strings.Replace(origCfg, `"contract_mode":"Running",`, ``, 1))
+	if view, err = r.eng.markets(context.Background()); err != nil {
+		t.Fatalf("markets without a mode: %v", err)
+	}
+	if view.ContractMode != "" || !strings.Contains(view.ContractModeUnavailable, "contract_mode") {
+		t.Fatalf("missing mode read as %q (%s)", view.ContractMode, view.ContractModeUnavailable)
+	}
+	for _, mk := range view.Markets {
+		if mk.CanDeposit || !mk.CanWithdraw {
+			t.Fatalf("market without a mode %+v", mk)
+		}
+	}
+	r.chain.setView(rhea.Mainnet.Burrow, "get_config", `{}`, origCfg)
+	if view, err = r.eng.markets(context.Background()); err != nil {
+		t.Fatalf("markets: %v", err)
 	}
 	if usdc.Supplied != "12119320531471" || usdc.Borrowed != "10647947794480" || usdc.SupplyHeadroom != "47880679468528" {
 		t.Fatalf("USDC amounts %+v", usdc)
@@ -1278,24 +1416,32 @@ func TestRheaWalkBounds(t *testing.T) {
 	}
 }
 
-// TestRheaInferredOpEngages checks that a supply whose leg was inferred
-// FAILED keeps the engine engaged until the inference is retired.
-func TestRheaInferredOpEngages(t *testing.T) {
+// TestRheaFinishedOpEngages checks that a stored operation engages the
+// engine whatever its state: a first supply that finished before discovery
+// recorded the account is still lending use after a restart.
+func TestRheaFinishedOpEngages(t *testing.T) {
 	r := newRheaTestRig(t)
-	op := &db.RheaOp{ID: "op", Kind: db.RheaOpSupply, State: "FAILED",
+	op := &db.RheaOp{ID: "op", Kind: db.RheaOpSupply, State: "FAILED", Identity: string(r.ids[0].Identity),
 		Leg: &db.RheaLeg{Inferred: true, InferredFrom: "PENDING_DEPOSIT"}}
 	if err := r.db.StoreRheaOp(op); err != nil {
 		t.Fatal(err)
 	}
-	if !r.eng.engaged(r.ids) {
+	if !mustEngaged(t, r.eng, r.ids) {
 		t.Fatalf("inferred FAILED supply did not engage")
 	}
 	op.RetireInference()
 	if err := r.db.StoreRheaOp(op); err != nil {
 		t.Fatal(err)
 	}
-	if r.eng.engaged(r.ids) {
-		t.Fatalf("retired supply still engages")
+	if !mustEngaged(t, r.eng, r.ids) {
+		t.Fatalf("retired supply no longer engages")
+	}
+	op.State, op.Creation = db.RheaStateSupplied, true
+	if err := r.db.StoreRheaOp(op); err != nil {
+		t.Fatal(err)
+	}
+	if !mustEngaged(t, r.eng, r.ids) {
+		t.Fatalf("finished first supply does not engage")
 	}
 }
 
@@ -1306,5 +1452,58 @@ func TestRheaAccountViewBlockMismatch(t *testing.T) {
 	r.chain.accounts[rheaTestMCA].BlockHash = "OTHERHASH"
 	if _, err := r.eng.account(context.Background()); err == nil || !strings.Contains(err.Error(), "OTHERHASH") {
 		t.Fatalf("account state from another block: %v", err)
+	}
+}
+
+// mustEngaged returns engaged, failing the test on a database error.
+func mustEngaged(t *testing.T, e *rheaEngine, ids []rheaIdentity) bool {
+	t.Helper()
+	ok, err := e.engaged(ids)
+	if err != nil {
+		t.Fatalf("engaged: %v", err)
+	}
+	return ok
+}
+
+func TestRheaWalkBackoff(t *testing.T) {
+	r := newRheaTestRig(t)
+	e := r.eng
+	const mca = rheaTestMCA
+	if !e.walkDue(mca, 3, 1) {
+		t.Fatal("first walk not due")
+	}
+	fail := errors.New("unresolved")
+	if next := e.walkDone(mca, 3, 1, fail); !next.Equal(r.now.Add(rheaWalkBackoffMin)) {
+		t.Fatalf("first retry at %v", next)
+	}
+	if e.walkDue(mca, 3, 1) {
+		t.Fatal("due during the back-off")
+	}
+	// The nonce or the checkpoint moving makes the walk due at once.
+	if !e.walkDue(mca, 4, 1) {
+		t.Fatal("not due after the nonce moved")
+	}
+	e.walkDone(mca, 4, 1, fail)
+	if !e.walkDue(mca, 4, 2) {
+		t.Fatal("not due after the checkpoint moved")
+	}
+	// The delay doubles up to its cap.
+	var delay time.Duration
+	for i := 0; i < 12; i++ {
+		next := e.walkDone(mca, 5, 2, fail)
+		delay = next.Sub(r.now)
+	}
+	if delay != rheaWalkBackoffMax {
+		t.Fatalf("delay %v after twelve failures", delay)
+	}
+	r.now = r.now.Add(rheaWalkBackoffMax)
+	if !e.walkDue(mca, 5, 2) {
+		t.Fatal("not due after the delay")
+	}
+	// Success clears it.
+	e.walkDone(mca, 5, 2, fail)
+	e.walkDone(mca, 5, 2, nil)
+	if !e.walkDue(mca, 5, 2) {
+		t.Fatal("not due after a success")
 	}
 }

@@ -26,11 +26,14 @@ interface SwapProps {
   // ticker focuses the form on one asset (useSwapForm's ticker option), as
   // the Sell gold series does to offer a swap into ETH.
   ticker?: string
+  // tickerSide 'buy' puts the focused asset on the receiving side
+  // (useSwapForm's tickerSide option), as a trade for dollars does.
+  tickerSide?: 'buy'
 }
 
 type View = 'form' | 'pick' | 'review' | 'progress'
 
-export default function Swap ({ depositAddress, ticker }: SwapProps) {
+export default function Swap ({ depositAddress, ticker, tickerSide }: SwapProps) {
   const close = () => app.setForm({ form: '', data: {} })
 
   const [view, setView] = useState<View>(depositAddress ? 'progress' : 'form')
@@ -49,7 +52,7 @@ export default function Swap ({ depositAddress, ticker }: SwapProps) {
   const { swap, setSwap, refresh: refreshSwap } = useSwapRecord(depositAddress)
 
   const {
-    assets, assetsErr, sellID, buyID, sellAsset, buyAsset, sellAvail, buyAvail,
+    assets, assetsErr, focusNote, sellID, buyID, sellAsset, buyAsset, sellAvail, buyAvail,
     exactOutput, slippageBps, setSlippageBps,
     preview, previewErr, previewing, depositFeeReady, depositFeeErr, depositFeeText, retryDepositFee,
     requirePW, pw, setPW, executing, execErr, setExecErr, canExecute,
@@ -60,6 +63,7 @@ export default function Swap ({ depositAddress, ticker }: SwapProps) {
   } = useSwapForm({
     liveView: view === 'form' || view === 'review' ? view : null,
     ticker,
+    tickerSide,
     onExecuted: s => {
       setSwap(s)
       setView('progress')
@@ -527,6 +531,7 @@ export default function Swap ({ depositAddress, ticker }: SwapProps) {
           </div>
         </div>
         {previewErr && <div role="alert" className="warncolor fs12 pt-2 text-center">{previewErr}</div>}
+        {focusNote && <div role="alert" className="warncolor fs12 pt-2 text-center">{focusNote}</div>}
       </div>
 
       <div className="flex-stretch-column px-3 pb-3 pt-2">
