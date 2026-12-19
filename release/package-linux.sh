@@ -43,6 +43,7 @@ deb_shlibdeps() {
 
 # ---------------------------------------------------------------------------
 stage_build() {
+	need_go
 	local out=/work/linux stage=/work/linux/stage
 	rm -rf "$out"
 	mkdir -p "$stage"

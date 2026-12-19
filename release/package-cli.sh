@@ -42,6 +42,7 @@ xmr_lib_file() {
 
 # ---------------------------------------------------------------------------
 stage_build() {
+	need_go
 	local out=/work/cli
 	rm -rf "$out"
 	mkdir -p "$out"

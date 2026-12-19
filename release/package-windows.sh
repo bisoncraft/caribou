@@ -29,6 +29,7 @@ USAGE
 
 # ---------------------------------------------------------------------------
 stage_build() {
+	need_go
 	local out=/work/windows stage=/work/windows/stage
 	rm -rf "$out"
 	mkdir -p "$stage"
