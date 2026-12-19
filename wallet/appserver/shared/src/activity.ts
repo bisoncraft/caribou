@@ -1,6 +1,6 @@
 import { postJSON } from './http'
 import app from './application'
-import { WalletTransaction } from './registry'
+import { CoreNote, WalletNote, WalletSyncNote, WalletTransaction } from './registry'
 import { TickerAsset, isVariantActive, networkID } from './assets'
 import { TxType, TxRowItem, variantForTx } from './tx'
 import { IntentsSwap, StateExpired, StateDepositFailed, swapIsActive, relateTxToSwaps } from './intents'
@@ -11,6 +11,33 @@ import { IntentsSwap, StateExpired, StateDepositFailed, swapIsActive, relateTxTo
 // framework-free core shared by the desktop and mobile Activity views.
 
 export type ActivityFilter = 'all' | 'sent' | 'received' | 'swapped'
+
+// refetchesTxList reports whether a core note can change a transaction list
+// and calls for a refetch: a transaction note, or a sync note that reports
+// the wallet synced. A UTXO wallet records the history it finds on its
+// first sync, and again after a rescan, without a transaction note for each
+// row, so the synced note is how a list learns of them. With assetIDs, only
+// notes for those assets count, such as the variants of one ticker.
+export function refetchesTxList (note: CoreNote, assetIDs?: number[]): boolean {
+  let assetID: number
+  switch (note.type) {
+    case 'walletnote': {
+      const payload = (note as WalletNote).payload
+      if (payload?.route !== 'transaction') return false
+      assetID = payload.assetID
+      break
+    }
+    case 'walletsync': {
+      const n = note as WalletSyncNote
+      if (!n.syncStatus?.synced) return false
+      assetID = n.assetID
+      break
+    }
+    default:
+      return false
+  }
+  return !assetIDs || assetIDs.includes(assetID)
+}
 
 // The filter pills partition the common types; everything exotic (approvals,
 // bridges, tickets, mixes, ...) shows only under All.

@@ -8,6 +8,7 @@ package btc
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -163,9 +164,17 @@ func TestScanFloor(t *testing.T) {
 type snapshotHookDB struct {
 	walletdb.DB
 	afterView func()
+	// beforeView, when set, runs first, and a non-nil result fails the read
+	// without touching the database.
+	beforeView func() error
 }
 
 func (d *snapshotHookDB) View(f func(walletdb.ReadTx) error, reset func()) error {
+	if d.beforeView != nil {
+		if err := d.beforeView(); err != nil {
+			return err
+		}
+	}
 	err := d.DB.View(f, reset)
 	if d.afterView != nil {
 		d.afterView()
@@ -274,7 +283,7 @@ func TestScanFloorArmedAfterSnapshot(t *testing.T) {
 					w.armScanFloor(uint64(tt.late))
 				}
 			}
-			w.scanNewTransactions(tCtx, cursor)
+			w.scanNewTransactions(tCtx, cursor, 0)
 			db.afterView = nil
 			if late == "" {
 				t.Fatal("the scan's snapshot held no transaction")
@@ -284,7 +293,7 @@ func TestScanFloorArmedAfterSnapshot(t *testing.T) {
 					recorded(w, first), recorded(w, late))
 			}
 
-			w.scanNewTransactions(tCtx, cursor)
+			w.scanNewTransactions(tCtx, cursor, 0)
 			if !recorded(w, late) {
 				t.Fatalf("transaction mined at %d, stored after the first scan's snapshot, not recorded by the next scan", tt.late)
 			}
@@ -329,7 +338,7 @@ func TestScanFloorRestoredAfterStoppedScan(t *testing.T) {
 			}
 			// A tip above the cursor, so a stopped scan that advanced the
 			// cursor anyway would show.
-			w.scanNewTransactions(ctx, cursor+1)
+			w.scanNewTransactions(ctx, cursor+1, 0)
 			db.afterView = nil
 			if late == "" {
 				t.Fatal("the scan took no snapshot")
@@ -339,7 +348,7 @@ func TestScanFloorRestoredAfterStoppedScan(t *testing.T) {
 					got, recorded(w, held), cursor)
 			}
 
-			w.scanNewTransactions(tCtx, cursor)
+			w.scanNewTransactions(tCtx, cursor, 0)
 			for _, tx := range []struct {
 				what, txid string
 				height     int32
@@ -352,6 +361,179 @@ func TestScanFloorRestoredAfterStoppedScan(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// storeTx stores msgTx in the wallet's transaction store, mined at height with
+// block time blockTime, or unmined when height is 0, and credits the wallet
+// with the outputs in credits, each mapped to whether it is change, as the
+// chain backend's relevant-transaction notification does. An input that
+// spends an output the store holds as a credit is recorded as a debit.
+func storeTx(t *testing.T, w *NativeWallet, msgTx *wire.MsgTx, height int32, blockTime time.Time, credits map[uint32]bool) *wtxmgr.TxRecord {
+	t.Helper()
+	rec, err := wtxmgr.NewTxRecordFromMsgTx("btc", msgTx, blockTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var block *wtxmgr.BlockMeta
+	if height > 0 {
+		block = &wtxmgr.BlockMeta{
+			Block: wtxmgr.Block{Hash: chainhash.Hash{byte(height), byte(height >> 8), 0xb1}, Height: height},
+			Time:  blockTime,
+		}
+	}
+	err = walletdb.Update(w.btcw.Database(), func(dbtx walletdb.ReadWriteTx) error {
+		ns := dbtx.ReadWriteBucket([]byte("wtxmgr"))
+		if err := w.btcw.TxStore.InsertTx(ns, rec, block); err != nil {
+			return err
+		}
+		for idx, change := range credits {
+			if err := w.btcw.TxStore.AddCredit(ns, rec, block, idx, change); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("storing transaction at height %d: %v", height, err)
+	}
+	return rec
+}
+
+// testPkScript returns a P2WPKH script whose key hash is filled with b.
+func testPkScript(b byte) []byte {
+	return append([]byte{txscript.OP_0, txscript.OP_DATA_20}, bytes.Repeat([]byte{b}, 20)...)
+}
+
+// fundingTx returns a transaction paying value to a script built from seed,
+// spending an outpoint no store holds.
+func fundingTx(seed byte, value int64) *wire.MsgTx {
+	msgTx := wire.NewMsgTx(2)
+	msgTx.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{Hash: chainhash.Hash{seed}}})
+	msgTx.AddTxOut(&wire.TxOut{Value: value, PkScript: testPkScript(seed)})
+	return msgTx
+}
+
+// spendingTx returns a transaction spending output 0 of prev to the given
+// outputs.
+func spendingTx(prev *wtxmgr.TxRecord, outs ...*wire.TxOut) *wire.MsgTx {
+	msgTx := wire.NewMsgTx(2)
+	msgTx.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{Hash: prev.Hash}})
+	for _, o := range outs {
+		msgTx.AddTxOut(o)
+	}
+	return msgTx
+}
+
+// historyRow fetches txid from the master transaction database.
+func historyRow(t *testing.T, w *NativeWallet, txid string) *txdb.WalletTransaction {
+	t.Helper()
+	wt, err := w.txdb.GetTx(txid)
+	if err != nil {
+		t.Fatalf("transaction %s: %v", txid, err)
+	}
+	return wt
+}
+
+// TestFirstPassImport: the first history pass of a session imports what the
+// wallet's transaction store holds, read through ListSinceBlock, and announces
+// nothing per transaction. A mined credit is stored final with its block
+// height and block time, so the pending reconciliation that follows the scan
+// finds nothing to change and emits no TransactionNote. An unmined credit is
+// stored pending and is silent as well. The pass ends with the single
+// history-synced note.
+func TestFirstPassImport(t *testing.T) {
+	w, _ := newScanFloorWallet(t, 0)
+	notes := make(chan asset.WalletNotification, 64)
+	w.emit = asset.NewWalletEmitter(notes, BipID, tLogger)
+	blockTime := time.Unix(1_700_000_000, 0)
+	mined := storeTx(t, w, fundingTx(1, 100_000), 50, blockTime, map[uint32]bool{0: false})
+	unmined := storeTx(t, w, fundingTx(2, 70_000), 0, blockTime, map[uint32]bool{0: false})
+
+	// The steps of a pass, as syncTxHistory runs them.
+	const tip = 60
+	w.scanNewTransactions(tCtx, tip, 0)
+	w.updatePendingTransactions(tCtx, tip)
+
+	got := historyRow(t, w, mined.Hash.String())
+	if got.Type != txdb.Receive || got.Amount != 100_000 || !got.Confirmed || got.BlockNumber != 50 ||
+		got.Timestamp != uint64(blockTime.Unix()) || got.Confirms != nil {
+		t.Fatalf("mined credit = %+v; want a final receive of 100000 at height 50 with its block time", got)
+	}
+	if _, pending := w.pendingTxs[mined.Hash]; pending {
+		t.Fatal("mined credit is tracked as pending")
+	}
+	got = historyRow(t, w, unmined.Hash.String())
+	if got.Type != txdb.Receive || got.Confirmed || got.BlockNumber != 0 || got.Confirms == nil {
+		t.Fatalf("unmined credit = %+v; want a pending receive", got)
+	}
+	if _, pending := w.pendingTxs[unmined.Hash]; !pending {
+		t.Fatal("unmined credit is not tracked as pending")
+	}
+	if c := w.receiveTxLastQuery.Load(); c != tip {
+		t.Fatalf("cursor = %d, want %d", c, tip)
+	}
+
+	var routes []string
+	for len(notes) > 0 {
+		n := <-notes
+		if tn, ok := n.(*asset.TransactionNote); ok {
+			t.Errorf("first pass announced transaction %s", tn.Transaction.ID)
+			continue
+		}
+		b, err := json.Marshal(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r struct{ Route string }
+		if err := json.Unmarshal(b, &r); err != nil {
+			t.Fatal(err)
+		}
+		routes = append(routes, r.Route)
+	}
+	if len(routes) != 1 || routes[0] != "transactionHistorySynced" {
+		t.Fatalf("first pass notes = %v; want only transactionHistorySynced", routes)
+	}
+}
+
+// TestImportSpentReceive: a received output that a later transaction spends is
+// still a receive in the imported history, and the spending transaction is the
+// send, with its fee and without the change paid back to the wallet. A
+// transaction that spends wallet funds to a wallet address that is not change
+// records as a send, as before.
+func TestImportSpentReceive(t *testing.T) {
+	w, _ := newScanFloorWallet(t, 0)
+	blockTime := time.Unix(1_700_000_000, 0)
+
+	received := storeTx(t, w, fundingTx(1, 100_000), 50, blockTime, map[uint32]bool{0: false})
+	send := storeTx(t, w, spendingTx(received,
+		&wire.TxOut{Value: 60_000, PkScript: testPkScript(0x77)},
+		&wire.TxOut{Value: 39_000, PkScript: testPkScript(0x78)},
+	), 55, blockTime, map[uint32]bool{1: true})
+
+	selfFunding := storeTx(t, w, fundingTx(3, 100_000), 51, blockTime, map[uint32]bool{0: false})
+	selfSend := storeTx(t, w, spendingTx(selfFunding,
+		&wire.TxOut{Value: 99_500, PkScript: testPkScript(0x79)},
+	), 56, blockTime, map[uint32]bool{0: false})
+
+	w.scanNewTransactions(tCtx, 60, 0)
+
+	for _, tt := range []struct {
+		what      string
+		txid      string
+		typ       txdb.TransactionType
+		amt, fees uint64
+	}{
+		{"spent receive", received.Hash.String(), txdb.Receive, 100_000, 0},
+		{"send with change", send.Hash.String(), txdb.Send, 60_000, 1_000},
+		{"receive spent by a self-send", selfFunding.Hash.String(), txdb.Receive, 100_000, 0},
+		{"self-send", selfSend.Hash.String(), txdb.Send, 99_500, 500},
+	} {
+		got := historyRow(t, w, tt.txid)
+		if got.Type != tt.typ || got.Amount != tt.amt || got.Fees != tt.fees {
+			t.Errorf("%s = type %d, amount %d, fees %d; want type %d, amount %d, fees %d",
+				tt.what, got.Type, got.Amount, got.Fees, tt.typ, tt.amt, tt.fees)
+		}
 	}
 }
 

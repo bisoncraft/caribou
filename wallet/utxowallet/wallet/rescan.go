@@ -94,6 +94,14 @@ func (b *rescanBatch) merge(job *RescanJob) {
 	b.errChans = append(b.errChans, job.err)
 }
 
+// rescanAborted tells rescanBatchHandler that the rescan RPC for batch
+// failed before its rescan began, so no rescan notification will follow for
+// it. rescanRPCHandler sends it only for an electrum chain client (see
+// there).
+type rescanAborted struct {
+	batch *rescanBatch
+}
+
 // done iterates through all error channels, duplicating sending the error
 // to inform callers that the rescan finished (or could not complete due
 // to an error).
@@ -188,6 +196,30 @@ func (w *Wallet) rescanBatchHandler() {
 					}
 				}
 
+			case *rescanAborted:
+				// rescanRPCHandler sends the batch's error to its callers
+				// once this abort is taken. Retire the batch and start
+				// the next one, as a RescanFinished would, without
+				// reporting a finished rescan.
+				if curBatch != n.batch {
+					log.Warnf("Received rescan abort for a batch " +
+						"that is not running")
+					continue
+				}
+
+				curBatch, nextBatch = nextBatch, nil
+
+				if curBatch != nil {
+					select {
+					case w.rescanBatch <- curBatch:
+					case <-quit:
+						for _, errChan := range curBatch.errChans {
+							errChan <- ErrWalletShuttingDown
+						}
+						return
+					}
+				}
+
 			default:
 				// Unexpected message
 				panic(n)
@@ -259,6 +291,41 @@ out:
 			if err != nil {
 				log.Errorf("Rescan for %d %s failed: %v", numAddrs,
 					noun, err)
+				// rescanBatchHandler retires a batch on its rescan's
+				// RescanFinished, which a failed call may never produce;
+				// the batch would then stay current and every later job
+				// would wait behind it. On electrum, every error
+				// ElectrumClient.Rescan returns comes before it starts
+				// the walk, and the walk is what queues RescanFinished, so
+				// a failed call never also queues a terminal event and the
+				// batch can be retired here. NeutrinoClient.Rescan can
+				// queue RescanFinished and still return an error, so a
+				// neutrino batch is left for that notification.
+				//
+				// The failed batch frees its slot at once. With no other
+				// job, the next startup retry can run without a block or
+				// a completion from the failed call; it still waits for
+				// syncRetryInterval, backend readiness and its own setup.
+				// A job queued behind a startup batch that fails stalls
+				// the startup retry if the queued job launches: the
+				// rotation starts it, but its RescanFinished is read from
+				// the backend only by handleChainNotifications, which is
+				// waiting on the startup retry, and the retry waits
+				// behind the queued job. If the queued job also fails
+				// setup, another rotation follows. The only source of
+				// such a job is ImportPrivateKey.
+				//
+				// The abort goes out before the callers get the error, so
+				// a job a caller submits on seeing it finds the batch
+				// already retired.
+				if chainClient.BackEnd() == chain.ElectrumBackEnd {
+					select {
+					case w.rescanNotifications <- &rescanAborted{batch: batch}:
+					case <-quit:
+						batch.done(err)
+						break out
+					}
+				}
 			}
 			batch.done(err)
 		case <-quit:

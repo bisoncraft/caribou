@@ -2,10 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import app from './application'
 import { postJSON } from './http'
 import { makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
-import { WalletTransaction } from './registry'
+import { CoreNote, WalletTransaction } from './registry'
 import { TxType } from './tx'
 import { IntentsSwap, StateDepositFailed, StateExpired, StateProcessing, StateRefunded, StateSuccess } from './intents'
-import { ActivityFilter, FeedEntry, TxSource, classFeed, fetchSources, loadClassFeed, mergeFeed, mergeSwaps, upsertSwap } from './activity'
+import { ActivityFilter, FeedEntry, TxSource, classFeed, fetchSources, loadClassFeed, mergeFeed, mergeSwaps, refetchesTxList, upsertSwap } from './activity'
 
 vi.mock('./http', () => ({ postJSON: vi.fn() }))
 
@@ -307,5 +307,51 @@ describe('loadClassFeed', () => {
   it('stops when superseded', async () => {
     await loadClassFeed(isGoldTicker, isGold, swaps, 5, 2, () => false)
     expect(post).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('refetchesTxList', () => {
+  const usdcEthID = 60001
+  const usdcPolygonID = 966001
+  const base = { topic: '', subject: '', details: '', severity: 0, stamp: 0, acked: false, id: '', data: {} }
+  const walletNote = (assetID: number, route: string): CoreNote =>
+    ({ ...base, type: 'walletnote', payload: { route, assetID } }) as CoreNote
+  const syncNote = (assetID: number, synced: boolean): CoreNote =>
+    ({
+      ...base,
+      type: 'walletsync',
+      assetID,
+      syncStatus: { synced, targetHeight: 100, startingBlocks: 0, blocks: synced ? 100 : 50, txs: undefined },
+      syncProgress: synced ? 1 : 0.5
+    }) as CoreNote
+
+  it('refetches on a transaction note', () => {
+    expect(refetchesTxList(walletNote(btcID, 'transaction'))).toBe(true)
+  })
+
+  it('ignores other wallet note routes and other note types', () => {
+    expect(refetchesTxList(walletNote(btcID, 'balanceWarning'))).toBe(false)
+    expect(refetchesTxList({ ...base, type: 'balance' } as CoreNote)).toBe(false)
+  })
+
+  it('refetches on a sync note that reports the wallet synced', () => {
+    expect(refetchesTxList(syncNote(btcID, true))).toBe(true)
+  })
+
+  it('ignores a sync note that reports the wallet syncing', () => {
+    expect(refetchesTxList(syncNote(btcID, false))).toBe(false)
+    expect(refetchesTxList(syncNote(btcID, false), [btcID])).toBe(false)
+  })
+
+  it('ignores notes for an asset outside the list', () => {
+    expect(refetchesTxList(syncNote(ethID, true), [btcID])).toBe(false)
+    expect(refetchesTxList(walletNote(ethID, 'transaction'), [btcID])).toBe(false)
+  })
+
+  it('refetches for any variant of a multi-variant asset', () => {
+    const variants = [usdcEthID, usdcPolygonID]
+    expect(refetchesTxList(syncNote(usdcPolygonID, true), variants)).toBe(true)
+    expect(refetchesTxList(walletNote(usdcEthID, 'transaction'), variants)).toBe(true)
+    expect(refetchesTxList(syncNote(btcID, true), variants)).toBe(false)
   })
 })
