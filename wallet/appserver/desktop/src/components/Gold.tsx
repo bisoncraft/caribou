@@ -306,6 +306,9 @@ function Holdings ({ rows, total, unit, priced }: HoldingsProps) {
 
 // openFeedRow opens a gold activity row's detail.
 function openFeedRow (r: GoldFeedRow): void {
+  // A lending operation's detail is part of the Earn view, which comes
+  // later.
+  if (r.entry.op) return
   if (r.entry.tx) {
     app.setForm({ form: 'txdetail', data: { assetID: r.entry.tx.variant.assetID, tx: r.entry.tx.tx } })
     return

@@ -21,9 +21,10 @@ import {
 } from './gold'
 import {
   FEE_SHARE_SHOWN, PRICING_ALLOWANCE_BPS, aboutTime, GoldToken, PayOption, TradeStage, buyRate,
-  feeShare, feeUSD, goalQuickAmount, goldTradeToken, heldGold, isCash, otherFunds, paidInOptions, parseAmount,
+  feeShare, feeUSD, goalQuickAmount, goldTradeToken, heldGold, otherFunds, paidInOptions, parseAmount,
   payOptions, plainWeight, readStored, refusalText, tradeAmount, tradeStage, useGoldUnit, useSendFee, writeStored
 } from './goldTrade'
+import { isCash } from './cash'
 
 export type Form = ReturnType<typeof useSwapForm>
 

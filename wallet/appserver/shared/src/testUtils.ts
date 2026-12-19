@@ -6,6 +6,7 @@ import { readFileSync } from 'fs'
 import { resolve } from 'path'
 import type { SupportedAsset, User, UnitInfo, WalletState, SyncStatus, WalletDefinition } from './registry'
 import app from './application'
+import { LendingMarket, LendingSummary, LendingAmount, lending } from './lending'
 
 export function makeUnitInfo (unit: string, conversionFactor = 1e8): UnitInfo {
   return {
@@ -104,6 +105,7 @@ export function resetApp () {
   app.setForm = () => { }
   app.appSettings = { sendRequiresPassword: false, autoLockMinutes: 0 }
   app.pageData = { pageParts: [''], pageRoot: '', data: {}, query: new URLSearchParams() }
+  lending.reset()
 }
 
 // goldEnglishStrings reads the gold_ entries from the English locale file
@@ -133,4 +135,88 @@ export function goldEnglishStrings (src = readFileSync(resolve(__dirname, '../..
     out[slug] = JSON.parse(m[2]) as string
   }
   return out
+}
+
+// Lending fixtures. Token IDs are RHEA's; any string serves in tests.
+const LENDING_TOKENS: Record<string, string> = {
+  USDC: '17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1',
+  USDT: 'usdt.tether-token.near'
+}
+
+// lendingAmount is a market amount of n whole coins (6 decimals), or an
+// unknown one for null.
+export function lendingAmount (n: number | null, status: LendingAmount['status'] = 'current'): LendingAmount {
+  if (n === null) return { status: 'unknown' }
+  return { amount: String(Math.round(n * 1e6)), time: '2026-12-16T12:00:00Z', status }
+}
+
+// makeMarket builds a 6-decimal market of a fiat ticker with $55.17 interest
+// since September 17, when its first counting period started, as the
+// server always sends both. value null withholds it.
+export function makeMarket (ticker: string, lent: number, unlent: number, value: number | null, over: Partial<LendingMarket> = {}): LendingMarket {
+  return {
+    symbol: ticker,
+    tokenID: LENDING_TOKENS[ticker] ?? ticker,
+    fiatTicker: ticker,
+    decimals: 6,
+    lent: lendingAmount(lent),
+    unlent: lendingAmount(unlent),
+    collateral: lendingAmount(0),
+    debt: lendingAmount(0),
+    value: lendingAmount(value),
+    interestAllPeriods: lendingAmount(55.17),
+    interestThisPeriod: lendingAmount(55.17),
+    interestInBalance: lendingAmount(55.17),
+    interestSince: '2026-09-17T10:00:00Z',
+    started: '2026-09-17T10:00:00Z',
+    ...over
+  }
+}
+
+let lendingRevision = 0
+
+// TEST_MCA is the lending account the summaries of applyLending name.
+export const TEST_MCA = 'rhea000001.multica.near'
+
+// applyLending gives the lending store a pair as core serves it: the wallet
+// balances of app.user with the summary, or with an error and no summary
+// when summary is null. The summary names a lending account and, as core
+// does, lists a reason for each market whose value is withheld; over
+// replaces either.
+export function applyLending (markets: LendingMarket[] | null, over: Partial<LendingSummary> = {}) {
+  const balances: Record<number, NonNullable<WalletState['balance']>> = {}
+  for (const a of Object.values(app.user?.assets ?? {})) if (a.wallet?.balance) balances[a.id] = { ...a.wallet.balance }
+  const withheld = (markets ?? []).filter(m => m.value.status === 'unknown').map(m => `the ${m.symbol} lending value is withheld`)
+  const lendingSummary = markets === null
+    ? null
+    : { revision: ++lendingRevision, mca: TEST_MCA, markets, ...(withheld.length > 0 ? { incomplete: withheld } : {}), ...over }
+  lending.accept(lending.issue(), { balances, lending: lendingSummary, lendingError: markets === null ? 'lending records unreadable' : undefined })
+}
+
+// applyLookup gives the lending store the pair core serves while a restored
+// wallet's lending lookup is pending: no account, every value unknown, and
+// nothing listed as incomplete.
+export function applyLookup (tickers: string[] = ['USDC', 'USDT']) {
+  const unknown = { status: 'unknown' as const }
+  const markets = tickers.map(t => makeMarket(t, 0, 0, null, {
+    decimals: 0,
+    lent: unknown,
+    unlent: unknown,
+    collateral: unknown,
+    debt: unknown,
+    interestAllPeriods: unknown,
+    interestThisPeriod: unknown,
+    interestInBalance: unknown,
+    interestSince: undefined
+  }))
+  applyLending(markets, { mca: undefined, incomplete: undefined, lookup: { pending: true, status: 'pending' } })
+}
+
+// applyNoLending gives the lending store the pair core serves once a
+// restored wallet's lookup found no lending account: wallet balances and no
+// summary, without an error.
+export function applyNoLending () {
+  const balances: Record<number, NonNullable<WalletState['balance']>> = {}
+  for (const a of Object.values(app.user?.assets ?? {})) if (a.wallet?.balance) balances[a.id] = { ...a.wallet.balance }
+  lending.accept(lending.issue(), { balances, lending: null })
 }

@@ -1682,9 +1682,10 @@ func apiErrorResponse(err error) *standardResponse {
 		code = cErr.Code()
 	}
 	return &standardResponse{
-		OK:   false,
-		Msg:  core.UnwrapErr(err).Error(),
-		Code: code,
+		OK:      false,
+		Msg:     core.UnwrapErr(err).Error(),
+		Code:    code,
+		Details: core.RheaErrorDetailsOf(err),
 	}
 }
 

@@ -1,3 +1,6 @@
+import type { LendingPair, LendingState } from './lending'
+import type { TotalRule } from './totals'
+
 declare global {
   interface Window {
     log: (...args: any) => void
@@ -249,6 +252,9 @@ export interface User {
   fiatRates: Record<number, number>
   tickerRates: Record<string, number>
   net: number
+  // lending is the wallet balances paired with the lending summary, absent
+  // for a wallet that has never used lending.
+  lending?: LendingPair
 }
 
 export interface CoreNote {
@@ -468,14 +474,26 @@ export interface PageData {
 
 // PortfolioTotals is a fiat-valued breakdown of the portfolio, priced per
 // ticker group. The parts decompose the whole: total = available + locked +
-// immature.
+// immature + earning.
 export interface PortfolioTotals {
   total: number
   available: number
   locked: number
   immature: number
+  // earning is the value of the lending markets, which is never spendable.
+  earning: number
   numWallets: number
   ratesComplete: boolean
+  // lendingState is how the lending side stands ('none' when it isn't
+  // used), and hasLending whether it is in use or a restore lookup is
+  // pending.
+  lendingState: LendingState
+  hasLending: boolean
+  // rule is how the total is shown (totals.ts): complete, withheld while the
+  // lending side is being checked, incomplete or unreadable, or partial
+  // while something is left out. Shares of it are given only when
+  // rule.shares is set.
+  rule: TotalRule
 }
 
 export interface FormData {

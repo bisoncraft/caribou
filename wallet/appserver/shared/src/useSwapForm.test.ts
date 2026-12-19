@@ -160,6 +160,137 @@ describe('useSwapForm pair selection', () => {
     })
   })
 
+  describe('a trade for dollars', () => {
+    // BTC $1,000, ETH $300, and two Ethereum dollar coins of the Cash class:
+    // USDT $5,000 and USDC $2,000.
+    const cashCatalog: IntentsAsset[] = [
+      ...catalog,
+      { assetID: 1002, symbol: 'usdc.eth', intentsID: 'usdc', decimals: 6, atomDecimals: 6, priceUSD: 1, walletReady: true },
+      { assetID: 1003, symbol: 'usdt.eth', intentsID: 'usdt', decimals: 6, atomDecimals: 6, priceUSD: 1, walletReady: true }
+    ]
+    beforeEach(() => {
+      app.user = makeUser([
+        makeAsset(0, 'btc', { unitInfo: makeUnitInfo('BTC'), wallet: makeWallet(0, { balance: balance(1e6) }) }),
+        makeAsset(60, 'eth', { unitInfo: makeUnitInfo('ETH', 1e9), wallet: makeWallet(60, { balance: balance(1e8) }) }),
+        makeAsset(2, 'ltc', { unitInfo: makeUnitInfo('LTC'), wallet: makeWallet(2) }),
+        makeAsset(1002, 'usdc.eth', { unitInfo: makeUnitInfo('USDC', 1e6), wallet: makeWallet(1002, { balance: balance(2000e6) }), token: { networkID: 60 } as any, assetClass: 'Cash' }),
+        makeAsset(1003, 'usdt.eth', { unitInfo: makeUnitInfo('USDT', 1e6), wallet: makeWallet(1003, { balance: balance(5000e6) }), token: { networkID: 60 } as any, assetClass: 'Cash' })
+      ])
+      vi.mocked(getJSON).mockResolvedValue({ ok: true, assets: cashCatalog })
+    })
+
+    it('puts a held dollar coin on the buy side when asked to', async () => {
+      const { result } = await renderForm({ ticker: 'usdc', tickerSide: 'buy' })
+      expect(result.current.buyID).toBe(1002)
+      // USDT is worth more, but it is another dollar coin.
+      expect(result.current.sellID).toBe(0)
+    })
+
+    it('replaces a stored dollar coin on the sell side', async () => {
+      localStorage.setItem('intentsPair', JSON.stringify({ sellID: 1003, buyID: 60 }))
+      const { result } = await renderForm({ ticker: 'usdc', tickerSide: 'buy' })
+      expect(result.current.buyID).toBe(1002)
+      expect(result.current.sellID).toBe(0)
+    })
+
+    it('keeps a stored coin of another class on the sell side', async () => {
+      localStorage.setItem('intentsPair', JSON.stringify({ sellID: 60, buyID: 0 }))
+      const { result } = await renderForm({ ticker: 'usdc', tickerSide: 'buy' })
+      expect(result.current.buyID).toBe(1002)
+      expect(result.current.sellID).toBe(60)
+    })
+
+    it('still sells a held dollar coin without the side', async () => {
+      const { result } = await renderForm({ ticker: 'usdc' })
+      expect(result.current.sellID).toBe(1002)
+    })
+
+    it('leaves the pair empty when the dollar wallet is not connected', async () => {
+      const stored = JSON.stringify({ sellID: 60, buyID: 0 })
+      localStorage.setItem('intentsPair', stored)
+      vi.mocked(getJSON).mockResolvedValue({ ok: true, assets: cashCatalog.map(a => a.assetID === 1002 ? { ...a, walletReady: false } : a) })
+      const { result } = await renderForm({ ticker: 'usdc', tickerSide: 'buy' })
+      expect(result.current.sellID).toBeNull()
+      expect(result.current.buyID).toBeNull()
+      expect(result.current.formStatus).toBe('select')
+      expect(result.current.focusNote).toBe('Your USDC wallet is not connected. Reconnect it to trade for USDC.')
+      expect(localStorage.getItem('intentsPair')).toBe(stored)
+    })
+
+    it('leaves the pair empty when the dollar coin is not in the swap list', async () => {
+      vi.mocked(getJSON).mockResolvedValue({ ok: true, assets: cashCatalog.filter(a => a.assetID !== 1002) })
+      const { result } = await renderForm({ ticker: 'usdc', tickerSide: 'buy' })
+      expect(result.current.sellID).toBeNull()
+      expect(result.current.buyID).toBeNull()
+      expect(result.current.focusNote).toBe('Trades for USDC are not available right now.')
+      expect(localStorage.getItem('intentsPair')).toBeNull()
+    })
+
+    it('asks for the dollar wallet to be added when there is none', async () => {
+      app.user.assets[1002].wallet = undefined as any
+      vi.mocked(getJSON).mockResolvedValue({ ok: true, assets: cashCatalog.map(a => a.assetID === 1002 ? { ...a, walletReady: false } : a) })
+      const { result } = await renderForm({ ticker: 'usdc', tickerSide: 'buy' })
+      expect(result.current.buyID).toBeNull()
+      expect(result.current.focusNote).toBe('USDC needs to be added to this wallet before a trade can deliver it.')
+    })
+
+    it('passes over a stored coin whose wallet is not connected', async () => {
+      localStorage.setItem('intentsPair', JSON.stringify({ sellID: 60, buyID: 0 }))
+      vi.mocked(getJSON).mockResolvedValue({ ok: true, assets: cashCatalog.map(a => a.assetID === 60 ? { ...a, walletReady: false } : a) })
+      const { result } = await renderForm({ ticker: 'usdc', tickerSide: 'buy' })
+      expect(result.current.buyID).toBe(1002)
+      expect(result.current.sellID).toBe(0)
+    })
+
+    it('leaves the sell side empty with nothing that can pay', async () => {
+      // Gold, another dollar coin and 50 cents of ether: none is offered.
+      app.user = makeUser([
+        makeAsset(60, 'eth', { unitInfo: makeUnitInfo('ETH', 1e9), wallet: makeWallet(60, { balance: balance(166666) }) }),
+        makeAsset(1002, 'usdc.eth', { unitInfo: makeUnitInfo('USDC', 1e6), wallet: makeWallet(1002), token: { networkID: 60 } as any, assetClass: 'Cash' }),
+        makeAsset(1003, 'usdt.eth', { unitInfo: makeUnitInfo('USDT', 1e6), wallet: makeWallet(1003, { balance: balance(5000e6) }), token: { networkID: 60 } as any, assetClass: 'Cash' }),
+        makeAsset(1004, 'paxg.eth', { unitInfo: makeUnitInfo('PAXG', 1e6), wallet: makeWallet(1004, { balance: balance(2e6) }), token: { networkID: 60 } as any, assetClass: 'Gold' })
+      ])
+      localStorage.setItem('intentsPair', JSON.stringify({ sellID: 1004, buyID: 60 }))
+      vi.mocked(getJSON).mockResolvedValue({
+        ok: true,
+        assets: [
+          ...cashCatalog.filter(a => a.assetID !== 0 && a.assetID !== 2),
+          { assetID: 1004, symbol: 'paxg.eth', intentsID: 'paxg', decimals: 18, atomDecimals: 6, priceUSD: 3000, walletReady: true }
+        ]
+      })
+      const { result } = await renderForm({ ticker: 'usdc', tickerSide: 'buy' })
+      expect(result.current.buyID).toBe(1002)
+      expect(result.current.sellID).toBeNull()
+      expect(result.current.focusNote).toBe('None of your coins can be traded for USDC right now.')
+    })
+
+    it('prefers a payer priced by the app over one priced only by the catalog', async () => {
+      // ETH is worth more by the catalog, but only BTC has an app rate, and
+      // the Cash view names only app-priced coins.
+      app.user.fiatRates = { 0: 100000 }
+      localStorage.setItem('intentsPair', JSON.stringify({ sellID: 60, buyID: 0 }))
+      vi.mocked(getJSON).mockResolvedValue({ ok: true, assets: cashCatalog.map(a => a.assetID === 60 ? { ...a, priceUSD: 1e6 } : a) })
+      const { result } = await renderForm({ ticker: 'usdc', tickerSide: 'buy' })
+      expect(result.current.buyID).toBe(1002)
+      expect(result.current.sellID).toBe(0)
+    })
+
+    it('takes a payer priced only by the catalog when no other can pay', async () => {
+      app.user.fiatRates = {}
+      const { result } = await renderForm({ ticker: 'usdc', tickerSide: 'buy' })
+      expect(result.current.sellID).toBe(0)
+      expect(result.current.focusNote).toBe('')
+    })
+
+    it('clears the note once a coin is picked', async () => {
+      vi.mocked(getJSON).mockResolvedValue({ ok: true, assets: cashCatalog.filter(a => a.assetID !== 1002) })
+      const { result } = await renderForm({ ticker: 'usdc', tickerSide: 'buy' })
+      expect(result.current.focusNote).not.toBe('')
+      act(() => result.current.pick('sell', cashCatalog[0]))
+      expect(result.current.focusNote).toBe('')
+    })
+  })
+
   it('surfaces an unavailable engine', async () => {
     vi.mocked(getJSON).mockResolvedValue({ ok: false, msg: 'intents engine not running' })
     const { result } = await renderForm()

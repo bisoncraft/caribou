@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 	"github.com/bisoncraft/caribou/wallet/asset"
 	"github.com/bisoncraft/caribou/wallet/db"
 	dbtest "github.com/bisoncraft/caribou/wallet/db/test"
+	"github.com/bisoncraft/caribou/wallet/mnemonic"
 	"github.com/bisoncraft/caribou/wallet/txdb"
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
@@ -123,7 +125,186 @@ type TDB struct {
 	rheaMtx      sync.Mutex
 	rheaOps      map[string]*db.RheaOp
 	rheaAccounts map[string]*db.RheaAccount
-	rheaErr      error // returned by every RHEA method when set
+	rheaReadings map[string]*db.RheaReading
+	// rheaPoolDays holds daily pool rows by token and UTC day;
+	// rheaPoolDaysErr fails their reads.
+	rheaPoolDays    map[string]map[string]*db.RheaPoolDay
+	rheaPoolDaysErr error
+	rheaLookup      *db.RheaLookup
+	rheaRevision    uint64
+	rheaErr         error // returned by every RHEA method when set
+	// rheaLookupErr fails SetRheaLookup when set.
+	rheaLookupErr error
+	// rheaReadingFails fails that many coming StoreRheaReading calls, as an
+	// interruption before the write would.
+	rheaReadingFails int
+	// rheaSnapshotOnly fails every lending read but RheaSnapshot.
+	rheaSnapshotOnly bool
+	// rheaOpsFails and rheaAccountStoreFails fail that many coming
+	// RheaOps and StoreRheaAccount calls.
+	rheaOpsFails          int
+	rheaAccountStoreFails int
+	// rheaOpsFailsAfter lets that many RheaOps calls succeed before
+	// rheaOpsFails applies.
+	rheaOpsFailsAfter int
+	// rheaDamaged holds reading keys whose stored records can't be read:
+	// RheaReadings and RheaSnapshot skip them, as the database does, until
+	// StoreRheaReading writes a fresh record under the key.
+	rheaDamaged map[string]bool
+}
+
+// errRheaSnapshotOnly is returned by lending reads while rheaSnapshotOnly
+// is set.
+var errRheaSnapshotOnly = errors.New("only the snapshot may be read")
+
+// copyJSON deep-copies a record through its JSON encoding.
+func copyJSON[T any](v *T) *T {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	cp := new(T)
+	if err := json.Unmarshal(b, cp); err != nil {
+		panic(err)
+	}
+	return cp
+}
+
+func (tdb *TDB) StoreRheaReading(r *db.RheaReading) error {
+	tdb.rheaMtx.Lock()
+	defer tdb.rheaMtx.Unlock()
+	if tdb.rheaErr != nil {
+		return tdb.rheaErr
+	}
+	if tdb.rheaReadingFails > 0 {
+		tdb.rheaReadingFails--
+		return errors.New("interrupted before the reading was stored")
+	}
+	if tdb.rheaReadings == nil {
+		tdb.rheaReadings = make(map[string]*db.RheaReading)
+	}
+	r.UpdatedAt = time.Now()
+	delete(tdb.rheaDamaged, r.AccountManager+"/"+r.MCA+"/"+r.Token)
+	tdb.rheaReadings[r.AccountManager+"/"+r.MCA+"/"+r.Token] = copyJSON(r)
+	tdb.rheaRevision++
+	return nil
+}
+
+func (tdb *TDB) StoreRheaPoolDays(token string, days []*db.RheaPoolDay) error {
+	tdb.rheaMtx.Lock()
+	defer tdb.rheaMtx.Unlock()
+	if tdb.rheaPoolDays == nil {
+		tdb.rheaPoolDays = make(map[string]map[string]*db.RheaPoolDay)
+	}
+	if tdb.rheaPoolDays[token] == nil {
+		tdb.rheaPoolDays[token] = make(map[string]*db.RheaPoolDay)
+	}
+	for _, d := range days {
+		cp := *d
+		tdb.rheaPoolDays[token][d.Time.UTC().Format(time.DateOnly)] = &cp
+	}
+	return nil
+}
+
+func (tdb *TDB) RheaPoolDays(token string) ([]*db.RheaPoolDay, error) {
+	tdb.rheaMtx.Lock()
+	defer tdb.rheaMtx.Unlock()
+	if tdb.rheaPoolDaysErr != nil {
+		return nil, tdb.rheaPoolDaysErr
+	}
+	out := make([]*db.RheaPoolDay, 0, len(tdb.rheaPoolDays[token]))
+	for _, d := range tdb.rheaPoolDays[token] {
+		cp := *d
+		out = append(out, &cp)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
+	return out, nil
+}
+
+func (tdb *TDB) RheaReadings() ([]*db.RheaReading, error) {
+	tdb.rheaMtx.Lock()
+	defer tdb.rheaMtx.Unlock()
+	if tdb.rheaErr != nil {
+		return nil, tdb.rheaErr
+	}
+	if tdb.rheaSnapshotOnly {
+		return nil, errRheaSnapshotOnly
+	}
+	out := make([]*db.RheaReading, 0, len(tdb.rheaReadings))
+	for k, r := range tdb.rheaReadings {
+		if !tdb.rheaDamaged[k] {
+			out = append(out, copyJSON(r))
+		}
+	}
+	return out, nil
+}
+
+func (tdb *TDB) SetRheaLookup(l *db.RheaLookup) error {
+	tdb.rheaMtx.Lock()
+	defer tdb.rheaMtx.Unlock()
+	if tdb.rheaErr != nil {
+		return tdb.rheaErr
+	}
+	if tdb.rheaLookupErr != nil {
+		return tdb.rheaLookupErr
+	}
+	tdb.rheaLookup = nil
+	if l != nil {
+		l.UpdatedAt = time.Now()
+		tdb.rheaLookup = copyJSON(l)
+	}
+	tdb.rheaRevision++
+	return nil
+}
+
+func (tdb *TDB) RheaLookup() (*db.RheaLookup, error) {
+	tdb.rheaMtx.Lock()
+	defer tdb.rheaMtx.Unlock()
+	if tdb.rheaErr != nil {
+		return nil, tdb.rheaErr
+	}
+	if tdb.rheaSnapshotOnly {
+		return nil, errRheaSnapshotOnly
+	}
+	if tdb.rheaLookup == nil {
+		return nil, nil
+	}
+	return copyJSON(tdb.rheaLookup), nil
+}
+
+func (tdb *TDB) RheaSnapshot() (*db.RheaSnapshot, error) {
+	tdb.rheaMtx.Lock()
+	defer tdb.rheaMtx.Unlock()
+	if tdb.rheaErr != nil {
+		return nil, tdb.rheaErr
+	}
+	s := &db.RheaSnapshot{Revision: tdb.rheaRevision}
+	for _, op := range tdb.rheaOps {
+		s.Ops = append(s.Ops, copyRheaOp(op))
+	}
+	sort.Slice(s.Ops, func(i, j int) bool { return s.Ops[i].CreatedAt.After(s.Ops[j].CreatedAt) })
+	for _, a := range tdb.rheaAccounts {
+		cp := *a
+		s.Accounts = append(s.Accounts, &cp)
+	}
+	for k, r := range tdb.rheaReadings {
+		if !tdb.rheaDamaged[k] {
+			s.Readings = append(s.Readings, copyJSON(r))
+		}
+	}
+	if tdb.rheaLookup != nil {
+		s.Lookup = copyJSON(tdb.rheaLookup)
+	}
+	return s, nil
+}
+
+func (tdb *TDB) RheaRevision() (uint64, error) {
+	tdb.rheaMtx.Lock()
+	defer tdb.rheaMtx.Unlock()
+	if tdb.rheaSnapshotOnly {
+		return 0, errRheaSnapshotOnly
+	}
+	return tdb.rheaRevision, tdb.rheaErr
 }
 
 // copyRheaOp deep-copies an operation through its JSON encoding, as the
@@ -151,6 +332,7 @@ func (tdb *TDB) StoreRheaOp(op *db.RheaOp) error {
 	}
 	tdb.rheaOps[op.ID] = copyRheaOp(op)
 	tdb.rheaOps[op.ID].RetryAt = nil
+	tdb.rheaRevision++
 	return nil
 }
 
@@ -159,6 +341,9 @@ func (tdb *TDB) RheaOp(id string) (*db.RheaOp, error) {
 	defer tdb.rheaMtx.Unlock()
 	if tdb.rheaErr != nil {
 		return nil, tdb.rheaErr
+	}
+	if tdb.rheaSnapshotOnly {
+		return nil, errRheaSnapshotOnly
 	}
 	if op, found := tdb.rheaOps[id]; found {
 		return copyRheaOp(op), nil
@@ -171,6 +356,15 @@ func (tdb *TDB) RheaOps() ([]*db.RheaOp, error) {
 	defer tdb.rheaMtx.Unlock()
 	if tdb.rheaErr != nil {
 		return nil, tdb.rheaErr
+	}
+	if tdb.rheaOpsFailsAfter > 0 {
+		tdb.rheaOpsFailsAfter--
+	} else if tdb.rheaOpsFails > 0 {
+		tdb.rheaOpsFails--
+		return nil, errors.New("operations read failed")
+	}
+	if tdb.rheaSnapshotOnly {
+		return nil, errRheaSnapshotOnly
 	}
 	ops := make([]*db.RheaOp, 0, len(tdb.rheaOps))
 	for _, op := range tdb.rheaOps {
@@ -203,11 +397,16 @@ func (tdb *TDB) StoreRheaAccount(a *db.RheaAccount) error {
 	if tdb.rheaErr != nil {
 		return tdb.rheaErr
 	}
+	if tdb.rheaAccountStoreFails > 0 {
+		tdb.rheaAccountStoreFails--
+		return errors.New("account store failed")
+	}
 	if tdb.rheaAccounts == nil {
 		tdb.rheaAccounts = make(map[string]*db.RheaAccount)
 	}
 	cp := *a
 	tdb.rheaAccounts[tdbRheaAccountKey(a.AccountManager, a.DerivationVersion, a.Identity)] = &cp
+	tdb.rheaRevision++
 	return nil
 }
 
@@ -216,6 +415,9 @@ func (tdb *TDB) RheaAccount(am string, version uint32, identity string) (*db.Rhe
 	defer tdb.rheaMtx.Unlock()
 	if tdb.rheaErr != nil {
 		return nil, tdb.rheaErr
+	}
+	if tdb.rheaSnapshotOnly {
+		return nil, errRheaSnapshotOnly
 	}
 	if a, found := tdb.rheaAccounts[tdbRheaAccountKey(am, version, identity)]; found {
 		cp := *a
@@ -398,6 +600,8 @@ func (tdb *TDB) ActiveIntentsSwaps() ([]*db.IntentsSwap, error) {
 
 type tCoin struct {
 	id []byte
+	// txID is the transaction ID TxID reports.
+	txID string
 
 	val uint64
 }
@@ -407,7 +611,7 @@ func (c *tCoin) ID() util.Bytes {
 }
 
 func (c *tCoin) TxID() string {
-	return ""
+	return c.txID
 }
 
 func (c *tCoin) String() string {
@@ -419,11 +623,14 @@ func (c *tCoin) Value() uint64 {
 }
 
 type TXCWallet struct {
-	swapSize           uint64
-	sendFeeSuggestion  uint64
-	feeRate            uint64
-	sendCoin           *tCoin
-	sendErr            error
+	swapSize          uint64
+	sendFeeSuggestion uint64
+	feeRate           uint64
+	sendCoin          *tCoin
+	sendErr           error
+	// sendHook, when set, runs as Send starts, to pause or break off a
+	// call between the store and the send.
+	sendHook           func()
 	addrErr            error
 	connectErr         error
 	unlockErr          error
@@ -455,8 +662,27 @@ type TXCWallet struct {
 
 	estFee    uint64
 	estFeeErr error
-	validAddr bool
+	// estFeePerRate, when set, makes the estimate this many atoms per unit
+	// of the fee rate asked; estRates records the rates asked.
+	estFeePerRate uint64
+	estRates      []uint64
+	// estAddrInvalid makes the estimate reject the address.
+	estAddrInvalid bool
+	// estAddrErr fails an estimate for an address, as a wallet does whose
+	// balance can't pay the fee; one without an address still succeeds.
+	estAddrErr error
+	// estAddrExtra is a cost only an estimate for an address counts, as a
+	// new Solana token account's; estChecksBalance makes every estimate
+	// fail when the balance doesn't cover the amount and the fee.
+	estAddrExtra     uint64
+	estChecksBalance bool
+	// feeRateSeq, when set, gives the next fee-rate reads before feeRate.
+	feeRateSeq []uint64
+	validAddr  bool
 
+	// walletTxMtx guards walletTx and walletTxErr for a test that changes
+	// them while an engine goroutine reads them (setWalletTx).
+	walletTxMtx sync.Mutex
 	walletTx    *txdb.WalletTransaction
 	walletTxErr error
 
@@ -611,6 +837,9 @@ func (w *TXCWallet) ConfirmTime(id util.Bytes, nConfs uint32) (time.Time, error)
 }
 
 func (w *TXCWallet) Send(address string, value, feeSuggestion uint64) (asset.Coin, error) {
+	if w.sendHook != nil {
+		w.sendHook()
+	}
 	w.sendFeeSuggestion = feeSuggestion
 	w.sendCoin.val = value
 	return w.sendCoin, w.sendErr
@@ -630,7 +859,24 @@ func (w *TXCWallet) ValidateAddress(address string) bool {
 }
 
 func (w *TXCWallet) EstimateSendTxFee(address string, value, feeRate uint64, subtract, maxWithdraw bool) (fee uint64, isValidAddress bool, err error) {
-	return w.estFee, true, w.estFeeErr
+	w.estRates = append(w.estRates, feeRate)
+	if w.estAddrErr != nil && address != "" {
+		return 0, false, w.estAddrErr
+	}
+	if w.estChecksBalance {
+		fee := w.estFee
+		if address != "" {
+			fee += w.estAddrExtra
+		}
+		if w.bal.Available < value+fee {
+			return 0, false, asset.ErrInsufficientBalance
+		}
+		return fee, !w.estAddrInvalid, w.estFeeErr
+	}
+	if w.estFeePerRate > 0 {
+		return w.estFeePerRate * feeRate, !w.estAddrInvalid, w.estFeeErr
+	}
+	return w.estFee, !w.estAddrInvalid, w.estFeeErr
 }
 
 func (w *TXCWallet) SyncStatus() (*asset.SyncStatus, error) {
@@ -723,7 +969,17 @@ func (w *TXCWallet) TxHistory(*txdb.TxHistoryRequest) (*txdb.TxHistoryResponse, 
 	return nil, nil
 }
 func (w *TXCWallet) WalletTransaction(ctx context.Context, txID string) (*txdb.WalletTransaction, error) {
+	w.walletTxMtx.Lock()
+	defer w.walletTxMtx.Unlock()
 	return w.walletTx, w.walletTxErr
+}
+
+// setWalletTx sets what WalletTransaction returns, safely against a
+// concurrent read.
+func (w *TXCWallet) setWalletTx(tx *txdb.WalletTransaction, err error) {
+	w.walletTxMtx.Lock()
+	w.walletTx, w.walletTxErr = tx, err
+	w.walletTxMtx.Unlock()
 }
 
 func (w *TXCWallet) PendingTransactions(ctx context.Context) []*txdb.WalletTransaction {
@@ -731,6 +987,11 @@ func (w *TXCWallet) PendingTransactions(ctx context.Context) []*txdb.WalletTrans
 }
 
 func (w *TXCWallet) FeeRate() uint64 {
+	if len(w.feeRateSeq) > 0 {
+		r := w.feeRateSeq[0]
+		w.feeRateSeq = w.feeRateSeq[1:]
+		return r
+	}
 	return w.feeRate
 }
 
@@ -1052,6 +1313,84 @@ func TestInitializeClient(t *testing.T) {
 	_, err = tCore.InitializeClient(tPW, nil)
 	if err != nil {
 		t.Fatalf("final InitializeClient error: %v", err)
+	}
+}
+
+// TestInitializeClientRheaLookup checks the lending lookup flag written
+// with the credentials: set for a restore, cleared for a new seed, written
+// before the credentials, and stopping the initialization when it can't be
+// written.
+func TestInitializeClientRheaLookup(t *testing.T) {
+	rig := newTestRig()
+	defer rig.shutdown()
+	c := rig.core
+	clearCreds := func() {
+		c.credentials = nil
+		rig.db.creds = nil
+	}
+	lookup := func() *db.RheaLookup {
+		l, err := rig.db.RheaLookup()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	_, words := mnemonic.New()
+
+	// A restore sets the flag.
+	clearCreds()
+	if _, err := c.InitializeClient(tPW, &words); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if l := lookup(); l == nil || !l.Pending || l.Status != db.RheaLookupPending {
+		t.Fatalf("flag after a restore: %+v", l)
+	}
+
+	// The flag is written before the credentials: a crash between the two
+	// writes leaves the wallet uninitialized with the flag set, and the next
+	// initialization, with a new seed, clears it.
+	clearCreds()
+	rig.db.setCredsErr = errTest
+	if _, err := c.InitializeClient(tPW, &words); err == nil {
+		t.Fatalf("no error storing the credentials")
+	}
+	rig.db.setCredsErr = nil
+	if c.IsInitialized() || lookup() == nil {
+		t.Fatalf("after the failed write: initialized %t, flag %+v", c.IsInitialized(), lookup())
+	}
+	if _, err := c.InitializeClient(tPW, nil); err != nil {
+		t.Fatalf("new seed: %v", err)
+	}
+	if l := lookup(); l != nil {
+		t.Fatalf("flag after a new seed: %+v", l)
+	}
+
+	// Failing to write the flag stops the initialization.
+	clearCreds()
+	rig.db.rheaLookupErr = errTest
+	if _, err := c.InitializeClient(tPW, &words); err == nil || !strings.Contains(err.Error(), "lookup flag") {
+		t.Fatalf("flag write error: %v", err)
+	}
+	rig.db.rheaLookupErr = nil
+	if c.IsInitialized() || rig.db.creds != nil {
+		t.Fatalf("initialized without the flag")
+	}
+
+	// Two initializations at once: one wins, and the flag is the winner's.
+	for i := 0; i < 20; i++ {
+		clearCreds()
+		var restoreErr, newErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _, restoreErr = c.InitializeClient(tPW, &words) }()
+		go func() { defer wg.Done(); _, newErr = c.InitializeClient(tPW, nil) }()
+		wg.Wait()
+		if (restoreErr == nil) == (newErr == nil) {
+			t.Fatalf("restore error %v, new seed error %v", restoreErr, newErr)
+		}
+		if l := lookup(); (restoreErr == nil) != (l != nil && l.Pending) {
+			t.Fatalf("restore won %t, flag %+v", restoreErr == nil, l)
+		}
 	}
 }
 

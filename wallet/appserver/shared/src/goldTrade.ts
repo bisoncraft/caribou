@@ -12,6 +12,7 @@ import {
 } from './gold'
 import { IntentsAsset, IntentsSwap, StateExpired, StateFailed, StateQuoted, StateRefunded, StateSuccess, StateDepositFailed } from './intents'
 import { availableAtoms, balanceUSD, cannotPayFee, feeAssetID } from './swap'
+import { isCash } from './cash'
 
 /*
  * The holding
@@ -25,13 +26,15 @@ export function isGoldAsset (assetID: number): boolean {
   return app.user?.assets[assetID]?.assetClass === 'Gold'
 }
 
-// goldPositions lists one position per network variant of each Gold ticker.
-export function goldPositions (): GoldPosition[] {
+// goldPositions lists one position per network variant of each Gold ticker:
+// from the balances totals are worked out from (AssetVariant.pairBal), or
+// with live set, from the wallets' own balances, as a trade spends.
+export function goldPositions (live = false): GoldPosition[] {
   const out: GoldPosition[] = []
   for (const ta of (app.tickerList ?? []).filter(isGoldTicker)) {
     const usdRate = app.tickerRate(ta.ticker) ?? 0
     for (const v of ta.variants) {
-      const { available, locked, immature } = v.bal
+      const { available, locked, immature } = live ? v.bal : v.pairBal
       out.push({ ticker: ta.ticker, atomic: available + locked + immature, cFactor: v.cFactor, usdRate })
     }
   }
@@ -41,7 +44,7 @@ export function goldPositions (): GoldPosition[] {
 // heldGold is the holding over the Gold tickers with a balance, so a Gold
 // ticker with no balance and no rate does not hide the dollar figures.
 export function heldGold (): GoldHolding {
-  return goldHolding(goldPositions().filter(p => p.atomic > 0))
+  return goldHolding(goldPositions(true).filter(p => p.atomic > 0))
 }
 
 // buyRate is the dollar rate of the token a purchase delivers, or 0.
@@ -323,12 +326,6 @@ export function aboutTime (seconds: number): string {
 /*
  * Amounts
  */
-
-// isCash reports whether an asset is of the Cash class (stablecoins), whose
-// amounts the gold dialogs show to the cent.
-export function isCash (assetID: number): boolean {
-  return app.user?.assets[assetID]?.assetClass === 'Cash'
-}
 
 // tradeAmount formats an amount of the asset a trade pays or receives, with
 // its ticker. Cash shows two decimals, rounded up for what is paid and down

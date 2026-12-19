@@ -8,15 +8,18 @@ Design of Caribou's backend for supplying to and withdrawing from RHEA
 
 Scope: supply, position display, withdrawal, and sweeps of an MCA's plain
 token balance, from the `wallet/appserver` handlers down to a protocol
-package. No UI, no borrowing, and supplied funds are never designated as
-collateral. Mainnet, plus a simulated deployment for simnet (see Simnet).
+package, with the interest record and the summary the screens are drawn
+from. The screens themselves (`wallet/appserver/desktop`, `mobile`, and the
+`shared` code both use) are not described here. No borrowing, and supplied
+funds are never designated as collateral. Mainnet, plus a simulated
+deployment for simnet (see Simnet).
 
 ## Deployment
 
 | Role | Account | Notes |
 | --- | --- | --- |
 | Account manager (AM) | `multica.near` | v0.3.4; creates MCAs and holds the identity registry |
-| MCA | `rheaNNNNNN.multica.near` | global contract code `FDX6nYTm…` (v0.1.6) on current accounts |
+| MCA | `rheaNNNNNN.multica.near` | global contract code `9ccDF9P8…` (v0.1.7), the account manager's latest as of 2026-12-16; earlier accounts were moved to it from `FDX6nYTm…` (v0.1.6), and some still run older code (see Account code) |
 | Lending (Burrow) | `contract.main.burrow.near` | v0.16.2 |
 | Relayer and fee collector | `mca-relayer.rhealab.near` | submits `exec`; API at `api.rhea.finance` |
 | 1Click verifier | `intents.near` | delivers supplies and receives withdrawals |
@@ -37,12 +40,12 @@ case to avoid.
 
 | Package | Role |
 | --- | --- |
-| `wallet/rhea` | Protocol layer: identity, canonical business encoding, builders and validator, recipient messages, typed views at named blocks, receipt-tree decoding and extractors, relayer client |
+| `wallet/rhea` | Protocol layer: identity, canonical business encoding, builders and validator, recipient messages, typed views at named blocks, receipt-tree decoding and extractors, relayer client, the data service's pool history client (`rates.go`) |
 | `wallet/asset/eth/evmkey` | EVM key derivation shared with the EVM wallets |
-| `wallet/asset/near/nearrpc` | `ViewClient`: views at a block, final block, `EXPERIMENTAL_tx_status` and block headers by hash with archival fallback, cross-endpoint corroboration. The package registers no asset, so core's import of it does not register NEAR or `usdc.near` |
+| `wallet/asset/near/nearrpc` | `ViewClient`: views at a block, final block, `EXPERIMENTAL_tx_status` and block headers by hash with archival fallback, cross-endpoint corroboration, and block headers and views read on the archival endpoints only (`ArchivalBlockByHeight`, `ArchivalCallFunction`). The package registers no asset, so core's import of it does not register NEAR or `usdc.near` |
 | `wallet/intents` | 1Click client; `CustomRecipientMsg` and `NoAppFee` quote fields |
-| `wallet/db` | `RheaOp` and `RheaAccount` records |
-| `wallet/core` | Engine (`rhea.go`), supply (`rhea-supply.go`), withdrawal (`rhea-withdraw.go`), sweep (`rhea-sweep.go`), and the 1Click leg rules shared with swaps (`intents-leg.go`) |
+| `wallet/db` | `RheaOp` and `RheaAccount` records; the interest record's readings, counting periods and lookup flag (`rhea-interest.go`); daily pool rows for the rates (`RheaPoolDay`) |
+| `wallet/core` | Engine (`rhea.go`), supply (`rhea-supply.go`), withdrawal (`rhea-withdraw.go`), sweep (`rhea-sweep.go`), approvals (`rhea-approval.go`), the 1Click leg rules shared with swaps (`intents-leg.go`), pool flows and readings (`rhea-interest.go`, `rhea-reading.go`), the summary (`rhea-summary.go`), display fields (`rhea-display.go`), and the display rates (`rhea-rates.go`) |
 | `wallet/appserver` | HTTP handlers (`rhea.go`) |
 
 ### HTTP API
@@ -52,18 +55,192 @@ All routes are under the authenticated API group.
 | Route | Purpose |
 | --- | --- |
 | `GET /rhea/markets` | Market parameters and rates; a market whose state cannot be read carries the reason as `unavailable` (see USD rates for how it differs from `supplyUnavailable`) |
+| `GET /rhea/rates` | The dollar markets' current rates and their history, for display only (see Rates) |
 | `GET /rhea/account` | Discovery status, positions, plain balances, the MCA's unlocked NEAR (`unlockedNEAR`), admission state; with no account, each market's creation fee. A position whose market or balance cannot be read carries the reason as `unavailable`, with its token amounts empty, never zero |
-| `GET /rhea/ops` | Every lending operation, newest first, with `retryAt` and `needsAttention` computed when read |
+| `GET /rhea/ops` | Every lending operation, newest first, with `retryAt`, `needsAttention`, `canDismiss`, `returnedTo` and the display fields computed when read |
+| `GET /rhea/portfolio` | The wallet balance records available, paired with the lending summary, from local records without a network request (see Summary) |
 | `POST /rhea/ops/dismiss` | Dismiss an unresolved operation whose evidence is final (see Dismissal) |
 | `POST /rhea/ops/override` | Accept an acknowledged policy override for an operation whose evidence has not arrived (see Overrides) |
 | `POST /rhea/supply/preview`, `/execute` | Supply from a wallet asset, creating the MCA when needed |
 | `POST /rhea/withdraw/preview`, `/execute` | Withdraw supplied tokens to a wallet asset |
+| `POST /rhea/withdraw/result` | What an attributed withdrawal took from the account (see Summary) |
 | `POST /rhea/sweep/preview`, `/execute` | Move an MCA plain balance into supply or to a wallet asset |
 
-Execute requests echo the bounds of the accepted preview (minimum output,
-maximum fee or creation fee) and core rechecks them after re-planning.
 Every signature for the lending account requires the app password, taken
-from the request or the cached session password.
+from the request or the cached session password. A supply to an existing
+account needs it only when sends do.
+
+A `rheasummary` notification (`TopicRheaSummaryUpdate`) is a signal to
+read the summary again through `/rhea/portfolio`, and carries no figures.
+It is sent after a reading, an operation, a period or the lookup flag was
+stored, with the latest revision when that revision is newer than the
+last one sent, so several stores can pass before one notification. A
+market that accepts deposits again sends it without a revision.
+
+### Approvals and execute answers
+
+Each preview carries an approval, `previewID`: a random ID Core makes and
+keeps in memory with the exact inputs, amounts and bounds the preview
+showed (`core/rhea-approval.go`). An execute request is only
+`{previewID, pass}`, so no figure but the shown ones can be executed: the
+supply's source amount, minimum delivery, account state, creation fee and
+network fee; the withdrawal's gross amount (net plus the relayer fee),
+minimum output and fee; the sweep's exact amount, minimum output and fee.
+Execute re-plans and refuses a fresh quote or fee past those bounds.
+
+An approval can start something once, within 60 seconds of its preview, in
+the process that made it, for the same login, and while no lending
+operation has been stored since the preview listed the operations. The
+preview lists every unfinished operation and those of its own direction
+created in the last 24 hours, whatever their outcome (`ops`), and whether an
+execute is being prepared (`preparing`). The list and the approval come
+from one state of the operations, so an operation stored after the list
+ends the approval. The directions are into the pool (a supply, a sweep
+into supply) and to the wallet (a withdrawal, a sweep to a wallet); a
+sweep to a wallet is the one with a 1Click leg. Listed operations, and the
+operation an execute answer carries, have the display fields
+`/api/rhea/ops` serves (see Display fields).
+
+Every operation stores the `previewID` it was made under. An execute
+request first looks the ID up among all stored operations, ended and
+dismissed ones included, and answers with the operation it finds, also
+after a restart or once the approval has ended. A failed lookup is an
+error, never a miss. The password is read last: a stored operation, an
+answer already given, the wait for the same `previewID` and the refusal
+of an unknown or ended approval all come without it, so a repeated
+request without a password gets its final answer within the approval's
+60 seconds. The lookup is repeated in the locked step that stores the
+operation, and a hit there returns before any deposit is sent or any
+request is given to the relayer.
+
+One execute is prepared at a time. A request with the `previewID` being
+prepared waits for it and gets its answer; a request with another one is
+refused as busy.
+
+Every request gets one of three answers:
+
+- **An operation**: it was stored, whatever failed after it (a supply's
+  deposit send that then failed is recorded on its leg as `sendError`).
+- **A refusal**, marked `"refused": true` with a code of `core.Error`:
+  the approval is used up, started nothing and never will. The answer is
+  kept for the life of the process, so asking again gets the same
+  refusal. The codes are in the table below. Previews, a supply's
+  included, refuse with the same codes and figures as a plain API error
+  with `code`, not marked `refused`, and a preview's error uses up
+  nothing. A first supply below the creation minimum is the exception: its
+  preview succeeds, with `belowCreationMinimum`, `creationMinimum` and a
+  `previewID`. The approval keeps the floor, not the flag, and execute
+  plans again, so the execute is refused with code 41 if the fresh plan
+  still falls short of the minimum, and can go through if a fresh quote
+  clears it with the other checks passing.
+- **Any other error of the API**, a wrong password, a lost session or a
+  failed lookup included: this call stored and sent nothing, and the
+  approval is left as it was. No deposit was sent and nothing given to the
+  relayer, though a local signature, a quote or an account record may
+  exist. A wrong password carries `RheaWrongPasswordCode`, which is not a
+  refusal.
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| 40 | `RheaPreviewAgainCode` | A fresh quote, fee, balance or account state moved past the approved bounds, or the approval is unknown or ended |
+| 41 | `RheaAmountTooSmallCode` | A first supply below the creation minimum, an amount below the swap service's minimum, or a withdrawal or sweep below its least amount |
+| 42 | `RheaBusyCode` | Another execute being prepared, a creation supply still under way, or a withdrawal or sweep that may still be admitted |
+| 43 | `RheaWrongPasswordCode` | The password is wrong; not a refusal, and the approval stands |
+| 44 | `RheaNotAdmittedCode` | The admission gate is closed |
+| 45 | `RheaFundNEARCode` | The MCA has too little NEAR |
+| 46 | `RheaUnavailableCode` | Another reason a withdrawal or sweep isn't possible now, or a pool that isn't taking a supply (`poolClosed`, `poolFull`) |
+
+Tests in `core` pin the values, and the client (`shared/src/transfer.ts`)
+names the same numbers.
+
+A refusal of a withdrawal, sweep or supply carries its figures in `details`
+(`core.RheaErrorDetails`):
+
+| Code | `details` |
+| --- | --- |
+| `RheaBusyCode`, `RheaNotAdmittedCode` | `admission`: the gate's codes (`pending` for busy) |
+| `RheaAmountTooSmallCode` | `leastAmount` and `leastBy` |
+| `RheaUnavailableCode` | `reason`: `feeCap`, `noRoute`, `supplyArriving`, `poolClosed`, `poolFull` (a sweep into supply or a supply beyond the supply limit), `quoteUnusable` (a payout quote whose least delivery isn't above zero and at most its expected delivery), or `leastAboveBalance` and `leastAbovePool` with `leastAmount`, `maxAmount` and `leastBy` |
+| `RheaFundNEARCode` | `nearMissing` (yoctoNEAR, exact) and `account` (the MCA) |
+
+The least amount is the largest of 50 times the relayer fee, one base unit
+and the swap service's minimum when a quote reported it; a withdrawal's
+amounts leave the lent balance, so its fee is added. When the least amount
+is more than can be taken out now (`maxAmount`, on the same terms), every
+amount is refused with `leastAboveBalance` or `leastAbovePool`, whichever
+limits it, since asking for more can't help. `leastBy` names what set the
+least amount: `fee` for 50 times the fee, `swap` for the swap service's
+minimum, and nothing for one base unit. A payout quote is checked as usable
+before a preview asks for NEAR and before an approval is issued. A preview checks in this
+order: the fee cap, the least amount, the balance, the pool, the route,
+then the MCA's NEAR, so an amount that can't move is never answered with a
+request for NEAR. An execute checks the NEAR before it asks for the binding
+quote. The account view, withdrawals and sweeps build the admission input
+the same way, so the installation's own last business reads as
+`verifying`.
+
+A call without a usable answer (a lost connection, an HTTP error, no
+answer in time, or a body of another shape) may have been carried out.
+An answer counts only if its shape fits: an operation with the same
+`previewID`, a marked refusal, or `ok: false` with a message. From then
+on the client only settles the call: it sends execute with
+`"settle": true` and the same `previewID`, until an operation or a
+refusal comes back; an error of the API in between doesn't end this.
+Settling never starts anything and needs no password
+(`core.RheaSettle`). It goes through the same lookup and gate as
+execute, and answers the stored operation or the answer already given,
+waits for a call being prepared, and otherwise ends the approval with a
+final `RheaPreviewAgainCode` refusal, which a call that arrives later
+also gets. The stored operations are read again under the gate before it
+refuses, and after each wait: a call that broke off between the store and
+its return (a panic in a wallet call) leaves an operation and no answer,
+and a stored operation is the answer even while its deposit is being
+sent. An execute call reads them again under the gate in the same way
+before it records any refusal, so a call that waited on one that broke off
+after storing gets the operation, not a refusal for the stored operation's
+move of the sequence. A failed read is an error, never a refusal, and
+leaves the transfer open. If every call made with a `previewID` was
+answered with an error of the API, nothing is open.
+
+The same codes reach previews: a supply preview below the swap service's
+minimum carries `RheaAmountTooSmallCode` and names the minimum in the
+source coin, and one made while a creation supply is under way carries
+`RheaBusyCode`.
+
+Previews also carry figures for the check step: the quote's dollar values
+on both sides (`amountInUSD`, `amountOutUSD`), Caribou's part of the swap
+from the quote's entry for Caribou's fee recipient alone (`caribouFee`,
+absent when the quote has none, as for withdrawals and sweeps, which
+carry no application fee), a sweep's NEAR fee in dollars (`feeUSD`), and
+for a supply the wallet's own estimate of the deposit's network fee
+(`networkFee`, in the atoms of the asset that pays it, including a new
+token account on Solana). A withdrawal preview whose gross amount had to
+be lowered to what can be withdrawn now says so (`lowered`), and what limited
+it (`loweredBy`: `balance` or `pool`). Numbers above
+2^53 − 1 are refused, so no amount loses precision in JavaScript.
+
+### Display fields
+
+Core works out four fields for every operation it serves for display
+(`stampDisplay`, `core/rhea-display.go`): in `/rhea/ops`, in a preview's
+`ops` and in an execute answer. They are never stored, so a change in how
+they are worked out applies to old records too. `/rhea/ops` also stamps
+`needsAttention`, `canDismiss`, `returnedTo` and `retryAt`; a preview's
+`ops` and an execute answer carry the four display fields only.
+
+| Field | Value |
+| --- | --- |
+| `outcome` | `active` while under way; then `done` (supplied in full, or a payout delivered), `partial` (part supplied, the rest left in the MCA), `stranded` (arrived in the MCA and not supplied), `unconfirmed` (a supply that ended with no deposit transaction recorded or reported, whose deposit may have been sent), `failed`, or `dismissed` |
+| `direction` | `intoPool` for a supply or a sweep into supply, `toWallet` for a withdrawal or a sweep to a wallet |
+| `walletAtoms` | The leg's wallet-side amount in the wallet asset's atoms, rounded down: what a supply sent, or what a payout delivered once 1Click reports it |
+| `interestToken` | A withdrawal's recorded interest, in token base units (see Interest record) |
+
+`walletAtoms` is converted from 1Click's units with the decimals 1Click
+gave for the wallet asset when the operation was created
+(`ServiceDecimals`), which can be more than the asset's own. Without them,
+or without the asset's units, it is empty: a scale is never guessed.
+`interestToken` is empty until the withdrawal's split is recorded, and
+without the market's extra decimals stored at signing.
 
 ## USD rates
 
@@ -160,9 +337,49 @@ amount worth 5 USD at the exact rate (rounded up), whichever is more.
 Twice the fee leaves a supply at least the size of the fee at the delivery
 floor; the 5 USD term keeps an account from being created for a supply
 worth a few cents. The preview carries the minimum as `creationMinimum`
-(amount and USD value), and a quote below it is refused with the minimum
-named. Execute re-checks the minimum against the committed quote at the
-current rate before anything is persisted or sent.
+(amount and USD value), and a quote below it is flagged
+(`belowCreationMinimum`) rather than refused, so the minimum can be shown.
+Execute re-checks the minimum against the committed quote at the current
+rate before anything is persisted or sent, and refuses with
+`RheaAmountTooSmallCode`.
+
+Execute refuses a committed quote whose input is not exactly the
+approved amount. Before the supply is stored, the wallet estimates the
+fee for the exact deposit, at the fee rate the send then uses: the wallet
+must accept the deposit address, the source balance must cover the
+amount, the asset that pays the fee (the parent chain's for a token) must
+cover the fee by itself, and a fee more than a quarter and more than $0.10
+above the one shown (or by an unknown dollar amount) is refused with
+`RheaPreviewAgainCode`. A preview that showed no fee estimate can't be
+executed and is refused the same way. The preview's stand-in address
+isn't checked.
+
+A wallet whose fee coin can't pay the fee fails its estimate. On the EVM
+networks the preview then asks again without an address, which skips the
+balance checks and gives the whole cost, and shows that fee with
+`feeShort` set when the fee coin doesn't cover it. Elsewhere the estimate
+without an address isn't used: Solana's leaves out the rent of a new
+token account and its balance checks still apply, and XRP tokens and NEAR
+check the balance either way. There the preview has no fee, as does one
+whose fee coin balance can't be read, and the client says the fee couldn't
+be estimated. Execute refuses with `RheaPreviewAgainCode` a deposit whose
+fee coin falls short on an EVM network, and any deposit whose estimate for
+the real address fails elsewhere, so that a new preview shows what is
+known.
+
+The supply is stored before its deposit is sent, so one stored without a
+deposit transaction may have been sent. Its quote's expiry is inferred,
+not final (`EXPIRED`, inferred from `QUOTED`): the supply stays among the
+followed operations, and a later service status supersedes it, until the
+inferred-state horizon passes. The status is read before the supply is
+given up, so one that spent the horizon offline gets one more look after a
+restart. A supply never reported ends `EXPIRED` with `unconfirmed` set
+and the outcome `unconfirmed`: it couldn't be confirmed, which is not
+proof that nothing was sent. While it is followed, its note says it is
+being checked ("Checking on supply"), and its end is announced as
+"Supply couldn't be confirmed". The deposit is never sent a second
+time. Cross-chain swaps share the leg code
+and keep their own expiry rule.
 
 Token-side amounts (delivery, floor, creation fee and minimum) use the
 decimals of the token contract's `ft_metadata` at the read block. A swap
@@ -384,8 +601,9 @@ balance.
 
 The MCA pays the business's storage deposits (0.00125 NEAR each: two
 when the MCA registers with the token, otherwise one) from its unlocked
-NEAR, and a withdrawal is refused, naming the MCA to fund, when that
-balance is below the deposits plus 3 yoctoNEAR of `ft_transfer` deposits.
+NEAR, and a withdrawal is refused with `RheaFundNEARCode`, the NEAR
+missing and the MCA to fund, when that balance is below the deposits plus
+3 yoctoNEAR of `ft_transfer` deposits.
 
 ### Sweep
 
@@ -483,7 +701,7 @@ reported the tree, as all attribution evidence does.
 The MCA must cover the fee and the business's attached deposits from its
 unlocked NEAR (balance less storage staking), without counting the deposit
 the relayer attaches to `exec`, which the signature does not bind. A
-refusal names the MCA and the NEAR it needs. MCAs are created with about
+refusal (`RheaFundNEARCode`) names the MCA and the NEAR missing. MCAs are created with about
 0.1 NEAR and a sweep costs about 0.002 NEAR.
 
 The signed request's `attach_deposit`, which the relayer attaches to
@@ -537,20 +755,30 @@ on.
 operation whose evidence is final. Dismissing moves no funds and changes
 no amounts, refunds, notes, or ledger events: the operation leaves the
 active set, stops polling, releases any guard it held, and records the
-time and a note (`dismissal`). The note, also sent as the notification,
-says "Dismissing moved no funds", repeats the operation's last notes
-(where its tokens went, or that they came back) and, for an unattributed
-refund or a creation supply's binding, says what that means. Dismissing a dismissed operation
-returns it unchanged. The final check and the write happen under the
-operation lock, and every later update of a dismissed operation is
-refused, so a poll that read the operation before the dismissal cannot
-overwrite it or make it active again. Backoff and resubmission schedules
-are cleared under the same lock, and a pass that finishes afterward
-reloads the operation and schedules nothing for it. The same holds after
-any move to a state whose pass reads no attribution backoff (a 1Click leg
-in flight, for one): backoff is scheduled and shown (`retryAt`) only for a
-supply being attributed, a withdrawal or sweep resolving its submission, a
-sweep in `EXECUTED`, and a leg in `REFUNDED`.
+time and a note (`dismissal`). Like any operation no longer open, it is
+stamped with the time it was first stored as ended (`endedAt`, set by
+`storeOp`). The note, also sent as the notification, says "Dismissing
+moved no funds", repeats the operation's last notes (where its tokens
+went, or that they came back) and, for an unattributed refund or a
+creation supply's binding, says what that means. Dismissing a dismissed
+operation returns it unchanged. The answer is the stored record, without
+the fields worked out at read time (`outcome`, `direction`,
+`walletAtoms`, `interestToken`, `needsAttention`, `canDismiss`,
+`returnedTo`, `retryAt`); a client reads `/rhea/ops` again for them. The final check
+and the write happen under the operation lock. Every update through
+`updateOp` (the polls and the attribution passes) skips a dismissed
+operation, and an override is refused for one, so a poll that read the
+operation before the dismissal cannot overwrite it, attribute it, or
+make it active again. One write still lands: the summary can mark a
+dismissed supply's source balance as read (`sourceBalanceRead`, by
+`markSourceBalanceRead`), which changes nothing else. Backoff and
+resubmission schedules are cleared under the same lock, and a pass that
+finishes afterward reloads the operation and schedules nothing for it.
+The same holds after any move to a state whose pass reads no attribution
+backoff (a 1Click leg in flight, for one): backoff is scheduled and
+shown (`retryAt`) only for a supply being attributed, a withdrawal or
+sweep resolving its submission, a sweep in `EXECUTED`, and a leg in
+`REFUNDED`.
 
 A creation supply can be dismissed only once it can no longer create an
 account: with its no-account proof, or, when its delivery named an MCA,
@@ -562,6 +790,28 @@ was refunded in full. The binding is read outside the operation lock;
 the operation is then reloaded under the lock and dismissed only if its
 state, evidence, and MCA are unchanged. A creation supply with neither
 stays (see Supply).
+
+`canDismiss` in `GET /rhea/ops` marks an operation that `dismissible`
+has no objection to: `DELIVERY_UNRESOLVED`, `EXECUTED`, or a withdrawal
+or sweep leg in `REFUNDED`, not dismissed, with final evidence, and for
+a creation supply a no-account proof or an MCA named by its delivery. It
+offers an attempt, not a result: a creation supply's binding is read at
+the call, and a binding that is missing or names another account refuses
+it. `NONCE_CONSUMED_UNATTRIBUTED` never rests on final evidence and is
+never marked. Like `needsAttention`, it needs no network read, is
+computed when read, and is never stored.
+
+`returnedTo` in `GET /rhea/ops` reports a supply's recorded return to an
+account that isn't the person's: `party` (`accountManager` or
+`verifier`), `account` and `amount` in token base units. It is set only
+for a supply with final evidence whose `refunds` hold an entry for the
+operation's account manager or for the intents verifier, matched by
+name, and only while the supply is unresolved or once it was dismissed.
+A change to 1Click's lists clears `evidenceFinal` and can leave
+`refunds` from the old lists, and a verifier return can still be followed
+by a 1Click refund, so `refunds` alone is not read for display. The field
+reports the recorded hop, not who holds the money now. It is computed
+when read and never stored.
 
 Dismissal has no accounting effect: an operation's ledger events were
 recorded from final receipts when it was attributed, and stay as they
@@ -579,7 +829,12 @@ apart from dismissal and sets no `evidenceFinal`, `noAccountProof`, or
 `dismissal`; it changes no state, amounts, or ledger events, and stops no
 polling. The call
 requires the acknowledgement value for the operation's override kind, and
-without it the error names the financial risk. The conditions that need
+for an eligible operation without it the error names the financial risk.
+Whether an override is due (`overrideDue`, the timing conditions) is
+checked only after a correct acknowledgement, so the time an override
+falls due is not learned without sending it. Like a dismissal's, the
+answer is the stored record without the fields worked out at read time.
+The conditions that need
 no network read are checked under the operation lock, the network reads
 run outside it, and the operation is reloaded under the lock. The
 override is stored only if its eligibility and evidence are unchanged:
@@ -828,16 +1083,21 @@ Every relayer business (withdrawal, sweep) requires all of:
 3. every nonce below the current one is verified: starting from the
    account's persisted verified prefix (nonce 0 for a new record), each
    nonce up to current − 1 maps to an exec found through the relayer
-   history and read on chain, whose transaction is final and complete;
-   the verified prefix advances and is persisted;
+   history and read on chain, whose transaction is final and complete,
+   or lies below the gap assumption (see below); the verified prefix
+   advances and is persisted;
 4. for a sweep, no supply of the same token is `DELIVERED` or
    `DELIVERY_UNRESOLVED` (a pending delivery can still change the
    balance).
 
-A gap in the nonce chain (a nonce consumed outside the relayer) leaves
-admission unresolved. When every unverified nonce belongs to a local
+A gap in the nonce chain (a nonce the walk cannot verify: a request the
+relayer history does not list, from another installation or from before
+a restore, or a nonce consumed outside the relayer) leaves admission
+unresolved until the gap assumption is taken. Within the first-sight
+window the window alone is given as the reason (`window`); after it, the
+reason is the gap (`gap`). When every unverified nonce belongs to a local
 operation, the reason names those operations as the last ones awaiting
-verification instead. Once a local operation's exec at the checkpoint
+verification instead (`verifying`). Once a local operation's exec at the checkpoint
 nonce is read admitted, final, and complete, the checkpoint moves past
 it; it never moves across a gap, so execs completing out of order wait
 for the walk.
@@ -854,16 +1114,88 @@ account view (`foreignExecs`, at most 16): it indicates another
 installation on the same seed or a restored database. It does not close
 the gate.
 
+A walk that leaves admission unresolved is not repeated at every refresh:
+the next one waits 30 seconds, doubling to two hours, and the delay
+starts over when the account's nonce or checkpoint moves. The account
+view's last walk carries the time of the next one (`retryAt`). The delay
+is kept in memory, so a restart walks at once.
+
+### Gap assumption
+
+The relayer history lists only the requests RHEA's site submits with
+display data (`page_display_data`); on mainnet it lists none of
+Caribou's, so a restored wallet cannot find the execs of its earlier
+requests, and one installation cannot find those of another on the same
+seed. Such nonces are taken as complete once the account's requests have
+stopped for the signature window. A restore and a second installation's
+request are handled alike.
+
+A gap is seen when a refresh reads the MCA's nonce at a final block above
+the checkpoint, the walk has not verified the nonces in between, and no
+local operation on the MCA is `SIGNED`, `SUBMITTED` or `SUBMIT_UNKNOWN`
+(condition 1). The account record keeps it as `GapSince`: the nonce, and
+the height and chain time of that refresh's final block. A restore sees
+one at first sight. A later refresh that reads a different nonce moves
+`GapSince` to its own block, which restarts the wait; one whose walk
+verifies the gap clears it. While a local operation may still be
+admitted, no gap is recorded, and a recorded one is kept as it is.
+
+When a refresh's final block is at or past `GapSince` chain time plus
+`rhea.MaxDeadlineWindow` plus the two-minute margin (twelve minutes), the
+nonce read there still equals `GapSince`'s, and no local operation may
+still be admitted, the nonce becomes the checkpoint. The account record
+keeps the assumption apart from what was verified: `AssumedBelow` is that
+nonce and `AssumedHeight` that block, the account view shows them as
+`assumed`, and `GapSince` is cleared. The assumption is logged at info
+level. A gap seen later is assumed in turn.
+
+The assumption rests on two premises that the held nonce does not prove.
+The first is that no signature this installation did not make, signed
+before the nonce last moved, can still be admitted. Caribou's own
+validator (`wallet/rhea/business.go`) refuses a deadline more than ten
+minutes past the block it checks against; the wait takes the same bound
+to hold for every other client, which nothing read here establishes. The
+second is that every assumed nonce's business has finished: it was
+consumed at least the wait before the block the assumption is taken at,
+and its receipts, child receipts included, are taken to have run by then.
+A delayed receipt is not proven complete by a nonce that holds still.
+Only the refresh's own final block is read: a wallet that stays closed past the
+wait takes the assumption at its next refresh, and no nonce is read at
+an older block, which the regular endpoints may no longer keep. A nonce
+that moved while the wallet was closed is a new gap, and waits from the
+refresh that reads it. Below the assumed nonce the walk verifies nothing
+and records no foreign exec; above it, the walk still runs with its
+back-off, so this installation's own requests verify by their batch
+results and an exec the history does list is still recorded.
+
+An installation that keeps making requests at intervals shorter than the
+wait keeps restarting the other's wait; the other's take-outs stay held
+until the requests stop for twelve minutes. A take-out of this
+installation whose reply was lost (`NONCE_CONSUMED_UNATTRIBUTED`) leaves
+a gap too: it is assumed after the wait, and the operation keeps its
+state.
+
 ## Fees
 
 | Business | Fee | Caps |
 | --- | --- | --- |
-| Withdrawal | relayer `GAS_FEE` for the token plus 0.00125 NEAR per storage deposit at `get_near_value`, paid from supply | 2 % of the net amount and 2 USD at the token's ticker rate, or its fresh 1Click price without one |
+| Withdrawal | relayer `GAS_FEE` for the token plus 0.00125 NEAR per storage deposit, valued at the NEAR price over the token's price (both ticker rates, or both fresh 1Click prices without them), paid from supply | 2 % of the net amount (a least amount of 51 × fee leaving the lent balance) and 2 USD at the same token price |
 | Sweep | `GAS_FEE` for `near` plus 0.00125 NEAR per storage deposit, as a native NEAR `GasPayment` | 2 % of the swept amount (fee valued at `get_near_value`) and 2 USD at the NEAR ticker rate, or the fresh 1Click wNEAR price without one |
 
 Fees round up and net amounts round down in integer arithmetic. The USD
 cap converts at the exact value of its price and rounds down, so the cap
-is never worth more than 2 USD at that price. The caps guard
+is never worth more than 2 USD at that price.
+
+A withdrawal's NEAR part is priced as RHEA's site and SDK price it
+(`searchMatchAssetId` in the SDK, 0.1.22): `GAS_FEE` plus the storage
+deposits × 0.00125 NEAR × the market NEAR price ÷ the token's price. A
+withdrawal made through the site paid 5710 USDC base units with
+`GAS_FEE` 3000, one deposit and NEAR at 2.168 USD; `get_near_value`
+(3.00) would have charged 6750. For the wNEAR market the NEAR part is
+exactly the NEAR. Because the fee moves with the prices, an execute whose
+fee has risen by up to 5 % of the NEAR part over the previewed fee signs
+the previewed fee; a larger rise is refused, and the preview is run
+again. The signed fee is never more than the one previewed. The caps guard
 against a poisoned relayer configuration; they are not tuned from
 observed acceptance. `get_near_value` is a rate configured on the AM
 (3 USDC per NEAR at every reading so far), not a market price, so the 2 %
@@ -886,34 +1218,391 @@ each up on the AM; positions, plain balances, and the nonce are read at a
 final block and reported as recovered holdings. In-flight operations from
 the previous installation are not recovered. The first sighting records
 the account's first-seen chain time, which starts the admission window.
-Concurrent installations of the same seed are not supported for lending.
-The creation guard is local, so two installations that both see no
+A restored wallet sees its earlier requests as a gap at first sight and
+takes the gap assumption once the nonce has held still for the window
+(see Gap assumption). Its balance shows from its first reading, during
+the window too, with interest unknown; interest is counted from its
+first settled reading, which comes after the assumption: interest earned
+before the restore is not shown, and the account view says so (`found`
+on the market).
+
+Two installations of the same seed both work. Each takes the other's
+requests as a gap: its take-outs and sweeps are held, with the reason
+`gap`, until the account's requests have stopped for twelve minutes, and
+its balance keeps showing meanwhile. Its readings do not settle during
+the wait; once the gap is assumed, the assumption ends the counting
+period at the last settled reading before it and starts a new one at the
+first after it, so interest counted before is kept and the interest of
+the gap interval is lost. The creation guard is local, so two installations that both see no
 account can both send a creation supply. The account manager binds the
 identity on the first delivery that lands and refuses the second
 (`Already bound`); the second delivery's tokens are credited back to the
 intents account that withdrew them, not the origin wallet (see Supply),
 and no refund to the origin wallet is established.
 
+## Account code
+
+The MCA code is a NEP-591 global contract the account manager names by
+hash (`get_latest_mca_wasm_code_hash`); the account view reports an
+account's own hash (`codeHash`) beside the latest (`latestCodeHash`).
+Nothing in Caribou depends on the hash. On 2026-12-16 the latest was
+`9ccDF9P8DoSbvHHLcKH3ja6j62yQboyoFH1cVfSA8j8C`, whose NEP-330 metadata
+reads version 0.1.7, built from `ref-finance/multichain-account` at
+`0ecfe9c15c5a`; the relayer configuration advertised `MCA_VERSION` 0.1.7.
+`rhea001569`, whose captured execs ran under 0.1.6
+(`FDX6nYTmwVVwkjSXwFZ8xRjkPsyU1BEt1QqB9TbXwD11`, built from `e38610b6e4ed`),
+ran 0.1.7, and `rhea000001` still ran 0.1.5: accounts move to new code one
+by one (both versions export `upgrade_to_latest`). The repository is not
+public, so the comparison below rests on the two deployed wasm files and
+on one 0.1.7 exec.
+
+What the binaries contain (exports and embedded strings; behavior is
+inferred, not run):
+
+- Both versions export the same 23 methods, and both contain the five
+  refusal names checked in this comparison (`InvalidNonce`,
+  `DeadlineExpired`, `InvalidEvmSignature`, `InvalidCaller`,
+  `WalletDoesNotExist`). 0.1.7 adds others, among them the decoding
+  errors `invalid zlib data` and `invalid decompressed JSON`.
+- 0.1.7 contains a `public_authorization_accepted` event of standard
+  `mca` with `auth_source`, `authorization_id`, `business_hash`,
+  `signer_wallet_hash` and `tx_request_count`, domain tags
+  `MCA_AUTHORIZATION_V1`, `MCA_BUSINESS_V1` and `MCA_WALLET_V1`, and
+  authorization source names `exec_wallet_signature`,
+  `exec_near_predecessor`, `on_auth_wallet_signature`,
+  `intents_wallet_signature` and `zcash_transaction_verifier`.
+- 0.1.7 contains zlib and base64 decoding and the error `Invalid
+  ft_on_transfer message: JSON: ; compressed:`, which suggests that
+  compressed `ft_on_transfer` messages are tried beside plain JSON.
+  Plain JSON supply messages, which Caribou sends, are expected to be
+  accepted; the funded release test confirms it.
+
+What was observed, on one path only (a third party's relayer `exec` of a
+withdrawal):
+
+- The MCA's own receipt logged one `public_authorization_accepted`
+  event (version `1.0.0`) with `auth_source` `exec_wallet_signature`,
+  `mca_id`, `nonce` and `deadline` beside the fields above. Whether every
+  authorization path logs it is not shown by one exec. The receipt
+  decoders select events by standard, so it is skipped.
+
+The exec, `6PRhH1uBmvw57a7vkwwZDcNLpQURLHaDdKcWQLUsjZvf` on
+`rhea001569` (a withdrawal with collateral, nonce 120), read back through
+`wallet/rhea` as a complete tree with its evidence available. Its
+transfers, Burrow events and exec call decoded, and its business,
+re-encoded canonically, recovered the signing identity strictly and in
+the re-emitted encodings. Its transfers are three plain `ft_transfer`
+actions, with no `ft_transfer_call`: `ResolvedTransfers` succeeded with
+none present, and the capture holds no 0.1.7 transfer resolution. The
+events it shares with the 0.1.6 captures in `wallet/rhea/testdata`
+(`ft_transfer`, `withdraw_started`, `withdraw_succeeded`, `fee_detail`)
+have the same keys; `decrease_collateral` appears only in this capture,
+with no earlier one to compare. Caribou's own business shapes, a supply
+delivered with the recipient message, transfer resolution and the refusal
+paths under 0.1.7 are left to the funded release test.
+
 ## Recovery limitation: execution outside the relayer
 
 Recovery and attribution follow only `exec` transactions submitted by the
-relayer. The deployed MCA code (v0.1.6; the source is private) also
+relayer. The deployed MCA code (v0.1.7; the source is private) also
 exports `on_auth`, the hook `intents.near` calls for an `auth_call`
 intent, and `execute_zcash_business`, and its identifiers include a
-business-with-signature message type. How these entry points authorize a
-business is not established from the code alone, and no execution through
+business-with-signature message type. Version 0.1.7 names its
+authorization sources in the `public_authorization_accepted` event (see
+Account code): `exec_wallet_signature`, `exec_near_predecessor`,
+`on_auth_wallet_signature`, `intents_wallet_signature` and
+`zcash_transaction_verifier`. Paths other than a relayer `exec` therefore
+exist in the code. Whether any of them accepts a business for an EVM
+identity is not established from the code alone, and no execution through
 them has been observed on the accounts sampled.
 
 If a business can run through such an entry point, it consumes a nonce in
-a transaction that is not a relayer `exec`. Signed requests are public
-once submitted (the relayer's batch endpoint returns them without
+a transaction that is not a relayer `exec`, which the walk cannot verify.
+Such a nonce is a gap like any other, and is taken as complete once the
+nonce has held still for the wait (see Gap assumption). Signed requests
+are public once submitted (the relayer's batch endpoint returns them without
 authentication). Such an execution runs exactly the signed business, but
 attribution finds no relayer exec carrying the business, so the
-operation stays `NONCE_CONSUMED_UNATTRIBUTED`, and the nonce walk finds a
-gap and holds admission unresolved. Both fail closed, at the cost of
-liveness: withdrawals and sweeps stay blocked until the execution is
-understood. Comprehensive recovery is not claimed until this is
+operation stays `NONCE_CONSUMED_UNATTRIBUTED`, and open: its position's
+readings do not settle and its interest stays unknown until the
+execution is understood. The nonce walk finds a gap, which holds
+withdrawals and sweeps only until the gap is assumed (see Gap
+assumption). Comprehensive recovery is not claimed until this is
 validated, by a funded check or the contract source.
+
+## Interest record
+
+Interest is measured, not taken from rates. Each position (account
+manager, MCA and token) is read at final blocks, and the record keeps the
+latest reading, the latest settled one, and the position's counting
+periods (`db.RheaReading`, one record per position). A reading
+(`db.RheaReadingPoint`) holds, from one block, the supplied balance and
+shares, collateral, debt, the MCA's own token balance, the market's pool
+balance and shares, any assets outside the allowlist, and the foreign
+nonce: one above the highest nonce among the execs the nonce walk
+recorded on the account (`RheaAccount.ForeignExecs`), those whose business
+one of this wallet's identities signed but no local operation matches.
+
+A reading is attempted at every engine refresh (every 5 minutes while
+logged in, once lending has been used, and when the engine is asked to
+look again) and before a supply to an existing account, a sweep into
+supply and a withdrawal, at the block the operation is planned at. The
+attempt is not required: a refresh whose discovery, block or nonce read
+fails takes no reading, and a failed reading (`takeReadings`) records
+the error, stores no point, or stores one that is not settled. Its
+callers go on either way, so a withdrawal can split against an older
+settled reading, and the summary shows the last reading stored. A reading
+is settled when the account's nonce checkpoint equals its nonce, no operation
+on the position is open, and its block is at or above every receipt
+recorded for the account. Only settled readings move the periods.
+
+### Pool flows
+
+Every operation carries its pool flows (`RheaOp.PoolFlows`): the Burrow
+`deposit` and `withdraw_succeeded` events for its MCA and token, the
+relayer fee's withdrawal included, each at the height of its receipt's
+block. They are read from the same final, fully reported receipt subtree
+as the operation's ledger events, in the same update that attributes the
+phase, and keyed by receipt, log and item so evidence seen twice counts
+once. `PoolFlowsKnown` is set once every phase that can move the
+operation's money into or out of the pool is attributed, or the operation
+is proven never to have reached the pool. The flows are also known
+(`opFlowsKnown`) without it for a supply proven never funded, a sweep to a
+wallet (it moves only the account's own balance), and any operation in
+`NOT_EXECUTED`, which a superseded withdrawal reaches without the flag.
+Otherwise the flows are unknown, not none: requested amounts, fees and
+`DrawnFromAccount` are never used as flows.
+
+Open, for settledness, is a separate rule (`opOpen`): a supply is open
+while it is active and its flows are not known; a signed business is open
+in `SIGNED`, `SUBMITTED`, `SUBMIT_UNKNOWN`, `NONCE_CONSUMED_UNATTRIBUTED`
+and `EXECUTED`, until its exec is attributed, whatever its 1Click leg is
+doing; a dismissed operation is never open.
+
+### Counting periods
+
+Interest in a period at a settled reading is
+
+```text
+balance at the reading - start balance + releases - deposits
+```
+
+over the flows above the period's start and at or below the reading, so
+money moved by recorded operations cancels and what is left is what the
+balance grew by itself. All amounts are Burrow internal units; interest
+can be negative when the share price falls.
+
+A period starts:
+
+- at the creation supply's starting reading (`first_deposit`), stored with
+  the supply: zero shares and the market's pool at the final block that
+  showed the MCA not to exist, when the share check covers everything from
+  there to the first settled reading;
+- at the first settled reading otherwise (`found`), as after a seed
+  restore or for an account opened elsewhere;
+- at the reading after an ended period (`restarted`).
+
+A gap assumption (see Gap assumption) ends a market's open period once:
+at the first settled reading at or above `AssumedHeight` after one below
+it, however late that reading comes and however well the shares match,
+since the nonces taken as complete may have moved money in any way. The
+creation supply's starting reading is not used when an assumption lies
+between it and the first settled reading.
+
+Between two settled readings the activity must match the recorded flows.
+It doesn't when either reading shows collateral or debt, when the foreign
+nonce changed, when a withdrawal with an unknown split released money
+between them, or when the change in shares falls outside what the
+recorded flows allow. The share check converts each flow at the lower and
+the higher of the two readings' pool share prices, with exact integers
+(a deposit adds `floor(D / hi)` to `floor(D / lo)` shares, a withdrawal
+takes `ceil(W / hi)` to `ceil(W / lo)`), and with no flows the shares must
+not move. When the activity doesn't match, the period ends at the previous
+settled reading with the interest it had then (`FinalInterest`, empty when
+it couldn't be worked out) and the reason (`EndReason`), and a new one
+starts at this reading. No period is open while the position holds
+collateral or debt. An ended period is never recomputed.
+
+### Withdrawal split
+
+A withdrawal's release is divided into interest and the money put in,
+interest first (`RheaOp.Split`, `db.RheaInterestSplit`). It is an
+allocation from what had been earned, not a measurement of the units
+withdrawn. When the withdrawal is signed, the split records the current
+period and the interest earned in it at the last settled reading. When its
+release is attributed, interest is the smaller of what was released (the
+relayer fee included) and what the period had earned at signing less the
+interest other withdrawals of the period have recorded, never below zero;
+the rest is principal. The split is set once, under the lock that stores
+the operation, so the withdrawals of a period never split out more than it
+earned in whatever order they are attributed. A last settled reading
+below the account's `AssumedHeight` is no point to split at, since the
+nonces taken as complete may have taken that interest out already: the
+split is unknown until a settled reading above the assumption exists.
+Without a settled reading or
+an open period at signing, the split is unknown, not zero, and never
+blocks the withdrawal; neither does a damaged record. A failed read of
+the record at signing is an error, and the withdrawal is not signed.
+
+## Summary
+
+`GET /rhea/portfolio` (`core.RheaPortfolio`) returns the wallet balance
+records that are available (a wallet without one is left out) with the
+lending summary, read from local records without a network request: one
+snapshot of the lending records at one revision first, then copies of the
+balances. The two are successive reads, so a change between them can show
+as a short discrepancy until the next read. `lending` is null when
+lending has never been used, and `lendingError` says why the records
+could not be read, so the lending part is then unknown rather than
+unused. A total then shows the last complete one, or with none, the
+wallet balances alone with a note: a summary read earlier is never added
+to newer balances, which may already hold money it counts.
+
+The summary carries the revision, the MCA, the restore lookup flag while a
+lookup is pending, one entry per market, assets outside the allowlist,
+`incomplete` (why the lending part of a total is incomplete), and
+`checking` (the ended-supply check below, separate from the amounts'
+statuses). Each market has five amounts, each with its reading's block
+time and a status. They come from the newest reading, settled or not,
+while no operation on the position is open: a reading's block state is
+the balance whatever the nonce checkpoint says, so a gap never withholds
+it, as during a restore's window. With an operation open they come from
+the last settled reading, against which the money on its way is listed
+apart (`transit`), so nothing counts twice; with none settled all five
+are then `unknown`, and `incomplete` says so. "Has not been read" is
+given only for a market with no reading at all. The status is `checking`
+while an operation on the position is open; otherwise `old` when the
+reading is 15 minutes old or more, its block time is further in the
+future than the allowed clock skew, or a reading error was recorded after
+it was read; otherwise `current`. Interest figures come from settled
+readings only: amounts shown from a reading that isn't settled leave
+them `unknown`, never zero.
+
+- `lent` is the supplied balance less what withdrawals not yet covered by
+  a settled reading take out; `unlent` the MCA's own token balance less
+  what sweeps out take; each is shown no lower than zero. A withdrawal
+  counts with its signed maximum and fee from signing until its
+  movements are recorded, and one that ended with its movements unknown,
+  as a dismissed one can, until a reading requested after it ended. Once
+  an operation's movements are recorded, only those above the reading are
+  taken off: its pool releases from `lent`, and from `unlent` its
+  transfers out of the account less the releases' proceeds paid into it.
+  Burrow lowers the supplied balance at a release's `withdraw_started` and
+  logs `withdraw_succeeded` in a later callback, so a release, the relayer
+  fee's included, is placed at its start (`DebitHeight` on the pool flow,
+  matched to the success by amount); the success height stays the
+  evidence for the share check and interest. A transfer is placed at the
+  receipt that logs it, where the balance changes, which covers a sweep
+  out. A release with no single matching start, or recorded before start
+  heights were kept, can't be placed against a reading below its
+  success: such a reading isn't shown, the last settled reading is, with
+  the movements above it, and with none the market's value is unknown and
+  the total partial. A credit after the operation's last pool flow, such
+  as a refund paid back into the account, is left for a later reading to
+  show.
+- `value` is the supplied balance plus the own balance less both
+  deductions, clamped at zero only at the end: what the position adds to
+  a total. It is unknown while the account holds collateral, debt or an
+  asset outside the allowlist. Totals use `value`, never `lent` plus
+  `unlent`.
+- `collateral` and `debt` are shown as read.
+- `interestAllPeriods` is the final interest of every ended period plus
+  the current one's at the last settled reading; `interestThisPeriod` the
+  current period's alone, earned since `interestSince`;
+  `interestInBalance` the current period's less what withdrawals split out
+  of it. `started` is when the first period began, given from the periods
+  whether or not the interest figures are known. Both of the next two
+  need a first period that began when the account was found (reason
+  `found`), never `first_deposit`: `found` marks one that began with a
+  positive supplied balance, unless a supply of this wallet created the
+  account, so earlier interest isn't known; `startedUnlent` one that began
+  with a supplied balance of zero.
+- `transit` lists money on its way, kept out of the total. A supply has
+  a row while it is active with flows unknown, and once its flows are
+  known until the reading the amounts come from covers them; a dismissed supply, one
+  proven never funded and one whose refund ended have none, even with
+  flows missing. A withdrawal or sweep to a wallet has a row from signing
+  while the operation is active and not `NOT_EXECUTED`, whatever the swap
+  service reports: a payout `REFUNDED` but still awaiting attribution
+  keeps its row. Amounts are a supply's in its wallet asset's atoms, or
+  a payout's in whole coins of the market token; one stored without the
+  decimals that scale it has no amount.
+
+A supply's money leaves a wallet balance before the lending side shows
+it. While the supply is open its amount is a transit row, kept out of the
+sum on purpose until a settled reading shows the credit. Once it is no
+longer open, the engine reads its source balance, with the wallet
+reporting it was synced before and after, and marks the supply
+(`SourceBalanceRead`) only once the new balance is in place. While an
+ended supply is unmarked and its source wallet has a balance record in
+the pair, `checking` is set, the supply's market is marked
+`sourceUnread`, and the total shows the last complete one and gives no
+shares, with the parts still shown. With no last complete total, the
+total is what is known with a note, and leaves out the `sourceUnread`
+markets' values, the side that may hold the same money. That covers one overlap, the old wallet
+balance beside the new lent amount at the supply's end; it does not make
+the total exact at every moment.
+
+`POST /rhea/withdraw/result` with an operation ID reports what an
+attributed withdrawal took from the account, in token base units:
+`released` (the withdrawal and the relayer fee's own withdrawal), `fee`
+once proven from receipts, `drawnFromUnlent` when the pool released less
+than was sent, and `remaining`, the latest settled lent balance once a
+settled reading covers the withdrawal, with its block time. `known` is
+false, and the amounts empty, until the exec's pool flows are attributed.
+
+## Rates
+
+`GET /rhea/rates` serves, for USDC and USDT, the yearly rate lenders receive
+now, the growth of the pool's balance per share over the last 30 and 365
+days, and each of the last 12 calendar months. Rates are display figures:
+nothing in them enters balances, the interest record or admission, and a
+failure in them never blocks a supply or a withdrawal. `supply_apr` and
+`borrow_apr` are decoded apart from the rest of a market, so a rate of the
+wrong type only leaves the current rate out. Only the Cash and Earn views ask
+for rates. Startup, the portfolio and the engine's refresh read none, and no
+request carries a wallet address or account.
+
+- The current rate is `expm1(supply_apr * ln(1 + borrow_apr) / borrow_apr)`
+  from the quoted rates at a final block within `MaxClockSkew` of local time,
+  left out with margin debt or a zero or invalid input. The last one read
+  since the app started is served with the reason when the chain can't be
+  read.
+- The last 30 days are measured from the chain alone, and only they may be
+  used for projections (`checked`). The start is the pool at an archival
+  block 29 to 31 days before the final block, the end is the pool at the
+  final block, and the time is the time between them. The block's height is
+  guessed at 0.578 s a block, then, when that lands more than 12 hours from
+  30 days, once more at the block time the first guess measured. One block
+  serves both coins, with one view each. Each coin's start is kept in memory
+  with its block's time, and a new one is read when it is no longer 29 to 31
+  days before the final block. A failed read is tried again after an hour.
+  Without a measured figure, RHEA's 30-day figure is served unchecked, with
+  the reason.
+- The history is RHEA's data service (`Deployment.HistoryAPI`), one row a
+  day, stored one row per market and day: the year's figure and the months,
+  always RHEA's figures. The first fetch asks for 400 rows, later ones for
+  the days since the newest row with an overlap of three. An answer with a row
+  later than now or two rows for one UTC day is refused before anything is
+  stored. A stored row the service later reports differently is replaced. The
+  service labels its times `+08:00`, but they are UTC. Redirects are refused.
+- The newest row must be close to the chain, as a check for a broken
+  service: the balance per share at the final block is not lower and has
+  grown by no more than a yearly rate of 100% would add. Otherwise the
+  history is refused with the reason.
+- Windows from rows are measured by time, from the newest row back to the
+  latest row at least 30 or 365 days before it. A start row further from its
+  date than 5% of the window gives no figure. Months run from the first row
+  of a month to the first of the next, which must fall in that next month.
+  Growth can be negative and is served as it is. A price, growth, rate or
+  amount that isn't finite gives no figure, and a missing figure has no
+  numbers in the answer.
+
+On 2026-12-16 the archival pool at block 225722910 matched the service's
+rows within 1.5e-6 for all four markets, read as UTC; read as `+08:00`, the
+differences were 6 to 700 times larger. The same day, the last 30 days
+measured on chain were USDC 8.890% and USDT 6.764% a year, against RHEA's
+8.873% and 6.866%.
 
 ## Live checks
 
@@ -923,7 +1612,11 @@ MCA code hash, every view decoder, the captured transactions read back
 through the archival fallback with identical extracted evidence, the
 relayer configuration and history formats, and dry 1Click quotes for both
 supply shapes (to an existing MCA with the supply message, and to the AM
-with a register-and-supply message).
+with a register-and-supply message). `TestLivePoolHistory` compares one
+archival pool per market, about 25 days back, with the data service's
+rows; it spaces its requests, since public archival endpoints rate-limit.
+`go test -tags live ./wallet/core -run TestLiveRheaRates -v` runs the rates
+against mainnet and logs the 30 days measured on chain beside RHEA's.
 
 ## Simnet
 
@@ -932,8 +1625,12 @@ simulates the deployment `rhea.Simnet` beside its 1Click API: an account
 manager, MCAs, Burrow, and two market tokens (USDC and USDT as
 `usdc.test.near` and `usdt.test.near`), all inside the mock. A `--simnet`
 wallet's lending engine reaches it through `RheaTest` (`wallet/app`): the
-mock's NEAR JSON-RPC subset at `/rhea/rpc` and its relayer API at
-`/rhea/relayer`. Supplies are 1Click payouts from a harness chain into
+mock's NEAR JSON-RPC subset at `/rhea/rpc`, which also serves archival
+reads, its relayer API at `/rhea/relayer`, and its data service at
+`/rhea/data`. Below its first block, at height 100,000,000, the mock's past
+follows a fixed yearly rate per market (USDC 8%, USDT 6%), and both the
+data service's rows and archival blocks follow it, so the last 30 days are
+measured on chain. Simnet never reads mainnet. Supplies are 1Click payouts from a harness chain into
 the RHEA world; withdrawals and sweeps leave through 1Click to a harness
 chain.
 
@@ -971,11 +1668,21 @@ harness's `rhea-faults` helper):
 | `failWithdraws` | Burrow's `execute` Withdraw fails |
 | `rejectBurrowDeposits` | Burrow refuses deposits, refunding into the MCA |
 | `rejectForwards` | a new MCA returns the account manager's forward |
+| `numericBorrowRate` | `get_asset` gives `borrow_apr` as a JSON number, as a changed contract might |
+| `listAllRequests` | the relayer history lists every request submitted while it is set; without it, only those submitted with `page_display_data`, so none of Caribou's, as on mainnet |
 
 `/test/rhea/warp` advances chain time (the admission window),
+`/test/rhea/mode` sets Burrow's contract mode (such as `Maintenance`),
 `/test/rhea/nonce` sets an MCA's nonce (a business executed elsewhere),
 and `/test/rhea/fund` credits a plain balance of unknown origin; the
 1Click `/test/force` endpoint refunds, fails, or stalls a swap.
+
+A warp beyond `rhea.MaxClockSkew` (two minutes) leaves chain time ahead of
+the wallet's clock, so a real wallet refuses every withdrawal and sweep
+plan as a clock mismatch. A warp can't be undone, and a restart of the
+mock loses its in-memory world, so a run with a real wallet waits the
+admission window out instead; the tests set the engine's clock to the
+world's chain time.
 
 `TestRheaSimnetEndToEnd` (`wallet/core`) runs supply with account
 creation, withdrawal, and both sweeps against the mock over HTTP through
@@ -986,11 +1693,14 @@ refused by Burrow, a forward returned to the account manager, and an
 engine restart mid-flight.
 
 `TestRheaSimnetRestore` restores the identity into a clean database
-against the same mock: with an exec's child receipts held past the
-restored admission window under stale finalized views, withdrawals and
-sweeps stay blocked until the receipts run and the nonce checkpoint
-advances; and a completed refund in the MCA is discovered as a balance of
-unknown origin and swept without the operation that caused it.
+against the same mock: withdrawals stay refused for the window, after
+which the earlier nonce is assumed, the reading settles, interest counts
+from it, and a withdrawal executes, with the wait restarting when the
+nonce moves late in the window; a later nonce consumed by no request of
+this wallet holds the account with the reason `gap` until it is assumed
+in turn; and a completed refund
+in the MCA is discovered as a balance of unknown origin and swept without
+the operation that caused it.
 
 A business, delivery, or sweep that succeeds against the mock is not
 evidence the deployed contracts accept it. The mock simplifies:
@@ -1001,8 +1711,10 @@ evidence the deployed contracts accept it. The mock simplifies:
 - attached deposits: the one-yoctoNEAR deposits NEP-141 and Burrow
   require are not checked, and gas is neither metered nor limited;
 - Burrow: a withdrawal checks only the account's own supply, not the
-  asset's available liquidity; shares equal balances; there is no
-  interest, price oracle, collateral, or borrowing;
+  asset's available liquidity; interest is added only when a test calls
+  `Accrue`, which raises the pool's balance and so each share's worth;
+  collateral exists only as a test sets it (`SetCollateral`); there is no
+  price oracle or borrowing;
 - the relayer accepts any well-formed request for a known MCA without
   checking its fee, and `exec` is not restricted to the relayer as caller;
 - the account manager serves the pinned templates, so template changes are

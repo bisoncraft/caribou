@@ -112,16 +112,16 @@ func TestRheaSweepOut(t *testing.T) {
 		t.Fatalf("sweep quote %v", r.mock.lastReq)
 	}
 
-	if _, err := c.RheaSweepExecute(nil, usdcTokenForTest, sweepDest(), "", 4950000, sweepOutFee); err == nil || !strings.Contains(err.Error(), "password") {
+	if _, err := testSweepExecute(c, nil, usdcTokenForTest, sweepDest(), "", 4950000, sweepOutFee); err == nil || !strings.Contains(err.Error(), "password") {
 		t.Fatalf("no password: %v", err)
 	}
-	if _, err := c.RheaSweepExecute(tPW, usdcTokenForTest, sweepDest(), "", 4950000, "2249999999999999999999"); err == nil || !strings.Contains(err.Error(), "fee rose") {
+	if _, err := testSweepExecute(c, tPW, usdcTokenForTest, sweepDest(), "", 4950000, "2249999999999999999999"); err == nil || !strings.Contains(err.Error(), "fee rose") {
 		t.Fatalf("fee rise: %v", err)
 	}
-	if _, err := c.RheaSweepExecute(tPW, usdcTokenForTest, sweepDest(), "", 4950001, sweepOutFee); err == nil || !strings.Contains(err.Error(), "rate moved") {
+	if _, err := testSweepExecute(c, tPW, usdcTokenForTest, sweepDest(), "", 4950001, sweepOutFee); err == nil || !strings.Contains(err.Error(), "rate moved") {
 		t.Fatalf("floor: %v", err)
 	}
-	op, err := c.RheaSweepExecute(tPW, usdcTokenForTest, sweepDest(), "", 4950000, sweepOutFee)
+	op, err := testSweepExecute(c, tPW, usdcTokenForTest, sweepDest(), "", 4950000, sweepOutFee)
 	if err != nil {
 		t.Fatalf("RheaSweepExecute: %v", err)
 	}
@@ -139,7 +139,7 @@ func TestRheaSweepOut(t *testing.T) {
 		t.Fatalf("business %s", op.Relayer.SignedRequest)
 	}
 	// Another relayer business is not admitted while this one is pending.
-	if _, err := c.RheaSweepPreview(tCtx, usdcTokenForTest, sweepDest(), ""); err == nil || !strings.Contains(err.Error(), "not admitted") {
+	if _, err := c.RheaSweepPreview(tCtx, usdcTokenForTest, sweepDest(), ""); !errorHasCode(err, rheaBusyErr) {
 		t.Fatalf("second sweep: %v", err)
 	}
 
@@ -177,7 +177,7 @@ func TestRheaSweepFeeCapPrice(t *testing.T) {
 		return pv
 	}
 	execute := func(pv *RheaSweepPreview) (*RheaOp, error) {
-		return c.RheaSweepExecute(tPW, usdcTokenForTest, sweepDest(), "", pv.MinAtomsOut, pv.Fee)
+		return testSweepExecute(c, tPW, usdcTokenForTest, sweepDest(), "", pv.MinAtomsOut, pv.Fee)
 	}
 	nothingSent := func() {
 		t.Helper()
@@ -251,7 +251,7 @@ func TestRheaSweepFeeCapPrice(t *testing.T) {
 // transfer nor a failure stays EXECUTED until its evidence settles.
 func TestRheaSweepOutNotSent(t *testing.T) {
 	r := newSweepRig(t)
-	op, err := r.rig.core.RheaSweepExecute(tPW, usdcTokenForTest, sweepDest(), "", 4950000, sweepOutFee)
+	op, err := testSweepExecute(r.rig.core, tPW, usdcTokenForTest, sweepDest(), "", 4950000, sweepOutFee)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +280,7 @@ func TestRheaSweepOutNotSent(t *testing.T) {
 	// An unresolved sweep out whose evidence then shows the transfer is
 	// delivering.
 	r = newSweepRig(t)
-	op, err = r.rig.core.RheaSweepExecute(tPW, usdcTokenForTest, sweepDest(), "", 4950000, sweepOutFee)
+	op, err = testSweepExecute(r.rig.core, tPW, usdcTokenForTest, sweepDest(), "", 4950000, sweepOutFee)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +335,7 @@ func TestRheaSweepSupply(t *testing.T) {
 		if !pv.ToSupply || pv.Fee != sweepGasFeeNEAR || pv.FeeInToken != "3000" || pv.AtomsOut != 0 {
 			t.Fatalf("%s: preview %+v", tt.name, pv)
 		}
-		op, err := c.RheaSweepExecute(tPW, usdcTokenForTest, nil, "", 0, sweepGasFeeNEAR)
+		op, err := testSweepExecute(c, tPW, usdcTokenForTest, nil, "", 0, sweepGasFeeNEAR)
 		if err != nil {
 			t.Fatalf("%s: RheaSweepExecute: %v", tt.name, err)
 		}
@@ -392,23 +392,28 @@ func TestRheaSweepRefusals(t *testing.T) {
 		{"unknown market", sweepDest(), "", func(r *withdrawRig) {}, "not a supported"},
 		{"more than the balance", sweepDest(), "1000001", func(r *withdrawRig) {}, "holds only"},
 		{"empty balance", nil, "", func(r *withdrawRig) { r.setPlainBalance("0") }, "no USDC to sweep"},
-		{"fee over 2 %", nil, "", func(r *withdrawRig) { r.setPlainBalance("149999") }, "exceeds 2%"},
+		{"fee over 2 %", nil, "", func(r *withdrawRig) { r.setPlainBalance("149999") }, "less than the least amount"},
 		{"no NEAR fee", nil, "", func(r *withdrawRig) { delete(r.sub.cfg.GasFee, rhea.GasTokenNEAR) }, "no NEAR fee"},
 		{"wrong fee account", nil, "", func(r *withdrawRig) { r.sub.cfg.CollectFeeAccountID = "evil.near" }, "collects fees"},
 		{"too little NEAR", nil, "", func(r *withdrawRig) {
 			r.chain.accounts[rheaTestMCA] = &nearrpc.AccountView{Amount: "5000000000000000000000", StorageUsage: 494, BlockHash: rheaTestBlockHash}
-		}, "send NEAR to " + rheaTestMCA},
+		}, "more NEAR"},
 		{"supply being delivered", nil, "", func(r *withdrawRig) {
 			if err := r.rig.db.StoreRheaOp(&db.RheaOp{ID: "s1", Kind: db.RheaOpSupply, State: db.RheaStateDelivered, MCA: rheaTestMCA,
 				TokenID: usdcTokenForTest, Leg: &db.RheaLeg{DepositAddress: "x", Status: intents.StatusSuccess}, CreatedAt: time.Now()}); err != nil {
 				panic(err)
 			}
 		}, "still being delivered"},
+		{"contract in maintenance", nil, "", func(r *withdrawRig) {
+			key := rhea.Mainnet.Burrow + " get_config " + rheaCanonArgs(t, []byte(`{}`))
+			cfg := strings.Replace(string(r.chain.views[key]), `"Running"`, `"Maintenance"`, 1)
+			r.chain.setView(rhea.Mainnet.Burrow, "get_config", `{}`, cfg)
+		}, "not accepting deposits"},
 		{"admission window", nil, "", func(r *withdrawRig) {
 			acct, _ := r.rig.db.RheaAccount(rhea.Mainnet.AccountManager, 1, string(r.id))
 			acct.FirstSeenTime = rheaTestBlockTime.Add(-time.Minute)
 			_ = r.rig.db.StoreRheaAccount(acct)
-		}, "not admitted"},
+		}, "isn't possible"},
 	}
 	for _, tt := range tests {
 		r := newSweepRig(t)
@@ -427,7 +432,7 @@ func TestRheaSweepRefusals(t *testing.T) {
 // the signed amount.
 func TestRheaSweepGasMismatch(t *testing.T) {
 	r := newSweepRig(t)
-	op, err := r.rig.core.RheaSweepExecute(tPW, usdcTokenForTest, nil, "", 0, sweepGasFeeNEAR)
+	op, err := testSweepExecute(r.rig.core, tPW, usdcTokenForTest, nil, "", 0, sweepGasFeeNEAR)
 	if err != nil {
 		t.Fatal(err)
 	}

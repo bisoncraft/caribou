@@ -6,10 +6,12 @@ import { CoreNote, WalletNote } from '@caribou/shared/registry'
 import Spinner from './Spinner'
 import TxRow from './TxRow'
 import SwapRow from './SwapRow'
-import { IntentsSwap, swapIsActive, fetchSwaps } from '@caribou/shared/intents'
+import OpRow from './OpRow'
+import { lending } from '@caribou/shared/lending'
+import { IntentsSwap, fetchSwaps } from '@caribou/shared/intents'
 import {
   ActivityFilter, TxSource, activityFilters, sections, bucketBySection, fetchSources, loadMoreSources,
-  anyMore as sourcesHaveMore, mergeFeed, mergeSwaps, upsertSwap
+  anyMore as sourcesHaveMore, mergeFeed, mergeSwaps, upsertSwap, FeedEntry, pinnedOps, pinnedSwaps
 } from '@caribou/shared/activity'
 
 const PAGE_SIZE = 20
@@ -69,6 +71,10 @@ export default function Activity () {
   useEffect(() => {
     fetchInitial()
     loadSwaps()
+    // Lending operations load once lending is in use and stay current
+    // through its notes.
+    lending.loadOps()
+    const lendK = lending.subscribe(redraw)
     // Transaction notes arrive in bursts (syncing wallets, rescans), and
     // every refetch costs one request per active ticker, so a trailing
     // debounce coalesces a burst into a single refetch.
@@ -89,12 +95,13 @@ export default function Activity () {
     return () => {
       window.clearTimeout(debounce)
       app.unregisterNoteFeed(noteK)
+      lending.unsubscribe(lendK)
     }
   }, [])
 
   // computeFiltered reads sourcesRef so nextPage can recompute after
   // fetches without waiting on a render.
-  const computeFiltered = () => mergeFeed(sourcesRef.current, swaps, filter, query)
+  const computeFiltered = () => mergeFeed(sourcesRef.current, swaps, filter, query, lending.ops ?? [])
 
   const anyMore = () => sourcesHaveMore(sourcesRef.current)
 
@@ -123,7 +130,9 @@ export default function Activity () {
   // Active swaps pin above the date-bucketed feed whenever their pill is
   // selected; a txid search hides them like everything else it misses.
   const showActive = query.trim() === '' && (filter === 'all' || filter === 'swapped')
-  const activeSwaps = showActive ? swaps.filter(swapIsActive) : []
+  const activeSwaps = showActive ? pinnedSwaps(swaps, lending.ops) : []
+  // Lending operations under way pin with the swaps, under All.
+  const activeOps = query.trim() === '' && filter === 'all' ? pinnedOps(lending.ops) : []
 
   return (
     <div className="fill-abs overflow-y-auto">
@@ -154,16 +163,17 @@ export default function Activity () {
 
         {loading && <div className="flex-center py-5"><Spinner size={24} /></div>}
 
-        {!loading && filtered.length === 0 && activeSwaps.length === 0 && (
+        {!loading && filtered.length === 0 && activeSwaps.length === 0 && activeOps.length === 0 && (
           <div className="text-center grey py-5">
             <span className="ico-bell fs28 d-block mb-3" />
             {totalItems === 0 ? t('No transactions yet.') : t('No transactions found.')}
           </div>
         )}
 
-        {!loading && activeSwaps.length > 0 && (
+        {!loading && (activeSwaps.length > 0 || activeOps.length > 0) && (
           <div>
             <div className="section-label fs11 grey demi pt-3 pb-2">{t('In progress')}</div>
+            {activeOps.map(o => <OpRow key={o.id} op={o} />)}
             {activeSwaps.map(s => (
               <SwapRow
                 key={s.depositAddress} swap={s} onSwapHover={setHoverSwap}
@@ -179,19 +189,7 @@ export default function Activity () {
           return (
             <div key={key}>
               <div className="section-label fs11 grey demi pt-3 pb-2">{t(label)}</div>
-              {list.map(entry => entry.tx
-                ? (
-                  <TxRow
-                    key={`${entry.tx.variant.assetID}:${entry.tx.tx.id}`} item={entry.tx} onSwapHover={setHoverSwap}
-                    swapHighlight={hoverSwap !== '' && entry.tx.swapRelation?.swap.depositAddress === hoverSwap}
-                  />
-                  )
-                : (
-                  <SwapRow
-                    key={(entry.swap as IntentsSwap).depositAddress} swap={entry.swap as IntentsSwap} onSwapHover={setHoverSwap}
-                    swapHighlight={hoverSwap !== '' && (entry.swap as IntentsSwap).depositAddress === hoverSwap}
-                  />
-                  ))}
+              {list.map(entry => <EntryRow key={entryKey(entry)} entry={entry} hoverSwap={hoverSwap} onSwapHover={setHoverSwap} />)}
             </div>
           )
         })}
@@ -223,4 +221,24 @@ export default function Activity () {
       </div>
     </div>
   )
+}
+
+function entryKey (entry: FeedEntry): string {
+  if (entry.op) return `op:${entry.op.id}`
+  if (entry.tx) return `${entry.tx.variant.assetID}:${entry.tx.tx.id}`
+  return (entry.swap as IntentsSwap).depositAddress
+}
+
+// EntryRow renders one feed entry: a lending operation, a transaction or a
+// swap.
+function EntryRow ({ entry, hoverSwap, onSwapHover }: { entry: FeedEntry, hoverSwap: string, onSwapHover: (addr: string) => void }) {
+  if (entry.op) return <OpRow op={entry.op} />
+  if (entry.tx) {
+    return (
+      <TxRow item={entry.tx} onSwapHover={onSwapHover}
+        swapHighlight={hoverSwap !== '' && entry.tx.swapRelation?.swap.depositAddress === hoverSwap} />
+    )
+  }
+  const swap = entry.swap as IntentsSwap
+  return <SwapRow swap={swap} onSwapHover={onSwapHover} swapHighlight={hoverSwap !== '' && swap.depositAddress === hoverSwap} />
 }

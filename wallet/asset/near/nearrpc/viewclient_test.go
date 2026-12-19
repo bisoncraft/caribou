@@ -572,3 +572,39 @@ func TestViewClientTxUnknownEverywhere(t *testing.T) {
 		}
 	})
 }
+
+// TestViewClientArchivalReads reads a block by height and a view at a named
+// block on the archival endpoints only.
+func TestViewClientArchivalReads(t *testing.T) {
+	regular, archival := newFakeRPCServer(t), newFakeRPCServer(t)
+	archival.handle("block", func(json.RawMessage) (any, *Error) {
+		return map[string]any{"header": map[string]any{"height": 7, "hash": "OLD", "prev_hash": "PREV", "timestamp": 1_000}}, nil
+	})
+	archival.handle("query", func(json.RawMessage) (any, *Error) {
+		return map[string]any{"result": byteArray(`"ok"`), "logs": []string{}, "block_height": 7, "block_hash": "OLD"}, nil
+	})
+	c := newTestViewClient(t, regular, archival)
+	ctx := context.Background()
+	if h, err := c.ArchivalBlockByHeight(ctx, 7); err != nil || h.Hash != "OLD" {
+		t.Fatalf("block: %+v, %v", h, err)
+	}
+	if _, err := c.ArchivalBlockByHeight(ctx, 8); err == nil {
+		t.Fatal("block at another height accepted")
+	}
+	if res, err := c.ArchivalCallFunction(ctx, "c.near", "m", nil, "OLD"); err != nil || string(res.Result) != `"ok"` {
+		t.Fatalf("view: %+v, %v", res, err)
+	}
+	if _, err := c.ArchivalCallFunction(ctx, "c.near", "m", nil, "NEW"); err == nil {
+		t.Fatal("view at another block accepted")
+	}
+	if _, err := c.ArchivalCallFunction(ctx, "c.near", "m", nil, ""); err == nil {
+		t.Fatal("archival view without a block")
+	}
+	if regular.callCount("block") != 0 || regular.callCount("query") != 0 {
+		t.Fatal("regular endpoints asked")
+	}
+	noArchive := newTestViewClient(t, regular, nil)
+	if _, err := noArchive.ArchivalBlockByHeight(ctx, 7); err == nil {
+		t.Fatal("block without archival endpoints")
+	}
+}

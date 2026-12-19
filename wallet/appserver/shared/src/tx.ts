@@ -3,6 +3,7 @@ import Doc from './doc'
 import { WalletTransaction } from './registry'
 import { TickerAsset, AssetVariant } from './assets'
 import { SwapRelation } from './intents'
+import type { LendingOp } from './lending'
 
 // TxType mirrors wallet/txdb/types.go TransactionType. Keep in sync with the Go
 // enum — the ordering is the wire value.
@@ -124,6 +125,10 @@ export interface TxRowItem {
   ta: TickerAsset
   variant: AssetVariant
   swapRelation?: SwapRelation
+  // lendingOp is the lending operation the transaction is a leg of, in a
+  // list that shows the transaction in its place: the row reads as the
+  // operation.
+  lendingOp?: LendingOp
 }
 
 // variantForTx maps a history transaction back to the network variant it

@@ -48,6 +48,20 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
   const initial = initialSelection(ticker, assetID)
   const [ta, setTa] = useState<TickerAsset | null>(initial.ta)
   const [variant, setVariant] = useState<AssetVariant | null>(initial.v)
+  // A caller's ticker can name an asset whose wallet is still being created
+  // when the flow opens, as after a setup that returns here. Until it
+  // resolves to a network or the user picks, it is tried again as wallet
+  // notes arrive (useReceiveUpdates re-renders on them).
+  const awaitingTicker = useRef(Boolean(ticker) && initial.v === null)
+  useEffect(() => {
+    if (!awaitingTicker.current) return
+    const p = initialSelection(ticker, assetID)
+    if (p.ta && !ta) setTa(p.ta)
+    if (p.v && !variant) {
+      awaitingTicker.current = false
+      setVariant(p.v)
+    }
+  })
   const [address, setAddress] = useState('')
   const [err, setErr] = useState('')
   const [loading, setLoading] = useState(false)
@@ -92,6 +106,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
   }
 
   const pickAsset = (chosen: TickerAsset) => {
+    awaitingTicker.current = false
     clearAddress()
     setPicker(null)
     setTa(chosen)
@@ -100,6 +115,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
   }
 
   const pickVariant = (v: AssetVariant) => {
+    awaitingTicker.current = false
     if (v.assetID !== variant?.assetID) clearAddress()
     setPicker(null)
     setVariant(v)
@@ -109,6 +125,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
   // so the account can be funded to cover the trust line.
   const receiveNetwork = () => {
     if (!variant) return
+    awaitingTicker.current = false
     const net = networkTickerAsset(variant)
     if (!net) return
     clearAddress()

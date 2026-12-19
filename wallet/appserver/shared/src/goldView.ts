@@ -3,13 +3,15 @@
 // the no-gold state and its calculator. The desktop view and the mobile
 // screen render these.
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import t, { tvar } from './intl'
 import app from './application'
 import State from './state'
-import { CoreNote, WalletNote } from './registry'
-import { FeedEntry, TxSource, classFeed, loadClassFeed, mergeSwaps, upsertSwap } from './activity'
-import { IntentsSwap, StateSuccess, fetchSwaps, stateLabel, swapIsActive } from './intents'
+import { CoreNote } from './registry'
+import { FeedEntry } from './activity'
+import { useClassFeed } from './classFeed'
+import { opView } from './lendingFeed'
+import { IntentsSwap, StateSuccess, stateLabel, swapIsActive } from './intents'
 import { txAmountSign, txShowsAmount, txStatus, txTitle } from './tx'
 import {
   GOLD_BUY_TICKER, GoldHolding, GoldHoldingRow, GoldViewMode, Headline, Measure, ObservationLine, WeightUnit, defaultMode,
@@ -108,7 +110,6 @@ export function useGoldScreen (): GoldScreen {
   const priced = holding.unpriced.length === 0
   const rows = tickerRows(holding)
   const canSell = rows.some(r => goldSellable(r.ticker) && r.grams > 0)
-  const portfolio = app.portfolioTotals().total
   // A sale sends an Ethereum token, so it needs ETH for the network fee. The
   // notice matters only while some gold can be sold, and compares the ETH
   // balance with the token's fee estimate once it arrives.
@@ -120,7 +121,8 @@ export function useGoldScreen (): GoldScreen {
     priced,
     rows,
     canSell,
-    share: priced && portfolio > 0 ? holding.usd / portfolio * 100 : null,
+    // portfolioShare gives none while the portfolio total is incomplete.
+    share: priced ? app.portfolioShare(holding.usd) : null,
     noFeeAsset: canSell && token !== null && cannotPayFee(token.assetID, sendFee)
   }
 }
@@ -379,6 +381,19 @@ export interface GoldFeedRow {
 }
 
 function feedRow (entry: FeedEntry): Omit<GoldFeedRow, 'weight'> {
+  if (entry.op) {
+    // A lending operation paid from gold, or paid out in it: weighed when
+    // its wallet asset is gold.
+    const v = opView(entry.op)
+    const sign = v.incoming ? '+' : '−'
+    return {
+      key: `op:${entry.op.id}`,
+      title: v.title,
+      sub: v.sub,
+      amount: v.atoms !== null && isGoldAsset(entry.op.walletAssetID) ? goldAmount(entry.op.walletAssetID, v.atoms, sign) : undefined,
+      entry
+    }
+  }
   if (entry.tx) {
     const { tx, variant } = entry.tx
     return {
@@ -414,52 +429,7 @@ function feedRow (entry: FeedEntry): Omit<GoldFeedRow, 'weight'> {
 // useGoldFeed lists the newest gold transactions and swaps, weighed in the
 // unit with one number of decimals so the column lines up.
 export function useGoldFeed (unit: WeightUnit): GoldFeedRow[] {
-  const [sources, setSources] = useState<Map<string, TxSource>>(new Map())
-  const [swaps, setSwaps] = useState<IntentsSwap[]>([])
-  const swapsRef = useRef<IntentsSwap[]>([])
-  swapsRef.current = swaps
-  const gen = useRef(0)
-
-  useEffect(() => {
-    // Histories load until five rows survive the folding of swap legs, which
-    // needs the swap list first.
-    const load = async (known: IntentsSwap[]) => {
-      const g = ++gen.current
-      const next = await loadClassFeed(isGoldTicker, isGoldAsset, known, ACTIVITY_ROWS, ACTIVITY_BATCH, () => g === gen.current)
-      if (g === gen.current) setSources(next)
-    }
-    let live = true
-    fetchSwaps().then(fetched => {
-      if (!live) return
-      const merged = mergeSwaps(swapsRef.current, fetched)
-      setSwaps(merged)
-      load(merged)
-    })
-    // Transaction notes arrive in bursts, so a trailing debounce folds a
-    // burst into one refetch, as the Activity view does.
-    let debounce = 0
-    const noteK = app.registerNoteFeed((n: CoreNote) => {
-      if (n.type === 'intentsswap') {
-        const s = (n as CoreNote & { swap: IntentsSwap }).swap
-        if (s) setSwaps(prev => upsertSwap(prev, s))
-        return
-      }
-      if (n.type !== 'walletnote') return
-      if ((n as WalletNote).payload?.route !== 'transaction') return
-      window.clearTimeout(debounce)
-      debounce = window.setTimeout(() => { load(swapsRef.current) }, 300)
-    })
-    // Unmounting retires the load in progress, so its remaining history
-    // batches are not fetched.
-    return () => {
-      live = false
-      gen.current++
-      window.clearTimeout(debounce)
-      app.unregisterNoteFeed(noteK)
-    }
-  }, [])
-
-  const rows = classFeed(sources, swaps, isGoldAsset, ACTIVITY_ROWS).map(feedRow)
+  const rows = useClassFeed(isGoldTicker, isGoldAsset, ACTIVITY_ROWS, ACTIVITY_BATCH).map(feedRow)
   const weighed = rows.filter(r => r.amount)
   const weights = formatWeightColumn(weighed.map(r => r.amount as GoldAmount), unit, 'floor')
   const weightOf = new Map(weighed.map((r, i) => [r, weights[i]]))
