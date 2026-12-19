@@ -100,15 +100,6 @@ func newWithdrawRig(t *testing.T) *withdrawRig {
 	return r
 }
 
-func (r *withdrawRig) op(t *testing.T, id string) *RheaOp {
-	t.Helper()
-	op, err := r.rig.db.RheaOp(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return op
-}
-
 func TestRheaWithdrawPreviewExecute(t *testing.T) {
 	r := newWithdrawRig(t)
 	c := r.rig.core
@@ -134,20 +125,25 @@ func TestRheaWithdrawPreviewExecute(t *testing.T) {
 	}
 
 	// Bounds from the preview are enforced before anything is signed.
-	if _, err := c.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950001, "4750"); err == nil || !strings.Contains(err.Error(), "rate moved") {
+	if _, err := testWithdrawExecute(c, tPW, usdcTokenForTest, 0, "1000000", 4950001, "4750"); err == nil || !strings.Contains(err.Error(), "rate moved") {
 		t.Fatalf("floor violation: %v", err)
 	}
-	if _, err := c.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950000, "4749"); err == nil || !strings.Contains(err.Error(), "fee rose") {
+	// The fee's NEAR part (3750) may rise by 5% (188) over the previewed
+	// fee, which is then signed as previewed; more is refused.
+	if _, err := testWithdrawExecute(c, tPW, usdcTokenForTest, 0, "1000000", 4950000, "4561"); err == nil || !strings.Contains(err.Error(), "fee rose") {
 		t.Fatalf("fee rise: %v", err)
 	}
-	if _, err := c.RheaWithdrawExecute(nil, usdcTokenForTest, 0, "1000000", 4950000, "4750"); err == nil || !strings.Contains(err.Error(), "password") {
+	if p, err := c.planWithdraw(tCtx, usdcTokenForTest, 0, "1000000", false, big.NewInt(4562), true); err != nil || p.fee.String() != "4562" {
+		t.Fatalf("fee within the slack: %v, %v", p, err)
+	}
+	if _, err := testWithdrawExecute(c, nil, usdcTokenForTest, 0, "1000000", 4950000, "4750"); err == nil || !strings.Contains(err.Error(), "password") {
 		t.Fatalf("no password: %v", err)
 	}
 	if ops, _ := r.rig.db.RheaOps(); len(ops) != 0 || len(r.sub.submitted) != 0 {
 		t.Fatalf("refused withdrawals left %d ops, %d submissions", len(ops), len(r.sub.submitted))
 	}
 
-	op, err := c.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
+	op, err := testWithdrawExecute(c, tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
 	if err != nil {
 		t.Fatalf("RheaWithdrawExecute: %v", err)
 	}
@@ -176,7 +172,7 @@ func TestRheaWithdrawPreviewExecute(t *testing.T) {
 	}
 
 	// One business per MCA in flight.
-	if _, err := c.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750"); err == nil || !strings.Contains(err.Error(), "may still be admitted") {
+	if _, err := testWithdrawExecute(c, tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750"); !errorHasCode(err, rheaBusyErr) {
 		t.Fatalf("second withdrawal: %v", err)
 	}
 }
@@ -201,7 +197,7 @@ func TestRheaWithdrawFeeCapPrice(t *testing.T) {
 		return pv
 	}
 	execute := func(pv *RheaWithdrawPreview) (*RheaOp, error) {
-		return c.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", pv.MinAtomsOut, pv.Fee)
+		return testWithdrawExecute(c, tPW, usdcTokenForTest, 0, "1000000", pv.MinAtomsOut, pv.Fee)
 	}
 	nothingSent := func() {
 		t.Helper()
@@ -210,17 +206,20 @@ func TestRheaWithdrawFeeCapPrice(t *testing.T) {
 		}
 	}
 
-	// The fiat rate: 2 USD at 0.625 is 3.2 USDC.
+	// The fiat rate: 2 USD at 0.625 is 3.2 USDC. NEAR at 3 USD is 4.8
+	// USDC, so the fee is 1000 + 0.00125 × 4800000 = 7000, worth 0.004375
+	// USD.
 	r.setRate("USDC", 0.625)
 	pv := preview()
-	if pv.FeeCap != "3200000" || pv.FeeCapSource != RheaFeeCapFiatRate || math.Abs(pv.FeeUSD-0.00296875) > 1e-12 {
+	if pv.FeeCap != "3200000" || pv.FeeCapSource != RheaFeeCapFiatRate || pv.Fee != "7000" || math.Abs(pv.FeeUSD-0.004375) > 1e-12 {
 		t.Fatalf("fiat rate cap %s (%s), fee USD %v", pv.FeeCap, pv.FeeCapSource, pv.FeeUSD)
 	}
 
 	// No rate: the catalog's 0.5 makes the cap 4 USDC, and the withdrawal
-	// goes ahead.
+	// goes ahead. NEAR is priced from the catalog too (3 USD), 6 USDC: a
+	// fee of 8500, worth 0.00425 USD.
 	r.setRate("USDC", 0)
-	if pv = preview(); pv.FeeCap != "4000000" || pv.FeeCapSource != RheaFeeCapCatalog || math.Abs(pv.FeeUSD-0.002375) > 1e-12 {
+	if pv = preview(); pv.FeeCap != "4000000" || pv.FeeCapSource != RheaFeeCapCatalog || pv.Fee != "8500" || math.Abs(pv.FeeUSD-0.00425) > 1e-12 {
 		t.Fatalf("catalog cap %s (%s), fee USD %v", pv.FeeCap, pv.FeeCapSource, pv.FeeUSD)
 	}
 
@@ -229,7 +228,7 @@ func TestRheaWithdrawFeeCapPrice(t *testing.T) {
 	ieng.catalog.FetchedAt = time.Now().Add(-time.Hour)
 	ieng.catalogFetch = true // keep the background refresh from replacing it
 	ieng.catMtx.Unlock()
-	const neither = "no current USD rate for USDC, and the 1Click price of USDC is not fresh; the 2 USD fee cap cannot be set"
+	const neither = "no current USD rate for USDC and NEAR, and the 1Click price of USDC is not fresh; the relayer fee cannot be priced"
 	if _, err := c.RheaWithdrawPreview(tCtx, usdcTokenForTest, 0, "1000000"); err == nil || err.Error() != neither {
 		t.Fatalf("preview with neither price: %v", err)
 	}
@@ -248,20 +247,27 @@ func TestRheaWithdrawFeeCapPrice(t *testing.T) {
 	refetch(0.5)
 
 	// Previewed at the fiat rate, executed at the catalog price: the cap
-	// holds at execute. At 1000 USD per USDC it is 2000 base units, below
-	// the 4750 fee, so the execute is refused.
+	// holds at execute. At 3000 USD per USDC it is 666 base units, below
+	// the 1002 fee (1000 + 0.00125 NEAR at 1000 units per NEAR, rounded
+	// up), so the execute is refused.
 	r.setRate("USDC", 1)
 	pv = preview()
 	if pv.FeeCapSource != RheaFeeCapFiatRate {
 		t.Fatalf("preview source %s", pv.FeeCapSource)
 	}
 	r.setRate("USDC", 0)
-	refetch(1000)
-	if _, err := execute(pv); err == nil || !strings.Contains(err.Error(), "exceeds the 2 USD cap (2000)") {
+	refetch(3000)
+	if _, err := execute(pv); err == nil || !strings.Contains(err.Error(), "exceeds the 2 USD cap (666)") {
 		t.Fatalf("execute over the catalog cap: %v", err)
 	}
 	nothingSent()
-	// At the catalog's 0.5 the switched execute proceeds.
+	// Previewed at a fiat rate of 0.5 and executed at the catalog's 0.5:
+	// the switched execute proceeds.
+	r.setRate("USDC", 0.5)
+	if pv = preview(); pv.FeeCapSource != RheaFeeCapFiatRate {
+		t.Fatalf("preview source %s", pv.FeeCapSource)
+	}
+	r.setRate("USDC", 0)
 	refetch(0.5)
 	if _, err := execute(pv); err != nil {
 		t.Fatalf("execute at the catalog price: %v", err)
@@ -278,17 +284,17 @@ func TestRheaWithdrawRefusals(t *testing.T) {
 	if err := preview("9995251"); err == nil || !strings.Contains(err.Error(), "at most") {
 		t.Fatalf("over the maximum: %v", err)
 	}
-	if err := preview("237499"); err == nil || !strings.Contains(err.Error(), "2%") {
+	if err := preview("237499"); !errorHasCode(err, rheaAmountTooSmallErr) {
 		t.Fatalf("fee above 2%%: %v", err)
 	}
 	if err := preview("237500"); err != nil {
 		t.Fatalf("fee at 2%%: %v", err)
 	}
 
-	// The absolute cap: at 1000 USD per USDC the fee is worth far more
-	// than 2 USD.
-	r.setRate("USDC", 1000)
-	if err := preview(""); err == nil || !strings.Contains(err.Error(), "2 USD") {
+	// The absolute cap: at 3000 USD per USDC the fee (1002) is worth far
+	// more than 2 USD.
+	r.setRate("USDC", 3000)
+	if err := preview(""); !errorHasCode(err, rheaUnavailableErr) || !strings.Contains(err.Error(), "2 USD") {
 		t.Fatalf("fee above the USD cap: %v", err)
 	}
 	r.setRate("USDC", 1)
@@ -316,7 +322,7 @@ func TestRheaWithdrawRefusals(t *testing.T) {
 	// unlocked covers one deposit, not the two a registration needs.
 	saved := r.chain.accounts[rheaTestMCA]
 	r.chain.accounts[rheaTestMCA] = &nearrpc.AccountView{Amount: "6940000000000000000000", StorageUsage: 494, BlockHash: rheaTestBlockHash}
-	if _, err := c.RheaWithdrawPreview(tCtx, usdcTokenForTest, 0, ""); err == nil || !strings.Contains(err.Error(), "send NEAR to "+rheaTestMCA) {
+	if _, err := c.RheaWithdrawPreview(tCtx, usdcTokenForTest, 0, ""); !errorHasCode(err, rheaFundNEARErr) {
 		t.Fatalf("registration with too little NEAR: %v", err)
 	}
 	r.chain.setView(usdcTokenForTest, "storage_balance_of", `{"account_id":"`+rheaTestMCA+`"}`, `{"total":"1250000000000000000000","available":"0"}`)
@@ -328,7 +334,8 @@ func TestRheaWithdrawRefusals(t *testing.T) {
 	// Collateral is never withdrawn: with only collateral there is nothing.
 	r.chain.setView(rhea.Mainnet.Burrow, "get_account_all_positions", `{"account_id":"`+rheaTestMCA+`"}`,
 		`{"account_id":"`+rheaTestMCA+`","supplied":[],"positions":{"REGULAR":{"collateral":[{"token_id":"`+usdcTokenForTest+`","balance":"10000000000000000000","shares":"1"}],"borrowed":[]}}}`)
-	if err := preview(""); err == nil || !strings.Contains(err.Error(), "nothing is withdrawable") {
+	if err := preview(""); RheaErrorDetailsOf(err) == nil || RheaErrorDetailsOf(err).Reason != RheaLeastAboveBalance ||
+		RheaErrorDetailsOf(err).MaxAmount != "0" {
 		t.Fatalf("collateral only: %v", err)
 	}
 
@@ -337,7 +344,7 @@ func TestRheaWithdrawRefusals(t *testing.T) {
 	acct, _ := r2.rig.db.RheaAccount(rhea.Mainnet.AccountManager, 1, string(r2.id))
 	acct.VerifiedBelow = 80
 	_ = r2.rig.db.StoreRheaAccount(acct)
-	if _, err := r2.rig.core.RheaWithdrawPreview(tCtx, usdcTokenForTest, 0, ""); err == nil || !strings.Contains(err.Error(), "not admitted") {
+	if _, err := r2.rig.core.RheaWithdrawPreview(tCtx, usdcTokenForTest, 0, ""); !notAdmittedFor(err, RheaAdmitGap) {
 		t.Fatalf("closed gate: %v", err)
 	}
 }
@@ -536,7 +543,7 @@ func execArgs(t *testing.T, signed []byte) []byte {
 // withdrawal runs without them.
 func submittedWithdraw(t *testing.T) (*withdrawRig, *RheaOp) {
 	r := newWithdrawRig(t)
-	op, err := r.rig.core.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
+	op, err := testWithdrawExecute(r.rig.core, tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
 	if err != nil {
 		t.Fatalf("RheaWithdrawExecute: %v", err)
 	}
@@ -695,7 +702,7 @@ func TestRheaWithdrawUnattributed(t *testing.T) {
 func TestRheaWithdrawSearchSkipsFailedReplay(t *testing.T) {
 	r := newWithdrawRig(t)
 	r.sub.submitErr = errors.New("connection reset")
-	op, err := r.rig.core.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
+	op, err := testWithdrawExecute(r.rig.core, tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -721,7 +728,7 @@ func TestRheaWithdrawSearchSkipsFailedReplay(t *testing.T) {
 func TestRheaWithdrawSubmitUnknown(t *testing.T) {
 	r := newWithdrawRig(t)
 	r.sub.submitErr = errors.New("connection reset")
-	op, err := r.rig.core.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
+	op, err := testWithdrawExecute(r.rig.core, tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
 	if err != nil {
 		t.Fatalf("RheaWithdrawExecute: %v", err)
 	}
@@ -771,7 +778,7 @@ func TestRheaWithdrawSubmitUnknown(t *testing.T) {
 	// Inside the margin it waits.
 	r2 := newWithdrawRig(t)
 	r2.sub.submitErr = errors.New("timeout")
-	op2, _ := r2.rig.core.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
+	op2, _ := testWithdrawExecute(r2.rig.core, tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
 	r2.chain.block.Timestamp = op2.Relayer.Deadline.Add(time.Minute)
 	r2.eng.pollOps(tCtx)
 	if got := r2.op(t, op2.ID); got.State != db.RheaStateSubmitUnknown || len(r2.sub.submitted) != 1 {
@@ -1000,5 +1007,25 @@ func TestRheaRefundHashListOverBound(t *testing.T) {
 	got := r.op(t, op.ID)
 	if got.State == db.RheaStateStranded || got.EvidenceFinal || !strings.Contains(got.Notes, "more than") {
 		t.Fatalf("over-bound list: %s final %t stranded %q (%s)", got.State, got.EvidenceFinal, got.Stranded, got.Notes)
+	}
+}
+
+func TestNotifyWithdrawRefundWording(t *testing.T) {
+	var got []Notification
+	eng := &rheaEngine{notify: func(n Notification) { got = append(got, n) }}
+	for _, tt := range []struct {
+		kind, state, subject string
+	}{
+		// A reported refund is not yet proven to have reached the account.
+		{db.RheaOpWithdraw, intents.StatusRefunded, "Withdrawal refund reported, being checked"},
+		{db.RheaOpSweep, intents.StatusRefunded, "Sweep refund reported, being checked"},
+		{db.RheaOpWithdraw, db.RheaStateStranded, "Withdrawal refunded to the account"},
+		{db.RheaOpWithdraw, db.RheaStateWithdrawn, "Withdrawn"},
+	} {
+		got = nil
+		eng.notifyWithdraw(&RheaOp{ID: "w", Kind: tt.kind, State: tt.state})
+		if len(got) != 1 || got[0].Subject() != tt.subject {
+			t.Fatalf("%s %s: %+v", tt.kind, tt.state, got)
+		}
 	}
 }

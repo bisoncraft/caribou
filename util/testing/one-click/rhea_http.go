@@ -23,6 +23,8 @@ import (
 //	POST /rhea/relayer/multichain_lending_requests
 //	GET  /rhea/relayer/get_multichain_lending_data?batch_id=
 //	GET  /rhea/relayer/get_multichain_lending_history?mca_id=&page_number=&page_size=
+//	GET  /rhea/data/get_token_detail/{token}?period=n
+//	                                     RHEA's data service: daily pool rows
 //	GET  /test/rhea/state                debug dump
 //	GET|POST /test/rhea/faults           read or set RheaFaults (POST merges)
 //	POST /test/rhea/warp                 {"seconds": n}: advance chain time
@@ -36,11 +38,13 @@ func (s *Server) rheaRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /rhea/relayer/multichain_lending_requests", s.handleRelayerSubmit)
 	mux.HandleFunc("GET /rhea/relayer/get_multichain_lending_data", s.handleRelayerBatch)
 	mux.HandleFunc("GET /rhea/relayer/get_multichain_lending_history", s.handleRelayerHistory)
+	mux.HandleFunc("GET /rhea/data/get_token_detail/{token}", s.handlePoolHistory)
 	mux.HandleFunc("GET /test/rhea/state", s.handleRheaState)
 	mux.HandleFunc("GET /test/rhea/faults", s.handleRheaFaults)
 	mux.HandleFunc("POST /test/rhea/faults", s.handleRheaFaults)
 	mux.HandleFunc("POST /test/rhea/warp", s.handleRheaWarp)
 	mux.HandleFunc("POST /test/rhea/nonce", s.handleRheaNonce)
+	mux.HandleFunc("POST /test/rhea/mode", s.handleRheaMode)
 	mux.HandleFunc("POST /test/rhea/fund", s.handleRheaFund)
 }
 
@@ -110,6 +114,9 @@ func (s *Server) rheaRPC(method string, params json.RawMessage) (any, *rpcErrorB
 			id := p["block_id"]
 			if h, ok := id.(float64); ok {
 				blk = w.blockByHeight(uint64(h))
+				if blk == nil {
+					blk = w.pastBlock(uint64(h))
+				}
 				if blk == nil {
 					return nil, handlerError("UNKNOWN_BLOCK", "block not found")
 				}
@@ -238,6 +245,8 @@ func (w *rheaWorld) view(st *rheaState, contract, method string, args []byte) ([
 		switch method {
 		case "get_asset":
 			return w.assetView(st, str("token_id"))
+		case "get_config":
+			return out(map[string]any{"owner_id": "burrow.test.near", "contract_mode": st.contractMode})
 		case "get_account_all_positions":
 			acct := str("account_id")
 			if !st.burrowReg[acct] {
@@ -246,11 +255,19 @@ func (w *rheaWorld) view(st *rheaState, contract, method string, args []byte) ([
 			supplied := []any{}
 			for tok, v := range st.supplied[acct] {
 				if v.Sign() > 0 {
-					supplied = append(supplied, map[string]string{"token_id": tok, "balance": v.String(), "shares": v.String(), "apr": "0"})
+					supplied = append(supplied, map[string]string{"token_id": tok, "balance": st.sharesToBalance(tok, v).String(), "shares": v.String(), "apr": "0"})
 				}
 			}
+			positions := map[string]any{}
+			if cm := st.collateral[acct]; len(cm) > 0 {
+				coll := []any{}
+				for tok, v := range cm {
+					coll = append(coll, map[string]string{"token_id": tok, "balance": v.String(), "shares": v.String(), "apr": "0"})
+				}
+				positions["REGULAR"] = map[string]any{"collateral": coll, "borrowed": []any{}}
+			}
 			return out(map[string]any{
-				"account_id": acct, "supplied": supplied, "positions": map[string]any{}, "farms": []any{},
+				"account_id": acct, "supplied": supplied, "positions": positions, "farms": []any{},
 				"has_non_farmed_assets": false, "booster_staking": nil, "booster_stakings": map[string]any{}, "is_locked": false,
 			})
 		}
@@ -283,9 +300,13 @@ func (w *rheaWorld) assetView(st *rheaState, token string) ([]byte, *rpcErrorBod
 	if a == nil {
 		return nil, handlerError("CONTRACT_EXECUTION_ERROR", "Smart contract panicked: Asset not found")
 	}
+	var borrowRate any = "0.08"
+	if w.faults.NumericBorrowRate {
+		borrowRate = 0.08
+	}
 	b, _ := json.Marshal(map[string]any{
 		"token_id":              token,
-		"supplied":              map[string]string{"shares": a.supplied.String(), "balance": a.supplied.String()},
+		"supplied":              map[string]string{"shares": a.suppliedShares.String(), "balance": a.supplied.String()},
 		"borrowed":              map[string]string{"shares": a.borrowed.String(), "balance": a.borrowed.String()},
 		"margin_debt":           map[string]string{"shares": "0", "balance": "0"},
 		"margin_pending_debt":   "0",
@@ -295,7 +316,7 @@ func (w *rheaWorld) assetView(st *rheaState, token string) ([]byte, *rpcErrorBod
 		"beneficiary_fees":      map[string]string{},
 		"last_update_timestamp": strconv.FormatInt(time.Now().UnixNano(), 10),
 		"supply_apr":            "0.05",
-		"borrow_apr":            "0.08",
+		"borrow_apr":            borrowRate,
 		"config": map[string]any{
 			"reserve_ratio": 2500, "target_utilization": 8000,
 			"extra_decimals": w.extraDecimals(token), "can_deposit": a.canDeposit, "can_withdraw": a.canWithdraw,
@@ -324,12 +345,15 @@ func (s *Server) handleRelayerSubmit(w http.ResponseWriter, r *http.Request) {
 		MCAID   string   `json:"mca_id"`
 		Wallet  string   `json:"wallet"`
 		Request []string `json:"request"`
+		// PageDisplayData is what RHEA's site sends to describe a request
+		// in its history; Caribou sends none.
+		PageDisplayData string `json:"page_display_data"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Request) != 1 {
 		writeJSON(w, map[string]any{"code": 400, "data": "", "msg": "bad request"})
 		return
 	}
-	batchID, err := s.rhea.submit(req.MCAID, req.Wallet, req.Request[0])
+	batchID, err := s.rhea.submit(req.MCAID, req.Wallet, req.Request[0], req.PageDisplayData != "")
 	if err != nil {
 		writeJSON(w, map[string]any{"code": 500, "data": "", "msg": err.Error()})
 		return
@@ -386,7 +410,12 @@ func (s *Server) handleRelayerHistory(w http.ResponseWriter, r *http.Request) {
 		size = 10
 	}
 	s.rhea.mtx.Lock()
-	all := s.rhea.history[mca]
+	var all []*rheaHistory
+	for _, h := range s.rhea.history[mca] {
+		if h.listed {
+			all = append(all, h)
+		}
+	}
 	recs := []any{}
 	for i := (page - 1) * size; i < len(all) && i < page*size; i++ {
 		h := all[i]
@@ -457,6 +486,19 @@ func (s *Server) handleRheaNonce(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]bool{"ok": true})
 }
 
+// handleRheaMode sets Burrow's contract mode, such as "Maintenance".
+func (s *Server) handleRheaMode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Mode == "" {
+		writeError(w, http.StatusBadRequest, "Bad Request", "bad body: %v", err)
+		return
+	}
+	s.rhea.SetContractMode(req.Mode)
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
 func (s *Server) handleRheaFund(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Token   string `json:"token"`
@@ -511,6 +553,36 @@ func (w *rheaWorld) Fund(token, account string, amt *big.Int) error {
 	w.st.register(token, account)
 	w.st.credit(token, account, amt)
 	return nil
+}
+
+// Accrue adds interest (internal units) to a market's supplied balance from
+// the next block on, so every supplied share is worth more.
+func (w *rheaWorld) Accrue(token string, internal *big.Int) error {
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
+	return w.st.accrue(token, internal)
+}
+
+// SetCollateral sets an account's collateral of token (internal units) in
+// its REGULAR position from the next block on; zero removes it.
+func (w *rheaWorld) SetCollateral(account, token string, internal *big.Int) {
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
+	if internal.Sign() == 0 {
+		delete(w.st.collateral[account], token)
+		return
+	}
+	if w.st.collateral[account] == nil {
+		w.st.collateral[account] = make(map[string]*big.Int)
+	}
+	w.st.collateral[account][token] = new(big.Int).Set(internal)
+}
+
+// SetContractMode sets Burrow's contract mode from the next block on.
+func (w *rheaWorld) SetContractMode(mode string) {
+	w.mtx.Lock()
+	w.st.contractMode = mode
+	w.mtx.Unlock()
 }
 
 // SetFaults replaces the fault injections.

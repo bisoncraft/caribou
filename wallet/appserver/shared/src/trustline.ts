@@ -49,22 +49,23 @@ export function networkTickerAsset (v: AssetVariant): { ta: TickerAsset, variant
 // useReceiveUpdates re-renders the caller when wallet state relevant to
 // receiving on variant changes: balance updates (the native minimum-deposit
 // note keys on balance), wallet-state and wallet-config notes, and trust-line
-// notes for the variant or its network.
+// notes for the variant or its network. Wallet-state and wallet-config notes
+// re-render with no variant selected as well, since a wallet created after
+// the caller mounted adds networks and assets to choose from.
 export function useReceiveUpdates (variant: AssetVariant | null): void {
   const [, tick] = useReducer((n: number) => n + 1, 0)
   useCoreSubscriptions({
     onBalance: tick,
     onNote: (note: CoreNote) => {
-      if (!variant) return
-      const ids = [variant.assetID, variant.token?.networkID]
       switch (note.type) {
         case 'walletstate':
         case 'walletconfig':
           tick()
           break
         case 'walletnote': {
+          if (!variant) return
           const n = note as WalletNote
-          if (n.payload.route === 'trustline' && ids.includes(n.payload.assetID)) tick()
+          if (n.payload.route === 'trustline' && [variant.assetID, variant.token?.networkID].includes(n.payload.assetID)) tick()
           break
         }
       }

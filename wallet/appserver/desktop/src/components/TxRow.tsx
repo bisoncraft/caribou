@@ -3,6 +3,7 @@ import t from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import Doc from '@caribou/shared/doc'
 import { TxRowItem, txTitle, txIcon, txStatus, txIsIncoming, txShowsAmount, txAmountSign } from '@caribou/shared/tx'
+import { lendingTitle } from '@caribou/shared/lendingFeed'
 
 // TxRow is the transaction row shared by the Activity feed and the Asset
 // view: type icon, title with recipient/status sub-line, and amount with a
@@ -59,7 +60,7 @@ export default function TxRow ({ item, onSwapHover, swapHighlight }: TxRowProps)
       <span className={`tx-type-icon icon-32 fs14 flex-center me-3 ${txIcon(tx.type)}`} />
       <div className="flex-grow-1">
         <div className="fs14 demi d-flex align-items-center">
-          {txTitle(tx, variant.ticker)}
+          {lendingTitle(item.lendingOp) ?? txTitle(tx, variant.ticker)}
           {swapRelation && (
             <button
               type="button"

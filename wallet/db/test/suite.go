@@ -46,6 +46,8 @@ func RunSuite(t *testing.T, newDB func(t *testing.T) db.DB) {
 	run("RheaOps", testRheaOps)
 	run("RheaInferredOps", testRheaInferredOps)
 	run("RheaAccounts", testRheaAccounts)
+	run("RheaInterest", testRheaInterest)
+	run("RheaPoolDays", testRheaPoolDays)
 }
 
 func testConnectLifecycle(t *testing.T, d db.DB) {

@@ -122,6 +122,22 @@ export function usdValue (a: IntentsAsset, conventional: number): number {
   return conventional * usdRate(a)
 }
 
+// MIN_TRADE_USD is the least value a holding needs to be offered, or taken
+// by default, as the paying side of a trade for dollars. Smaller balances,
+// such as a native coin kept for network fees, are not worth a trade.
+export const MIN_TRADE_USD = 1
+
+// appBalanceUSD is the value of an asset's available balance at the app's
+// rate for that asset, or 0 without one. The Cash view's trade offer and the
+// swap form's paying side for a trade for dollars both compare it with
+// MIN_TRADE_USD, so they agree on which balances qualify.
+export function appBalanceUSD (assetID: number): number {
+  const rate = app.idRate(assetID) ?? 0
+  const ui = app.user?.assets[assetID]?.unitInfo
+  if (rate <= 0 || !ui) return 0
+  return availableAtoms(assetID) / ui.conventional.conversionFactor * rate
+}
+
 // availableAtoms is the available balance of an asset's wallet, or zero
 // without one.
 export function availableAtoms (assetID: number | null): number {

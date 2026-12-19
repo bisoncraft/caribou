@@ -284,3 +284,31 @@ func TestReaderBurrow(t *testing.T) {
 		t.Fatalf("unregistered storage = %+v, %v", sb, err)
 	}
 }
+
+func TestReaderContractMode(t *testing.T) {
+	f := newFakeViewer(t)
+	r := NewReader(f, Mainnet)
+	ctx := context.Background()
+	B := f.hash
+	mode, at, err := r.ContractMode(ctx, B)
+	if err != nil || mode != ContractRunning || at.Hash != B {
+		t.Fatalf("ContractMode = %q, %+v, %v", mode, at, err)
+	}
+	key := viewKey("contract.main.burrow.near", "get_config", `{}`)
+	f.override[key] = []byte(`{"owner_id":"burrow.sputnik-dao.near","contract_mode":"Maintenance"}`)
+	if mode, _, err = r.ContractMode(ctx, B); err != nil || mode != ContractMaintenance {
+		t.Fatalf("maintenance read as %q, %v", mode, err)
+	}
+	// A missing mode never reads as Running.
+	for _, bad := range []string{`{"owner_id":"burrow.sputnik-dao.near"}`, `{"contract_mode":null}`, `{"contract_mode":""}`, `null`, `{"contract_mode":7}`} {
+		f.override[key] = []byte(bad)
+		if mode, _, err = r.ContractMode(ctx, B); err == nil {
+			t.Fatalf("config %s read as mode %q", bad, mode)
+		}
+	}
+	delete(f.override, key)
+	f.replyHash = "OTHER"
+	if _, _, err = r.ContractMode(ctx, B); err == nil {
+		t.Fatalf("config from another block accepted")
+	}
+}

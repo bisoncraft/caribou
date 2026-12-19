@@ -336,7 +336,7 @@ func TestRheaLostReply(t *testing.T) {
 	if err := r.w.Fund("usdc.test.near", mca, big.NewInt(1_000_000)); err != nil {
 		t.Fatal(err)
 	}
-	r.w.SetFaults(RheaFaults{FinalLag: 2, LostResponses: 1})
+	r.w.SetFaults(RheaFaults{FinalLag: 2, LostResponses: 1, ListAllRequests: true})
 	if _, err := r.submit(mca, r.sweep(k, mca, 0, 1_000_000, r.srv.Rhea().ChainTime())); err == nil {
 		t.Fatalf("reply not lost")
 	}

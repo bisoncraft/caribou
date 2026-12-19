@@ -5,11 +5,14 @@ import Doc from '@caribou/shared/doc'
 import { postJSON } from '@caribou/shared/http'
 import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
 import { ApprovalStatus, CoreNote, WalletNote, WalletTransaction } from '@caribou/shared/registry'
-import { AssetVariant, networkAsset, networkID } from '@caribou/shared/assets'
+import { AssetVariant, coinTotalNote, networkAsset, networkID } from '@caribou/shared/assets'
 import { TxRowItem, variantForTx } from '@caribou/shared/tx'
 import { IntentsSwap, fetchIntentsAssets, fetchSwaps, relateTxToSwaps } from '@caribou/shared/intents'
 import { mergeSwaps, upsertSwap } from '@caribou/shared/activity'
 import { balanceWarningText } from '@caribou/shared/balancewarning'
+import { assetEarning, assetIdleLine } from '@caribou/shared/earnView'
+import { lending } from '@caribou/shared/lending'
+import { lendingItem } from '@caribou/shared/lendingFeed'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import NetworkedTokenLogo from '@caribou/shared/components/NetworkedTokenLogo'
 import { useNav } from '../nav'
@@ -22,8 +25,10 @@ const TX_FETCH = 10
 // Rows shown before "See all" (the Activity tab holds the full feed).
 const TX_ROWS = 5
 
+// The rows add up to the coin's total, so they read the balances totals are
+// worked out from.
 function variantTotal (v: AssetVariant): number {
-  const { available, locked, immature } = v.bal
+  const { available, locked, immature } = v.pairBal
   return available + locked + immature
 }
 
@@ -65,6 +70,9 @@ export default function AssetScreen ({ ticker }: { ticker: string }) {
   useEffect(() => { setLoadingTxns(true); fetchRef.current() }, [assetIDsKey])
 
   useEffect(() => {
+    // Lending operations, for reading their legs as the operations. They
+    // load only once lending is in use.
+    lending.loadOps()
     fetchSwaps().then(fetched => setSwaps(prev => mergeSwaps(prev, fetched)))
     // Asset IDs with a cross-chain swap route gate the Swap action. null
     // (loading or engine unavailable) stays optimistic.
@@ -108,19 +116,27 @@ export default function AssetScreen ({ ticker }: { ticker: string }) {
   }
 
   const rate = ta.xcRate ?? 0
-  const usdValue = ta.total * rate
+  // While the lending value is withheld or can't be read, the header shows
+  // the last complete total with a note, or the note alone, and no shares.
+  const shown = ta.shownTotal
+  const totalNote = coinTotalNote(ta)
+  const complete = ta.totalComplete
   const totals = app.portfolioTotals()
-  const portfolioPct = rate > 0 && totals.total > 0 ? usdValue / totals.total * 100 : null
+  const portfolioPct = rate > 0 && shown !== null && complete ? app.portfolioShare(shown * rate, totals) : null
   const swapAvailable = swappableIDs === null || ta.variants.some(v => swappableIDs.has(v.assetID))
   const hasUnavailable = ta.immature > 0 || ta.locked > 0
   const isMultiNet = ta.variants.length > 1
   const sync = syncProgress(ta)
-  const balance = `${Doc.formatConventionalValue(ta.total, ta.precision)} ${ta.ticker}`
+  const balance = shown === null ? '' : `${Doc.formatConventionalValue(shown, ta.precision)} ${ta.ticker}`
+  // The earning card and the idle line use only the rates this session
+  // already has; the asset screen fetches none.
+  const earning = assetEarning(ta)
+  const idle = assetIdleLine(ta)
 
   const items: TxRowItem[] = []
   for (const tx of txs) {
     const variant = variantForTx(ta, tx)
-    if (variant) items.push({ tx, ta, variant, swapRelation: relateTxToSwaps(swaps, tx) })
+    if (variant) items.push(lendingItem({ tx, ta, variant, swapRelation: relateTxToSwaps(swaps, tx) }, lending.ops))
   }
 
   return (
@@ -130,14 +146,17 @@ export default function AssetScreen ({ ticker }: { ticker: string }) {
         <div className='body'>
           <section className='asset-hero' aria-label={t('Balance')}>
             <CoinLogo ticker={ta.ticker} alt='' className='coin-xl' />
-            {rate > 0
-              ? (
-                <>
-                  <div className='asset-val'>{Doc.formatUSD(usdValue)}</div>
-                  <div className='asset-bal mono'>{balance}</div>
-                </>
-                )
-              : <div className='asset-val mono'>{balance}</div>}
+            {shown === null
+              ? <div className='asset-bal'>{totalNote}</div>
+              : rate > 0
+                ? (
+                  <>
+                    <div className='asset-val'>{Doc.formatUSD(shown * rate)}</div>
+                    <div className='asset-bal mono'>{balance}</div>
+                  </>
+                  )
+                : <div className='asset-val mono'>{balance}</div>}
+            {shown !== null && totalNote && <div className='asset-bal'>{totalNote}</div>}
             {rate > 0 && (
               <div className='asset-meta mono'>
                 <span className='demi'>{Doc.formatUSD(rate)}</span> <span className='grey'>{t('price')}</span>
@@ -194,6 +213,26 @@ export default function AssetScreen ({ ticker }: { ticker: string }) {
             )
           })}
 
+          {earning && (
+            <>
+              <h2 className='lbl sec'>{t('Earning interest')}</h2>
+              <div className='list'>
+                <div className='row'>
+                  <span className='earn-disc' aria-hidden='true'><Icon name='arrow-up-right' /></span>
+                  <div className='grow'>
+                    <div className='t1'>{earning.title}</div>
+                    {earning.interest && <div className='t2 pos'>{earning.interest}</div>}
+                    {earning.note && <div className='t2 warncolor'>{earning.note}</div>}
+                  </div>
+                  <div className='num'>
+                    <div className='mono fs15'>{earning.coins}</div>
+                    {earning.usd && <div className='t2'>{earning.usd}</div>}
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+
           {hasUnavailable && (
             <>
               <h2 className='lbl sec'>{t('Balance')}</h2>
@@ -213,18 +252,21 @@ export default function AssetScreen ({ ticker }: { ticker: string }) {
                   const net = networkAsset(v)
                   const atomic = variantTotal(v)
                   const conv = atomic / v.ui.conventional.conversionFactor
-                  const pct = ta.total > 0 ? conv / ta.total * 100 : 0
+                  // No share while the total is incomplete, and no amount
+                  // for a wallet without a balance: a dash, never zero.
+                  const known = v.balanceKnown
+                  const pct = complete && ta.total > 0 ? conv / ta.total * 100 : null
                   const vRate = app.idRate(v.assetID)
                   return (
                     <div key={v.assetID} className='row'>
                       <NetworkedTokenLogo token={ta.ticker} network={net?.unitInfo.conventional.unit ?? ''} className='coin' />
                       <div className='grow'>
                         <div className='t1'>{net?.name ?? ''}</div>
-                        <div className='t2'>{tvar('{{ pct }}% of total', { pct: pct.toFixed(1) })}</div>
+                        {pct !== null && <div className='t2'>{tvar('{{ pct }}% of total', { pct: pct.toFixed(1) })}</div>}
                       </div>
                       <div className='num'>
-                        <div className='mono fs15'>{Doc.formatCoinValue(atomic, v.ui)} {v.ticker}</div>
-                        {vRate > 0 && <div className='t2'>{Doc.usdString(atomic, v.ui.conventional.conversionFactor, vRate)}</div>}
+                        <div className='mono fs15'>{known ? `${Doc.formatCoinValue(atomic, v.ui)} ${v.ticker}` : '—'}</div>
+                        {known && vRate > 0 && <div className='t2'>{Doc.usdString(atomic, v.ui.conventional.conversionFactor, vRate)}</div>}
                       </div>
                     </div>
                   )
@@ -232,6 +274,8 @@ export default function AssetScreen ({ ticker }: { ticker: string }) {
               </div>
             </>
           )}
+
+          {idle && <p className='fs14 grey mt12'>{idle}</p>}
 
           <div className='sec-row'>
             <h2 className='lbl'>{t('Transactions')}</h2>

@@ -68,6 +68,7 @@ type TCore struct {
 	receiversErr         error
 	receiversAsked       string
 	rheaMarkets          *core.RheaMarketsView
+	rheaRates            *core.RheaRates
 	rheaAccount          *core.RheaAccountView
 	rheaSupplyPreview    *core.RheaSupplyPreview
 	rheaWithdrawPreview  *core.RheaWithdrawPreview
@@ -78,7 +79,15 @@ type TCore struct {
 	rheaErr              error
 	rheaPreviewCalls     int
 	rheaExecuteCalls     int
+	rheaGrossCalls       int
 	rheaExecutePass      string
+	rheaExecuteRequest   string
+	rheaAdmitErr         error
+	rheaSettleCalls      int
+	rheaSettleOp         *core.RheaOp
+	rheaSettleErr        error
+	rheaStoredOp         *core.RheaOp
+	rheaLookupErr        error
 	fiatRates            map[uint32]float64
 	balanceErr           error
 	loginErr             error
@@ -385,12 +394,20 @@ func (c *TCore) RheaMarkets(context.Context) (*core.RheaMarketsView, error) {
 	return c.rheaMarkets, c.rheaErr
 }
 
+func (c *TCore) RheaRates(context.Context) (*core.RheaRates, error) {
+	return c.rheaRates, c.rheaErr
+}
+
 func (c *TCore) RheaAccount(context.Context) (*core.RheaAccountView, error) {
 	return c.rheaAccount, c.rheaErr
 }
 
 func (c *TCore) RheaOps() ([]*core.RheaOp, error) {
 	return c.rheaOps, c.rheaErr
+}
+
+func (c *TCore) RheaPortfolio() (*core.RheaPortfolio, error) {
+	return &core.RheaPortfolio{}, c.rheaErr
 }
 
 func (c *TCore) RheaDismissOp(_ context.Context, id string) (*core.RheaOp, error) {
@@ -417,10 +434,35 @@ func (c *TCore) RheaSupplyPreview(context.Context, uint32, string, uint64) (*cor
 	return &core.RheaSupplyPreview{MinDelivered: "1"}, c.rheaErr
 }
 
-func (c *TCore) RheaSupplyExecute(pw []byte, _ uint32, _ string, _ uint64, minDelivered string, creating bool, maxCreationFee string) (*core.RheaOp, error) {
+func (c *TCore) RheaSupplyExecute(previewID string, password core.RheaPassword) (*core.RheaOp, error) {
+	return c.rheaExec(previewID, password, "op")
+}
+
+// rheaExec is the lending execute of the test core: rheaAdmitErr is an
+// answer given before the password is read, as core gives a refusal of an
+// ended approval; rheaExecuteCalls counts the calls that got a password.
+func (c *TCore) rheaExec(previewID string, password core.RheaPassword, id string) (*core.RheaOp, error) {
+	c.rheaExecuteRequest = previewID
+	if c.rheaAdmitErr != nil {
+		return nil, c.rheaAdmitErr
+	}
+	pw, err := password()
+	if err != nil {
+		return nil, err
+	}
 	c.rheaExecuteCalls++
 	c.rheaExecutePass = string(pw)
-	return &core.RheaOp{ID: "op"}, c.rheaErr
+	return &core.RheaOp{ID: id}, c.rheaErr
+}
+
+func (c *TCore) RheaSettle(previewID string) (*core.RheaOp, error) {
+	c.rheaSettleCalls++
+	c.rheaExecuteRequest = previewID
+	return c.rheaSettleOp, c.rheaSettleErr
+}
+
+func (c *TCore) RheaOpByPreview(previewID string) (*core.RheaOp, error) {
+	return c.rheaStoredOp, c.rheaLookupErr
 }
 
 func (c *TCore) RheaWithdrawPreview(context.Context, string, uint32, string) (*core.RheaWithdrawPreview, error) {
@@ -431,10 +473,17 @@ func (c *TCore) RheaWithdrawPreview(context.Context, string, uint32, string) (*c
 	return &core.RheaWithdrawPreview{MinAtomsOut: 1}, c.rheaErr
 }
 
-func (c *TCore) RheaWithdrawExecute(pw []byte, _ string, _ uint32, _ string, _ uint64, _ string) (*core.RheaOp, error) {
-	c.rheaExecuteCalls++
-	c.rheaExecutePass = string(pw)
-	return &core.RheaOp{ID: "wd"}, c.rheaErr
+func (c *TCore) RheaWithdrawExecute(previewID string, password core.RheaPassword) (*core.RheaOp, error) {
+	return c.rheaExec(previewID, password, "wd")
+}
+
+func (c *TCore) RheaWithdrawGrossPreview(ctx context.Context, tokenID string, destAssetID uint32, amount string) (*core.RheaWithdrawPreview, error) {
+	c.rheaGrossCalls++
+	return c.RheaWithdrawPreview(ctx, tokenID, destAssetID, amount)
+}
+
+func (c *TCore) RheaWithdrawResult(id string) (*core.RheaWithdrawResult, error) {
+	return &core.RheaWithdrawResult{OpID: id}, c.rheaErr
 }
 
 func (c *TCore) RheaSweepPreview(context.Context, string, *uint32, string) (*core.RheaSweepPreview, error) {
@@ -445,10 +494,8 @@ func (c *TCore) RheaSweepPreview(context.Context, string, *uint32, string) (*cor
 	return &core.RheaSweepPreview{}, c.rheaErr
 }
 
-func (c *TCore) RheaSweepExecute(pw []byte, _ string, _ *uint32, _ string, _ uint64, _ string) (*core.RheaOp, error) {
-	c.rheaExecuteCalls++
-	c.rheaExecutePass = string(pw)
-	return &core.RheaOp{ID: "sw"}, c.rheaErr
+func (c *TCore) RheaSweepExecute(previewID string, password core.RheaPassword) (*core.RheaOp, error) {
+	return c.rheaExec(previewID, password, "sw")
 }
 
 func (c *TCore) IntentsExecute(pw []byte, originAssetID, destAssetID uint32, atoms uint64, slippageBps int, exactOutput bool, minAtomsOut, maxAtomsIn, targetMinAtomsOut uint64) (*core.IntentsSwap, error) {

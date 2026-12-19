@@ -347,6 +347,14 @@ body[data-theme="light"] .mark {
   color: var(--text-grey);
 }
 
+// hero-note stands in place of the total while there is no complete one, at
+// the total's place under the label.
+.hero-note {
+  font-size: 24px;
+  line-height: 1.2;
+  color: var(--text-grey);
+}
+
 .home-sec {
   margin: 28px 20px 10px;
 }

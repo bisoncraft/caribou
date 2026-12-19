@@ -25,6 +25,32 @@ export function tdom (slug: string, args: Record<string, string>): PageElement {
   return textToDOM(tvar(slug, args))
 }
 
+// TPart is a piece of a sentence translated by tparts: plain text, or the
+// text of a link, named by its tag.
+export interface TPart {
+  text: string
+  tag?: string
+}
+
+// tparts translates a sentence whose links are marked inline, as in
+// "Read the <terms>terms</terms> first", and returns its pieces in order.
+// The marks stay in the string, so a translation moves the links with the
+// words around them and the sentence is translated whole. A mark that isn't
+// closed is left as text.
+export function tparts (slug: string): TPart[] {
+  const s = t(slug)
+  const parts: TPart[] = []
+  const re = /<([a-z]+)>(.*?)<\/\1>/g
+  let last = 0
+  for (let m = re.exec(s); m !== null; m = re.exec(s)) {
+    if (m.index > last) parts.push({ text: s.slice(last, m.index) })
+    parts.push({ text: m[2], tag: m[1] })
+    last = m.index + m[0].length
+  }
+  if (last < s.length) parts.push({ text: s.slice(last) })
+  return parts
+}
+
 /*
  * tplural translates a string whose wording depends on a count. The slug is
  * suffixed with the count's plural category in the active locale (_zero,

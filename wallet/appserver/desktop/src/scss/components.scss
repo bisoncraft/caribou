@@ -522,6 +522,17 @@ body.sidebar-collapsed .sidebar-label {
   }
 }
 
+// A row's text column wraps a long line (a lending operation's note) while
+// its amount column keeps its width and stays on one line.
+.activity-main {
+  min-width: 0;
+}
+
+.activity-amount {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .activity-row-unconfirmed {
   background-color: transparent;
   border: 1px dashed var(--border-color);
@@ -1729,4 +1740,400 @@ input[type=text].gold-amount-input {
   &.failed {
     border-color: var(--text-warning);
   }
+}
+
+// -----------------------------------------------------------------------
+// Cash view.
+
+// Wrapping rows of buttons, columns and paragraphs.
+.cash-wrap {
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+}
+
+.cash-card {
+  background-color: var(--surface);
+  border-radius: 12px;
+}
+
+.cash-intro {
+  flex: 1 1 320px;
+  min-width: 0;
+  max-width: 62ch;
+}
+
+.cash-numeral {
+  line-height: 1.1;
+  letter-spacing: -0.015em;
+}
+
+// The no-cash card's two columns: the empty holding and the ways to add.
+.cash-columns {
+  gap: 1.75rem 2.5rem;
+}
+
+.cash-col {
+  flex: 1 1 300px;
+  min-width: 0;
+}
+
+.cash-empty-line {
+  max-width: 36ch;
+}
+
+.cash-th-name {
+  width: 40%;
+}
+
+// The Earn page's rows carry two buttons, Take out and Add: under
+// table-layout: fixed their column needs a literal width, and the name
+// column gives up the room.
+.earn-th-name {
+  width: 26%;
+}
+
+.earn-th-actions {
+  width: 172px;
+}
+
+.cash-about {
+  flex: 1 1 360px;
+}
+
+.cash-use {
+  flex: 1 1 220px;
+}
+
+// A lead-in set in the text color inside a grey paragraph.
+.cash-strong {
+  color: var(--text-color);
+}
+
+// An Add cash choice: a bordered button with a round icon, its words and a
+// chevron.
+.cash-option {
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background-color: transparent;
+  white-space: normal;
+  transition: background-color 0.15s;
+
+  &:hover {
+    background-color: var(--surface-raised);
+  }
+}
+
+.cash-disc {
+  flex: none;
+  border-radius: 50%;
+  background-color: var(--surface-raised);
+}
+
+form.modal.cash-dialog {
+  width: 480px;
+  border-radius: 16px;
+}
+
+// The round mark of lent money: the green of earnings on a raised disc.
+.earn-disc {
+  flex: none;
+  border-radius: 50%;
+  background-color: var(--surface-raised);
+  color: var(--accent-green);
+}
+
+// The split of the cash between money ready to use and money earning: two
+// bars sized by their share, and the swatches that key them.
+// A part is never narrower than its percentage, so a small share stays
+// readable.
+.cash-split {
+  height: 28px;
+
+  & > div {
+    min-width: max-content;
+    border-radius: 4px;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+}
+
+// The ready part matches the phone's fill, which stands out from the card in
+// every theme.
+.cash-split-ready {
+  background-color: var(--btn-select-or-hover-bg);
+}
+
+.cash-split-earning {
+  background-color: var(--accent-green);
+  color: var(--surface);
+}
+
+.cash-swatch {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background-color: var(--btn-select-or-hover-bg);
+
+  &.earning {
+    background-color: var(--accent-green);
+  }
+}
+
+.cash-half {
+  flex: 1 1 230px;
+  min-width: 0;
+}
+
+.cash-idle {
+  flex: 1 1 320px;
+  min-width: 0;
+  border-radius: 10px;
+  background-color: var(--surface-raised);
+}
+
+// -----------------------------------------------------------------------
+// Earn view.
+
+// The hero's two halves: the figures, and the coin's rates.
+.earn-hero {
+  gap: 2rem 3rem;
+}
+
+.earn-hero-half {
+  flex: 1 1 340px;
+  min-width: 0;
+}
+
+// While the public rates load, the first-time hero, the space of the table
+// of where money can earn and the held page's rate card keep about their
+// loaded heights (measured at 1280 px), so nothing below them moves when
+// the rates arrive.
+.earn-hero-loading {
+  min-height: 410px;
+}
+
+.earn-offers-space {
+  height: 250px;
+}
+
+.earn-rates-loading {
+  min-height: 318px;
+}
+
+// The four digits after the cents of the running interest, set smaller.
+.earn-tail {
+  font-size: 0.5em;
+  font-weight: 400;
+}
+
+.earn-since {
+  line-height: 39px;
+}
+
+.earn-figures {
+  gap: 0.75rem 2.5rem;
+}
+
+// A figure set in the text color inside a grey label.
+.earn-strong {
+  color: var(--text-color);
+}
+
+.earn-slider {
+  accent-color: var(--accent-green);
+  cursor: pointer;
+}
+
+// A coin choice: a rounded toggle, filled while picked.
+.earn-pill {
+  min-height: 30px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background-color: transparent;
+  color: var(--text-grey);
+
+  &.selected {
+    border-color: var(--accent-border);
+    background-color: var(--accent-strong);
+    color: var(--accent-contrast);
+  }
+}
+
+.earn-idle {
+  line-height: 1.4;
+}
+
+.earn-notice {
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  background-color: var(--surface);
+}
+
+.earn-notice-icon {
+  flex: none;
+  line-height: 1;
+  padding-top: 2px;
+}
+
+// The Add money dialog.
+form.modal.earn-dialog {
+  width: 460px;
+  border-radius: 16px;
+}
+
+// A progress stage of money being lent is done in the green of earnings.
+.gold-stage.earn-stage.done {
+  border-color: var(--accent-green);
+  background-color: var(--accent-green);
+  color: var(--body-bg);
+}
+
+// What is already under way or just done, above the button. An entry a
+// refresh added is marked until the dialog closes.
+.earn-recent {
+  list-style: none;
+}
+
+.earn-recent-new {
+  border-radius: 6px;
+  background-color: var(--surface-raised);
+  box-shadow: inset 3px 0 0 var(--text-warning);
+}
+
+.earn-consent {
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+
+  input {
+    flex: none;
+  }
+}
+
+.earn-how {
+  list-style: none;
+  gap: 1.25rem 1.75rem;
+}
+
+.earn-how-item {
+  flex: 1 1 220px;
+}
+
+.earn-risks {
+  gap: 1.25rem 2.5rem;
+}
+
+.earn-risk {
+  flex: 1 1 340px;
+}
+
+.earn-more {
+  summary {
+    min-height: 48px;
+    cursor: pointer;
+    list-style: none;
+
+    &::-webkit-details-marker {
+      display: none;
+    }
+  }
+
+  &[open] summary span {
+    transform: rotate(90deg);
+  }
+}
+
+// The monthly rate chart: grid lines with their percent, a bar per month
+// with its figures on hover or focus, and the month names under it.
+.earn-plot {
+  height: 140px;
+}
+
+.earn-grid {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-top: 1px solid var(--border-color);
+
+  span {
+    position: absolute;
+    left: 0;
+    top: -9px;
+    width: 30px;
+    background-color: var(--surface);
+  }
+}
+
+.earn-bars,
+.earn-axis {
+  margin-left: 34px;
+  gap: 2px;
+}
+
+.earn-bars {
+  position: absolute;
+  inset: 0 0 0 0;
+}
+
+.earn-axis span {
+  flex: 1;
+}
+
+.earn-bar {
+  position: relative;
+  flex: 1;
+  border: 0;
+  background: transparent;
+  cursor: default;
+
+  &:hover .earn-fill {
+    filter: brightness(1.15);
+  }
+
+  &:hover .earn-tip,
+  &:focus-visible .earn-tip {
+    opacity: 1;
+  }
+
+  &:first-child .earn-tip {
+    left: 0;
+    transform: none;
+  }
+
+  &:last-child .earn-tip {
+    left: auto;
+    right: 0;
+    transform: none;
+  }
+}
+
+.earn-fill {
+  max-width: 22px;
+  border-radius: 4px 4px 0 0;
+  background-color: var(--accent-green);
+}
+
+.earn-mark {
+  position: absolute;
+  left: 0;
+  right: 0;
+  color: var(--text-color);
+}
+
+.earn-tip {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 3;
+  white-space: nowrap;
+  padding: 6px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background-color: var(--surface-raised);
+  color: var(--text-color);
+  line-height: 1.4;
 }

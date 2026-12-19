@@ -5,7 +5,7 @@ import Doc from '@caribou/shared/doc'
 import { postJSON } from '@caribou/shared/http'
 import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
 import { ApprovalStatus, CoreNote, WalletNote, WalletTransaction } from '@caribou/shared/registry'
-import { AssetVariant, networkAsset, networkID } from '@caribou/shared/assets'
+import { AssetVariant, coinTotalNote, networkAsset, networkID } from '@caribou/shared/assets'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import NetworkedTokenLogo from '@caribou/shared/components/NetworkedTokenLogo'
 import Spinner from './Spinner'
@@ -13,6 +13,9 @@ import TxRow from './TxRow'
 import { TxRowItem, variantForTx } from '@caribou/shared/tx'
 import { IntentsSwap, fetchIntentsAssets, fetchSwaps, relateTxToSwaps } from '@caribou/shared/intents'
 import { balanceWarningText } from '@caribou/shared/balancewarning'
+import { assetEarning, assetIdleLine } from '@caribou/shared/earnView'
+import { lending } from '@caribou/shared/lending'
+import { lendingItem } from '@caribou/shared/lendingFeed'
 
 interface AssetParams {
   ticker: string
@@ -25,8 +28,10 @@ const TX_PAGE_ROWS = 5
 
 // variantTotal returns a variant's total balance across available, locked, and
 // immature, in atomic units.
+// The rows add up to the coin's total, so they read the balances totals are
+// worked out from.
 function variantTotal (v: AssetVariant): number {
-  const { available, locked, immature } = v.bal
+  const { available, locked, immature } = v.pairBal
   return available + locked + immature
 }
 
@@ -133,6 +138,10 @@ export default function Asset ({ ticker }: AssetParams) {
   // Asset IDs with a cross-chain swap route, for gating the hero's swap
   // button. null (loading or engine unavailable) stays optimistic.
   const [swappableIDs, setSwappableIDs] = useState<Set<number> | null>(null)
+  // Lending operations, for reading their legs as the operations. They load
+  // only once lending is in use.
+  useEffect(() => { lending.loadOps() }, [])
+
   useEffect(() => {
     fetchIntentsAssets().then(list => {
       if (list) setSwappableIDs(new Set(list.map(a => a.assetID)))
@@ -190,10 +199,18 @@ export default function Asset ({ ticker }: AssetParams) {
   const hasUnavailable = ta.immature > 0 || ta.locked > 0
   const isMultiNet = ta.variants.length > 1
 
-  const usdValue = ta.total * rate
+  // While the lending value is withheld or can't be read, the header shows
+  // the last complete total with a note, or the note alone, and no shares.
+  const shown = ta.shownTotal
+  const totalNote = coinTotalNote(ta)
+  const complete = ta.totalComplete
   const totals = app.portfolioTotals()
-  const portfolioPct = rate > 0 && totals.total > 0 ? (usdValue / totals.total) * 100 : null
-  const balanceText = `${Doc.formatConventionalValue(ta.total, ta.precision)} ${ta.ticker}`
+  const portfolioPct = rate > 0 && shown !== null && complete ? app.portfolioShare(shown * rate, totals) : null
+  const balanceText = shown === null ? '' : `${Doc.formatConventionalValue(shown, ta.precision)} ${ta.ticker}`
+  // The earning card and the idle line use only the rates this session
+  // already has; the asset view fetches none.
+  const earning = assetEarning(ta)
+  const idle = assetIdleLine(ta)
 
   // computeTxItems reads txSrcRef so nextPage can recompute after fetches
   // without waiting on a render. Rows without a resolvable variant drop out.
@@ -201,7 +218,7 @@ export default function Asset ({ ticker }: AssetParams) {
     const items: TxRowItem[] = []
     for (const tx of txSrcRef.current.txs) {
       const variant = variantForTx(ta, tx)
-      if (variant) items.push({ tx, ta, variant, swapRelation: relateTxToSwaps(swaps, tx) })
+      if (variant) items.push(lendingItem({ tx, ta, variant, swapRelation: relateTxToSwaps(swaps, tx) }, lending.ops))
     }
     return items
   }
@@ -240,14 +257,17 @@ export default function Asset ({ ticker }: AssetParams) {
               <div className="grey fs13">{ta.ticker}</div>
             </div>
             <div className="text-right">
-              {rate > 0
-                ? (
-                  <>
-                    <div className="fs26 mono demi">{Doc.formatUSD(usdValue)}</div>
-                    <div className="grey fs13 mono">{balanceText}</div>
-                  </>
-                  )
-                : <div className="fs26 mono demi">{balanceText}</div>}
+              {shown === null
+                ? <div className="fs16 grey">{totalNote}</div>
+                : rate > 0
+                  ? (
+                    <>
+                      <div className="fs26 mono demi">{Doc.formatUSD(shown * rate)}</div>
+                      <div className="grey fs13 mono">{balanceText}</div>
+                    </>
+                    )
+                  : <div className="fs26 mono demi">{balanceText}</div>}
+              {shown !== null && totalNote && <div className="grey fs13">{totalNote}</div>}
             </div>
           </div>
           <div className="border-bottom mx-4" />
@@ -322,6 +342,25 @@ export default function Asset ({ ticker }: AssetParams) {
           )
         })}
 
+        {earning && (
+          <div className="network-section">
+            <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('EARNING INTEREST')}</div>
+            <div className="network-asset-row d-flex align-items-center border-bottom pointer hoverbg" role="link" tabIndex={0}
+              onClick={() => app.loadPage('earn')} onKeyDown={e => { if (e.key === 'Enter') app.loadPage('earn') }}>
+              <span className="earn-disc icon-32 flex-center"><span className="ico-arrow-up-right fs16" /></span>
+              <div className="flex-grow-1">
+                <div className="fs14">{earning.title}</div>
+                {earning.interest && <div className="accent-green fs12">{earning.interest}</div>}
+                {earning.note && <div className="warncolor fs12">{earning.note}</div>}
+              </div>
+              <div className="text-right">
+                <div className="fs14 mono">{earning.coins}</div>
+                {earning.usd && <div className="grey fs12">{earning.usd}</div>}
+              </div>
+            </div>
+          </div>
+        )}
+
         {hasUnavailable && (
           <div className="network-section">
             <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('BALANCE')}</div>
@@ -355,17 +394,20 @@ export default function Asset ({ ticker }: AssetParams) {
               // ta.total is already conventional; convert this variant likewise
               // so the ratio is unit-consistent.
               const vConv = vTotalAtomic / vConvFactor
-              const pct = ta.total > 0 ? (vConv / ta.total) * 100 : 0
+              // No share while the total is incomplete, and no amount for a
+              // wallet without a balance: a dash, never zero.
+              const known = v.balanceKnown
+              const pct = complete && ta.total > 0 ? (vConv / ta.total) * 100 : null
               return (
                 <div key={v.assetID} className="network-asset-row d-flex align-items-center border-bottom">
                   <NetworkedTokenLogo token={ta.ticker} network={netAsset?.unitInfo.conventional.unit ?? ''} className="icon-32" />
                   <div className="flex-grow-1">
                     <div className="fs14">{netAsset?.name ?? ''}</div>
-                    <div className="grey fs12">{pct.toFixed(1)}% {t('of total')}</div>
+                    {pct !== null && <div className="grey fs12">{pct.toFixed(1)}% {t('of total')}</div>}
                   </div>
                   <div className="text-right">
-                    <div className="fs14 mono">{Doc.formatCoinValue(vTotalAtomic, v.ui)} {v.ticker}</div>
-                    {app.idRate(v.assetID) > 0 && (
+                    <div className="fs14 mono">{known ? `${Doc.formatCoinValue(vTotalAtomic, v.ui)} ${v.ticker}` : '—'}</div>
+                    {known && app.idRate(v.assetID) > 0 && (
                       <div className="grey fs12">{Doc.usdString(vTotalAtomic, vConvFactor, app.idRate(v.assetID))}</div>
                     )}
                   </div>
@@ -373,6 +415,12 @@ export default function Asset ({ ticker }: AssetParams) {
               )
             })}
           </div>
+        )}
+
+        {idle && (
+          <p className="grey fs14 mt-3 mb-0">
+            {idle} <button type="button" className="noborder p-0 fs14 demi accent-green" onClick={() => app.loadPage('earn')}>{t('Earn interest')}</button>
+          </p>
         )}
 
         <div className="network-section">
