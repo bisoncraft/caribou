@@ -3,6 +3,7 @@ import t from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import Doc from '@caribou/shared/doc'
 import { PortfolioTotals } from '@caribou/shared/registry'
+import { totalLabel, totalView } from '@caribou/shared/earnView'
 
 export default function TopBar () {
   const [totals, setTotals] = useState<PortfolioTotals>(app.portfolioTotals())
@@ -16,7 +17,10 @@ export default function TopBar () {
     }
   }, [])
 
-  const totalDisplay = totals.total > 0 ? `$${Doc.formatFourSigFigs(totals.total, 2)} USD` : '—'
+  // While the lending side isn't complete, the bar shows the last complete
+  // total, or a dash, and its label says it is being updated.
+  const view = totalView(totals)
+  const totalDisplay = view.usd !== null && view.usd > 0 ? `$${Doc.formatFourSigFigs(view.usd, 2)} USD` : '—'
 
   return (
     <div className="topbar d-flex justify-content-between align-items-stretch">
@@ -26,11 +30,11 @@ export default function TopBar () {
       </div>
 
       <div className="topbar-right d-flex align-items-center justify-content-end flex-grow-1">
-        {totals.numWallets > 0 && (
+        {(totals.numWallets > 0 || totals.hasLending) && (
           <div className="topbar-total d-flex flex-column align-items-end me-4 pointer hoverbg br5"
             onClick={() => app.loadPage('portfolio')}>
             <span className="topbar-total-value">{totalDisplay}</span>
-            <span className="topbar-total-label">{t('TOTAL VALUE')}</span>
+            <span className="topbar-total-label">{totalLabel(totals)}</span>
           </div>
         )}
 

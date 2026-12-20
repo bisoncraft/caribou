@@ -103,7 +103,7 @@ var (
 		EVMFactor: &bep20StablecoinEVMFactor,
 		Token: &util.Token{
 			NetworkID:  BipID,
-			Name:       "Tether",
+			Name:       "USDT",
 			AssetClass: util.AssetClassCash,
 			UnitInfo: util.UnitInfo{
 				AtomicUnit: "microUSD",

@@ -151,12 +151,15 @@ func (cfg *Config) Core(log util.Logger) *core.Config {
 
 // simnetRhea points the lending engine at the RHEA world the simnet mock
 // (util/testing/one-click) serves beside its 1Click API: the simulated
-// deployment, its NEAR RPC, and its relayer API.
+// deployment, its NEAR RPC, which also serves archival reads, its relayer
+// API and its data service. Nothing on simnet reaches mainnet.
 func simnetRhea(mockURL string) *core.RheaTestConfig {
 	base := strings.TrimSuffix(mockURL, "/")
 	dep := *rhea.Simnet
 	dep.RelayerAPI = base + "/rhea/relayer"
-	return &core.RheaTestConfig{Deployment: &dep, RPCEndpoints: []string{base + "/rhea/rpc"}}
+	dep.HistoryAPI = base + "/rhea/data"
+	rpc := []string{base + "/rhea/rpc"}
+	return &core.RheaTestConfig{Deployment: &dep, RPCEndpoints: rpc, ArchivalEndpoints: rpc}
 }
 
 var DefaultConfig = Config{

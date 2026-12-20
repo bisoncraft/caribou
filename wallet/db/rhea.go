@@ -147,11 +147,20 @@ type RheaLeg struct {
 	DepositTxID        string          `json:"depositTxID,omitempty"`
 	// DepositTxFee is the origin network's fee for the deposit, in the
 	// origin chain's parent-asset atoms; USDDepositFee its value at send.
-	DepositTxFee  uint64   `json:"depositTxFee,omitempty"`
-	USDDepositFee float64  `json:"usdDepositFee,omitempty"`
-	Status        string   `json:"status,omitempty"`
-	RefundReason  string   `json:"refundReason,omitempty"`
-	NearTxHashes  []string `json:"nearTxHashes,omitempty"`
+	DepositTxFee  uint64  `json:"depositTxFee,omitempty"`
+	USDDepositFee float64 `json:"usdDepositFee,omitempty"`
+	Status        string  `json:"status,omitempty"`
+	RefundReason  string  `json:"refundReason,omitempty"`
+	// Unconfirmed marks a supply that ended EXPIRED with no deposit
+	// transaction recorded and none reported by the service. The deposit
+	// may still have been sent: the operation couldn't be confirmed,
+	// which is not proof that nothing was sent.
+	Unconfirmed bool `json:"unconfirmed,omitempty"`
+	// SendError is why the wallet's deposit send failed after the
+	// operation was stored. The send may still have been broadcast: the
+	// deposit address shows whether it was, and an unfunded quote expires.
+	SendError    string   `json:"sendError,omitempty"`
+	NearTxHashes []string `json:"nearTxHashes,omitempty"`
 	// SawNearHashes records that 1Click listed NEAR transactions for a
 	// supply leg at some point. It is set before a later status can replace
 	// the list, and never cleared. A FAILED status, or a REFUNDED one with
@@ -217,6 +226,14 @@ type RheaLeg struct {
 	// locally-inferred terminal state semantics (see IntentsSwap).
 	Inferred     bool   `json:"inferred,omitempty"`
 	InferredFrom string `json:"inferredFrom,omitempty"`
+	// DestTxIDs, RefundTxIDs and Delivered are the swap service's report of
+	// the leg's payout transactions, its refund transactions and the amount
+	// delivered, in the destination asset's base units, as swaps record
+	// them. They are reports: a payout is in the wallet only when the
+	// wallet itself shows it.
+	DestTxIDs   []string `json:"destTxIDs,omitempty"`
+	RefundTxIDs []string `json:"refundTxIDs,omitempty"`
+	Delivered   string   `json:"delivered,omitempty"`
 }
 
 // RheaRelayerLeg is an operation's signed business and its submission.
@@ -405,11 +422,31 @@ type RheaRefund struct {
 	Amount  string `json:"amount"`
 }
 
+// The parties a supply's delivery can be recorded as returned to, outside
+// the person's own lending account.
+const (
+	RheaPartyAccountManager = "accountManager"
+	RheaPartyVerifier       = "verifier"
+)
+
+// RheaReturnedTo is a supply's recorded return to an account that isn't the
+// person's: the party, its account, and the amount in token base units.
+type RheaReturnedTo struct {
+	Party   string `json:"party"`
+	Account string `json:"account"`
+	Amount  string `json:"amount"`
+}
+
 // RheaOp is a persisted lending operation. Token amounts are decimal
 // strings in token base units unless the field says internal (Burrow
 // internal units).
 type RheaOp struct {
-	ID                string `json:"id"`
+	ID string `json:"id"`
+	// PreviewID is the approval the operation was made under: the ID of
+	// the preview whose figures were shown. An execute call with a stored
+	// PreviewID returns the stored operation and does nothing else. Empty
+	// on operations stored before it existed.
+	PreviewID         string `json:"previewID,omitempty"`
 	Kind              string `json:"kind"`
 	State             string `json:"state"`
 	AccountManager    string `json:"accountManager"`
@@ -424,6 +461,9 @@ type RheaOp struct {
 	Amount        string `json:"amount,omitempty"`
 	Fee           string `json:"fee,omitempty"`
 	GrossInternal string `json:"grossInternal,omitempty"`
+	// ExtraDecimals is the market's extra decimals when a withdrawal was
+	// signed, which scale its internal amounts to token base units.
+	ExtraDecimals *uint8 `json:"extraDecimals,omitempty"`
 	// GasToken is the token a sweep's GasPayment fee is paid in ("near"
 	// for native NEAR); Fee is then in that token's base units.
 	GasToken string `json:"gasToken,omitempty"`
@@ -443,6 +483,34 @@ type RheaOp struct {
 	// the STRANDED records of an MCA and token by replaying the events of
 	// every operation in block order.
 	Ledger []RheaLedgerEvent `json:"ledger,omitempty"`
+	// PoolFlows are the operation's Burrow deposit and withdraw_succeeded
+	// events for its MCA and token, the relayer fee's withdrawal included,
+	// one per event (see RheaPoolFlow), written in the same update that
+	// attributes each phase. PoolFlowsKnown is set once every phase that can
+	// move the operation's money into or out of the pool has been
+	// attributed, or the operation is proven never to have reached the pool.
+	// A record without it has unknown flows, not none: GrossInternal,
+	// Amount, Fees and DrawnFromAccount are never used as flows.
+	PoolFlows      []RheaPoolFlow `json:"poolFlows,omitempty"`
+	PoolFlowsKnown bool           `json:"poolFlowsKnown,omitempty"`
+	// Split is a withdrawal's division into interest and the money put in
+	// (see RheaInterestSplit).
+	Split *RheaInterestSplit `json:"split,omitempty"`
+	// EndedAt is the local time the operation was first recorded as no
+	// longer open (it can't change the pool without its flows being
+	// recorded), however it ended: attributed, retired, or dismissed.
+	EndedAt *time.Time `json:"endedAt,omitempty"`
+	// SourceBalanceRead is set on an ended supply once the source wallet's
+	// balance was read successfully after it ended, with the wallet
+	// reporting it was synced, and the new balance was in place. A balance
+	// copied after a snapshot that holds the flag can't still hold the
+	// money the supply sent.
+	SourceBalanceRead bool `json:"sourceBalanceRead,omitempty"`
+	// StartReading is stored with a supply that creates the account: zero
+	// shares, and the market's pool at the final block where the account was
+	// shown not to exist. It is the earlier reading for the share check of
+	// the position's first settled reading.
+	StartReading *RheaReadingPoint `json:"startReading,omitempty"`
 
 	// Creation marks a supply that creates the MCA; CreationFee is the
 	// fee previewed for it and MinDelivered the delivery floor the user
@@ -482,6 +550,30 @@ type RheaOp struct {
 	// ReportedEnd is set on a supply ended REFUNDED on 1Click's report
 	// after it listed NEAR transactions (see RheaReportedEnd).
 	ReportedEnd *RheaReportedEnd `json:"reportedEnd,omitempty"`
+	// ServiceDecimals is the swap service's decimals for the wallet asset
+	// (WalletAssetID), the scale of the leg's amounts on the wallet's side:
+	// AmountIn for a supply, AmountOut and Delivered for a payout. They can
+	// be more than the wallet asset's own. Set when the operation is
+	// created. An operation stored without it has no wallet-side amount:
+	// the scale is never guessed.
+	ServiceDecimals *uint8 `json:"serviceDecimals,omitempty"`
+	// TokenDecimals is the market token's decimals, the scale of Amount and,
+	// with ExtraDecimals, of the split's internal amounts. Set when the
+	// operation is created.
+	TokenDecimals *uint8 `json:"tokenDecimals,omitempty"`
+	// Outcome, WalletAtoms and InterestToken are set when an operation is
+	// read for display (see Core.RheaOps). They are never stored. Outcome
+	// is RheaOutcomeActive, Done, Partial, Stranded, Failed, Unconfirmed or
+	// Dismissed.
+	// WalletAtoms is the leg's wallet-side amount in the wallet asset's
+	// atoms: what a supply sent, or what a payout delivered once the service
+	// reports it. InterestToken is a recorded split's interest in token
+	// base units. Direction is RheaIntoPool or RheaToWallet
+	// (DisplayDirection).
+	Outcome       string `json:"outcome,omitempty"`
+	WalletAtoms   string `json:"walletAtoms,omitempty"`
+	InterestToken string `json:"interestToken,omitempty"`
+	Direction     string `json:"direction,omitempty"`
 	// RetryAt is when an operation that is backing off will next be read.
 	// Core sets it when an operation is read for display; it is never
 	// stored (StoreRheaOp drops it).
@@ -489,10 +581,84 @@ type RheaOp struct {
 	// NeedsAttention is set when an operation is read for display and its
 	// state needs the user (see Core.RheaOps). It is never stored.
 	NeedsAttention bool `json:"needsAttention,omitempty"`
+	// CanDismiss is set when an operation is read for display and nothing
+	// in its record stands in the way of a dismissal (see Core.RheaOps).
+	// It offers an attempt, not a result: a creation supply's dismissal
+	// still reads the account manager's binding at the call. It is never
+	// stored.
+	CanDismiss bool `json:"canDismiss,omitempty"`
+	// ReturnedTo is set when a supply is read for display, its evidence is
+	// final, and its refunds record a return to the account manager or the
+	// intents verifier (see Core.RheaOps). It reports the recorded hop, not
+	// who holds the money now. It is never stored.
+	ReturnedTo *RheaReturnedTo `json:"returnedTo,omitempty"`
 
 	Notes     string    `json:"notes,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// Operation outcomes, as an operation read for display carries them
+// (RheaOp.Outcome).
+const (
+	// RheaOutcomeActive: under way (RheaOp.Active).
+	RheaOutcomeActive = "active"
+	// RheaOutcomeDone: a supply supplied in full, or a payout delivered.
+	RheaOutcomeDone = "done"
+	// RheaOutcomePartial: a supply of which part was supplied and the rest
+	// left in the lending account.
+	RheaOutcomePartial = "partial"
+	// RheaOutcomeStranded: a supply that arrived in the lending account and
+	// was not supplied.
+	RheaOutcomeStranded = "stranded"
+	// RheaOutcomeFailed: ended without doing what it was for.
+	RheaOutcomeFailed = "failed"
+	// RheaOutcomeUnconfirmed: a supply that ended with no deposit
+	// transaction recorded and none reported (RheaLeg.Unconfirmed). Its
+	// deposit may have been sent.
+	RheaOutcomeUnconfirmed = "unconfirmed"
+	// RheaOutcomeDismissed: dismissed by the user while unresolved.
+	RheaOutcomeDismissed = "dismissed"
+)
+
+// The directions of lending operations (RheaOp.Direction).
+const (
+	// RheaIntoPool: a supply, or a sweep of unlent money into supply.
+	RheaIntoPool = "intoPool"
+	// RheaToWallet: a withdrawal, or a sweep of unlent money to a wallet.
+	RheaToWallet = "toWallet"
+)
+
+// DisplayDirection is the operation's direction. A sweep to a wallet has a
+// 1Click leg; a sweep into supply has none.
+func (op *RheaOp) DisplayDirection() string {
+	if op.Kind == RheaOpSupply || (op.Kind == RheaOpSweep && op.Leg == nil) {
+		return RheaIntoPool
+	}
+	return RheaToWallet
+}
+
+// DisplayOutcome is the operation's outcome as the UI shows it, from its
+// state and Active.
+func (op *RheaOp) DisplayOutcome() string {
+	if op.Dismissal != nil {
+		return RheaOutcomeDismissed
+	}
+	if op.Active() {
+		return RheaOutcomeActive
+	}
+	switch op.State {
+	case RheaStateSupplied, RheaStateWithdrawn, RheaStateWithdrawnFromAccount:
+		return RheaOutcomeDone
+	case RheaStatePartial:
+		return RheaOutcomePartial
+	case RheaStateStranded:
+		return RheaOutcomeStranded
+	}
+	if op.Leg != nil && op.Leg.Unconfirmed {
+		return RheaOutcomeUnconfirmed
+	}
+	return RheaOutcomeFailed
 }
 
 // Terminal reports whether the operation's state is final. A withdrawal
@@ -595,8 +761,8 @@ func rheaActiveIndexFunc(_, vI kvstore.KV) ([]byte, error) {
 }
 
 // StoreRheaOp stores the operation under its ID, stamping UpdatedAt and
-// replacing any existing record. CreatedAt orders the listing and must not
-// change across re-stores.
+// replacing any existing record, and advances the lending revision.
+// CreatedAt orders the listing and must not change across re-stores.
 func (d *kvDB) StoreRheaOp(op *RheaOp) error {
 	if op.ID == "" {
 		return errors.New("no operation ID")
@@ -605,6 +771,17 @@ func (d *kvDB) StoreRheaOp(op *RheaOp) error {
 	stored := *op
 	stored.RetryAt = nil
 	stored.NeedsAttention = false
+	stored.CanDismiss = false
+	stored.ReturnedTo = nil
+	stored.Outcome = ""
+	stored.WalletAtoms = ""
+	stored.InterestToken = ""
+	stored.Direction = ""
+	d.rheaMtx.Lock()
+	defer d.rheaMtx.Unlock()
+	if err := d.bumpRheaRevision(); err != nil {
+		return err
+	}
 	return d.rheaOps.Set([]byte(op.ID), &stored, kvstore.WithReplace())
 }
 
@@ -655,6 +832,14 @@ func (d *kvDB) ActiveRheaOps() ([]*RheaOp, error) {
 	return readRheaIndex(d.rheaActiveIdx, false)
 }
 
+// RheaGap is a nonce gap as a refresh first read it: the MCA's nonce and
+// the final block it was read at.
+type RheaGap struct {
+	Nonce  uint64    `json:"nonce"`
+	Height uint64    `json:"height"`
+	Time   time.Time `json:"time"`
+}
+
 // RheaAccount is what this installation knows about an identity's MCA on
 // one account manager.
 type RheaAccount struct {
@@ -671,10 +856,25 @@ type RheaAccount struct {
 	FirstSeenTime   time.Time `json:"firstSeenTime"`
 	// VerifiedBelow is the nonce checkpoint: every business the MCA admitted
 	// with a nonce below it has been found as an exec on the MCA whose
-	// receipt tree was final and fully reported. Zero means nothing is
+	// receipt tree was final and fully reported, or, below AssumedBelow,
+	// is taken as complete without its exec. Zero means nothing is
 	// verified, which is also the state of an MCA that has never admitted a
 	// business. A lost database restarts the walk from zero.
 	VerifiedBelow uint64 `json:"verifiedBelow"`
+	// AssumedBelow and AssumedHeight record the last gap assumption: the
+	// businesses admitted with a nonce below AssumedBelow, the nonce read at
+	// the final block AssumedHeight once it had held still through the
+	// signature window since its gap was seen (GapSince), are taken as
+	// complete without finding their execs. AssumedHeight zero means no
+	// assumption was taken.
+	AssumedBelow  uint64 `json:"assumedBelow,omitempty"`
+	AssumedHeight uint64 `json:"assumedHeight,omitempty"`
+	// GapSince is the gap being waited on, nil when there is none: nonces
+	// below the account's nonce that the walk has not verified, with no
+	// business of this installation that may still be admitted. A restore
+	// sees one at first sight, and another installation's request makes
+	// one later. It moves to every refresh that reads a different nonce.
+	GapSince *RheaGap `json:"gapSince,omitempty"`
 	// ForeignExecs are execs on the MCA, found by the nonce walk, whose
 	// business was signed by this identity but matches no operation this
 	// installation recorded: another installation on the same seed, or a
@@ -719,7 +919,28 @@ func (d *kvDB) StoreRheaAccount(a *RheaAccount) error {
 		return errors.New("account record lacks an account manager, identity, or MCA")
 	}
 	a.UpdatedAt = time.Now()
+	d.rheaMtx.Lock()
+	defer d.rheaMtx.Unlock()
+	if err := d.bumpRheaRevision(); err != nil {
+		return err
+	}
 	return d.rheaAccounts.Set(rheaAccountKey(a.AccountManager, a.DerivationVersion, a.Identity), a, kvstore.WithReplace())
+}
+
+// rheaAccountsAll returns every stored account record.
+func (d *kvDB) rheaAccountsAll() ([]*RheaAccount, error) {
+	var out []*RheaAccount
+	err := d.rheaAccounts.Iterate(nil, func(it kvstore.StoreIter) error {
+		return it.V(func(v []byte) error {
+			a := new(RheaAccount)
+			if err := decodeRheaRecord(v, a); err != nil {
+				return fmt.Errorf("error decoding rhea account: %w", err)
+			}
+			out = append(out, a)
+			return nil
+		})
+	})
+	return out, err
 }
 
 // RheaAccount fetches the account record for an account manager,

@@ -2,11 +2,15 @@ import { ReactElement, useLayoutEffect, useRef, useState } from 'react'
 import t from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import GoldGlyph from '@caribou/shared/components/GoldGlyph'
+import CashGlyph from '@caribou/shared/components/CashGlyph'
+import EarnGlyph from '@caribou/shared/components/EarnGlyph'
 import { applySidebarCollapsed, setSidebarCollapsed, storedSidebarCollapsed } from '../layout'
 
 const navButtons: { page: string, icon: string, label: string, glyph?: ReactElement }[] = [
   { page: 'portfolio', icon: 'ico-portfolio', label: 'Portfolio' },
+  { page: 'cash', icon: 'd-inline-flex', label: 'Cash', glyph: <CashGlyph className="d-block" /> },
   { page: 'gold', icon: 'd-inline-flex', label: 'Gold', glyph: <GoldGlyph className="d-block" /> },
+  { page: 'earn', icon: 'd-inline-flex', label: 'Earn', glyph: <EarnGlyph className="d-block" /> },
   { page: 'activity', icon: 'ico-bell', label: 'Activity' },
   { page: 'networks', icon: 'ico-network', label: 'Networks' }
 ]

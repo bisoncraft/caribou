@@ -20,6 +20,8 @@ import {
   BalanceWarningNote
 } from './registry'
 import { TickerAsset, normalizedTicker } from './assets'
+import { countedValue, lending, marketHeld } from './lending'
+import { coinRule, heldUnpriced, lendingWithheld, totalRule } from './totals'
 import Doc from './doc'
 import State from './state'
 import ws from './ws'
@@ -101,6 +103,15 @@ export class Application {
     }
 
     window.user = () => this.user
+
+    // A new lending pair changes balances and totals together, so every view
+    // that redraws on balances redraws on it. A complete total is kept
+    // whether or not a screen shows it then (portfolioTotals keeps the
+    // portfolio's and the coins', and the Cash view module the holding's).
+    lending.subscribe(() => {
+      if (this.user) this.portfolioTotals()
+      Object.values(this.balanceUpdaters).forEach(u => u())
+    })
   }
 
   async start (pageLoaded: (d: PageData) => void, reRender: () => void) {
@@ -118,6 +129,11 @@ export class Application {
     // Refetching the session state converges syncSocket to disconnect() when
     // the session is really gone, and is a no-op on a transient drop.
     ws.registerRoute('close', () => this.fetchAppState())
+    // A resumed app reads a new lending pair, since notes may have been
+    // missed while it was in the background.
+    Doc.bind(document, 'visibilitychange', () => {
+      if (document.visibilityState === 'visible') lending.resume()
+    })
 
     // Handle back navigation from the browser.
     Doc.bind(window, 'popstate', (e: PopStateEvent) => {
@@ -154,11 +170,20 @@ export class Application {
   }
 
   async fetchAppState (): Promise<AppState> {
+    // The user state carries the lending pair, so its request takes its
+    // place in the order of pair reads.
+    const seq = lending.issue()
     const r = await getJSON('/api/user')
     const needsTickers = r.user && !this.user
     // A failed request has no user either, but says nothing of the session.
     const sessionEnded = r.ok && this.authed && !r.user
+    // The pair is published only once the user and the coins it is read
+    // against are in place: listeners work totals out from them.
+    const accepted = r.user ? lending.accept(seq, r.user.lending, false) : false
     this.user = r.user
+    // A session that ended takes its lending figures with it. The user is
+    // gone first, so nothing is kept from it on the way.
+    if (!r.user && r.ok) lending.reset()
     this.inited = r.inited
     this.authed = Boolean(r.user)
     if (r.lang !== this.lang) {
@@ -169,6 +194,8 @@ export class Application {
     if (r.appSettings) this.appSettings = r.appSettings
     this.appVersion = r.appVersion ?? ''
     if (needsTickers) this.prepareTickerAssets()
+    this.recordCompleteTotals()
+    if (accepted) lending.emit()
     this.syncSocket()
     if (sessionEnded) this.onSessionEnd(r)
     return r
@@ -246,20 +273,49 @@ export class Application {
   // the portfolio rows use (TickerAsset.xcRate). Pricing the header per asset
   // with user.fiatRates while the rows price per group would let the rows, the
   // header, and the portfolio-% column disagree with each other.
+  //
+  // Once lending is in use, the balances and the lending summary come from
+  // one pair (see lending.ts), so the header, the rows, the shares and the
+  // Cash view read the same figures. The lending part is each market's value,
+  // never its lent and unlent parts added up. Money on its way between a
+  // wallet and the lending account is in neither part. How the total is
+  // shown, and whether it is kept, follows the rule in totals.ts.
+  // recordCompleteTotals keeps each coin's total while it is complete, for
+  // showing while a later one is withheld.
+  recordCompleteTotals (): void {
+    if (!this.user) return
+    // Every coin whose total is complete is kept, lent or not, so a coin
+    // whose lent money was taken out never shows its earlier total again.
+    for (const ta of this.tickerList ?? []) {
+      if (coinRule(ta).store) lending.lastCoinTotals[ta.ticker] = ta.total
+    }
+  }
+
   portfolioTotals (): PortfolioTotals {
     let available = 0
     let locked = 0
     let immature = 0
+    let earning = 0
     let numWallets = 0
     let ratesComplete = true
 
-    if (!this.user) return { total: 0, available: 0, locked: 0, immature: 0, numWallets: 0, ratesComplete: false }
+    const lendingState = lending.state()
+    this.recordCompleteTotals()
+    if (!this.user) {
+      return {
+        total: 0, available: 0, locked: 0, immature: 0, earning: 0, numWallets: 0, ratesComplete: false,
+        lendingState, hasLending: false, rule: { applies: true, state: 'withheld', shown: null, withheld: 'checking', missing: [], byLending: false, shares: false, store: false }
+      }
+    }
+
+    let balancesMissing = false
 
     for (const ta of this.tickerList ?? []) {
       // numWallets counts wallets, not groups: a group spanning several
       // networks holds one wallet per variant.
       for (const v of ta.variants) if (this.wallet(v.assetID)) numWallets++
-      if (!ta.hasWallets) continue
+      if (!ta.hasWallets && !ta.hasLending) continue
+      if (ta.hasWallets && !ta.balancesKnown) balancesMissing = true
       const fiatRate = this.tickerRate(ta.ticker)
       if (!fiatRate) {
         ratesComplete = false
@@ -273,6 +329,7 @@ export class Application {
       available += ta.avail * fiatRate
       locked += ta.locked * fiatRate
       immature += ta.immature * fiatRate
+      earning += ta.lendingValue * fiatRate
       // TODO: immature is counted in `total` but not surfaced on its own
       // anywhere in desktop. Immature is funds the wallet owns but that are not
       // yet spendable pending confirmations, e.g. coinbase outputs or
@@ -294,7 +351,54 @@ export class Application {
       // simply pending. Keep it out of `available` (it is not spendable).
     }
 
-    return { total: available + locked + immature, available, locked, immature, numWallets, ratesComplete }
+    // A market priced in a ticker this build has no group for (a coin with
+    // no wallet here, such as NEAR) counts at the ticker's rate when one is
+    // served. Without a rate it is named as not counted, and the total is
+    // partial: no later read changes that, so it is never withheld.
+    const uncounted: string[] = []
+    const withheld = lendingWithheld()
+    // While the records can't be read, no market is counted, as each
+    // group's lendingValue counts none, and one a wallet may also count
+    // (sourceUnread) is left out under the note being checked gives.
+    for (const m of lending.markets()) {
+      if (!marketHeld(m) || this.tickerMap?.[m.fiatTicker] || m.sourceUnread === true) continue
+      const rate = this.tickerRate(m.fiatTicker) ?? 0
+      if (rate > 0 && m.value.status !== 'unknown') earning += countedValue(m) * rate
+      else if (!uncounted.includes(m.fiatTicker)) uncounted.push(m.fiatTicker)
+    }
+    const total = available + locked + immature + earning
+    const rule = totalRule({
+      applies: lendingState !== 'none',
+      withheld,
+      uncounted,
+      last: lending.lastComplete?.usd ?? null,
+      lookup: lendingState === 'lookup',
+      unpriced: heldUnpriced((this.tickerList ?? []).filter(ta => ta.hasWallets || ta.hasLending)),
+      balancesMissing,
+      known: total
+    })
+    if (rule.store) lending.lastComplete = { usd: total, at: Date.now() }
+    return {
+      total,
+      available,
+      locked,
+      immature,
+      earning,
+      numWallets,
+      ratesComplete,
+      lendingState,
+      hasLending: lendingState !== 'none',
+      rule
+    }
+  }
+
+  // portfolioShare is usd's percent of the portfolio total, or null while the
+  // total gives no shares (totals.ts) or is zero. Every percentage of the
+  // portfolio goes through it, so none is shown against a partial sum.
+  portfolioShare (usd: number, totals?: PortfolioTotals): number | null {
+    const t = totals ?? this.portfolioTotals()
+    if (!t.rule.shares || !(t.total > 0)) return null
+    return usd / t.total * 100
   }
 
   asset (assetID: number) {
@@ -408,6 +512,7 @@ export class Application {
         }
         asset.wallet.balance = n.balance
         Object.values(this.balanceUpdaters).forEach(u => u())
+        lending.refresh()
         break
       }
       case 'walletstate':
@@ -428,6 +533,7 @@ export class Application {
             ta.updateHasWallets()
           }
         }
+        lending.refresh()
         break
       }
       case 'walletsync': {
@@ -440,6 +546,12 @@ export class Application {
         }
         break
       }
+      case 'rheaop':
+        lending.engage()
+        break
+      case 'rheasummary':
+        lending.engage()
+        break
       case 'fiatrateupdate': {
         const rn = note as RateNote
         this.user.fiatRates = rn.fiatRates

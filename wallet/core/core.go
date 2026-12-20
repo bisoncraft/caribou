@@ -113,6 +113,10 @@ type Core struct {
 	// construction or init sets credentials
 	credMtx     sync.RWMutex
 	credentials *db.PrimaryCredentials
+	// initMtx covers InitializeClient's initialization check, the lending
+	// lookup flag, the credentials and their publication, so two
+	// initializations at once can't leave the flag of the other's seed.
+	initMtx sync.Mutex
 
 	loginMtx      sync.Mutex
 	loggedIn      bool
@@ -1158,7 +1162,7 @@ func (c *Core) FiatRates() map[uint32]float64 {
 // User is a thread-safe getter for the User.
 func (c *Core) User() *User {
 	fiatRates := c.fiatConversions()
-	return &User{
+	u := &User{
 		Assets:             c.assetMap(),
 		Initialized:        c.IsInitialized(),
 		SeedGenerationTime: c.seedGenerationTime,
@@ -1167,6 +1171,14 @@ func (c *Core) User() *User {
 		Net:                c.net,
 		Actions:            c.requestedActionsList(),
 	}
+	if pf, err := c.RheaPortfolio(); err != nil {
+		c.log.Errorf("Error reading the lending summary: %v", err)
+	} else if pf.Lending != nil || pf.LendingError != "" {
+		// A lending read error is served too, so it isn't mistaken for a
+		// wallet that never used lending.
+		u.Lending = pf
+	}
+	return u
 }
 
 func (c *Core) requestedActionsList() []*asset.ActionRequiredNote {
@@ -2596,6 +2608,8 @@ func (c *Core) IsInitialized() bool {
 // InitializeClient sets the initial app-wide password and app seed for the
 // client. The seed argument should be left nil unless restoring from seed.
 func (c *Core) InitializeClient(pw []byte, restorationSeed *string) (string, error) {
+	c.initMtx.Lock()
+	defer c.initMtx.Unlock()
 	if c.IsInitialized() {
 		return "", fmt.Errorf("already initialized, login instead")
 	}
@@ -2603,6 +2617,19 @@ func (c *Core) InitializeClient(pw []byte, restorationSeed *string) (string, err
 	_, creds, mnemonicSeed, err := c.generateCredentials(pw, restorationSeed)
 	if err != nil {
 		return "", err
+	}
+
+	// The lending lookup flag is written before the credentials: set for a
+	// restore, which then looks for a lending account, and cleared for a
+	// new seed. A crash between the two writes leaves the wallet
+	// uninitialized, and the next attempt writes the flag again. Failing
+	// to write it stops the initialization.
+	var lookup *db.RheaLookup
+	if restorationSeed != nil {
+		lookup = &db.RheaLookup{Pending: true, Status: db.RheaLookupPending}
+	}
+	if err := c.db.SetRheaLookup(lookup); err != nil {
+		return "", fmt.Errorf("error storing the lending lookup flag: %w", err)
 	}
 
 	err = c.db.SetPrimaryCredentials(creds)

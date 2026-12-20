@@ -8,6 +8,11 @@ describe('layers', () => {
     expect(isFlow({ kind: 'goldSell' })).toBe(true)
   })
 
+  it('opens the cash screen with the tab bar and a trade for dollars over the whole frame', () => {
+    expect(isFlow({ kind: 'cash' })).toBe(false)
+    expect(isFlow({ kind: 'swap', ticker: 'USDC', tickerSide: 'buy' })).toBe(true)
+  })
+
   it('keeps the other layers as they were', () => {
     expect(isFlow({ kind: 'asset', ticker: 'BTC' })).toBe(false)
     expect(isFlow({ kind: 'network', assetID: 0 })).toBe(false)

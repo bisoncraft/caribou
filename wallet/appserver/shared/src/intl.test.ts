@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { loadLocale, pluralCategory, tplural } from './intl'
+import { loadLocale, pluralCategory, tparts, tplural } from './intl'
 import { goldEnglishStrings } from './testUtils'
 
 const strings: Record<string, string> = {
-  apple_one: '{{ n }} apple',
-  apple_other: '{{ n }} apples',
-  pear_other: '{{ n }} pears'
+  'apple_one': '{{ n }} apple',
+  'apple_other': '{{ n }} apples',
+  'pear_other': '{{ n }} pears',
+  'Read the <terms>terms</terms> first': 'Lisez d\'abord les <terms>conditions</terms>'
 }
 
 vi.mock('./http', () => ({
@@ -44,6 +45,25 @@ describe('tplural', () => {
     expect(pluralCategory(0)).toBe('zero')
     expect(pluralCategory(2)).toBe('two')
     expect(tplural('apple', 2, { n: '2' })).toBe('2 apples')
+  })
+})
+
+describe('tparts', () => {
+  // A sentence keeps its links inline, so it is translated whole.
+  it('splits a sentence into its text and its marked links', () => {
+    expect(tparts('I have read <terms>the terms</terms> and <privacy>the policy</privacy>, and agree')).toEqual([
+      { text: 'I have read ' }, { text: 'the terms', tag: 'terms' }, { text: ' and ' }, { text: 'the policy', tag: 'privacy' }, { text: ', and agree' }
+    ])
+  })
+
+  it('reads the translation, links and all', async () => {
+    await loadLocale('fr-FR', 'tparts-test', true)
+    expect(tparts('Read the <terms>terms</terms> first')).toEqual([{ text: "Lisez d'abord les " }, { text: 'conditions', tag: 'terms' }])
+  })
+
+  it('leaves a sentence without marks whole, and an unclosed mark as text', () => {
+    expect(tparts('No links here')).toEqual([{ text: 'No links here' }])
+    expect(tparts('Half <terms>open')).toEqual([{ text: 'Half <terms>open' }])
   })
 })
 

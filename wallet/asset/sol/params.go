@@ -84,7 +84,7 @@ var (
 	// Solana Explorer, Solscan, Phantom, and OpenSea (2026-07-13). No
 	// devnet mint is known, so USDT is mainnet-only for now.
 	TokenUSDT = &Token{
-		Name:       "Tether",
+		Name:       "USDT",
 		AssetClass: util.AssetClassCash,
 		Decimals:   6,
 		UnitInfo: util.UnitInfo{

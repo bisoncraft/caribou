@@ -124,7 +124,10 @@ func parseAmountArg(s string) (*big.Int, bool) {
 
 // submit accepts a relayer request for mca and schedules its exec. It
 // returns the batch ID, or an error the relayer refuses the request with.
-func (w *rheaWorld) submit(mca, wallet, request string) (string, error) {
+// described is whether the request came with display data, as RHEA's site
+// sends it: the relayer history lists only those, unless
+// RheaFaults.ListAllRequests is set when the request is submitted.
+func (w *rheaWorld) submit(mca, wallet, request string, described bool) (string, error) {
 	var req mSignedRequest
 	if err := json.Unmarshal([]byte(request), &req); err != nil {
 		return "", fmt.Errorf("bad request: %v", err)
@@ -136,6 +139,7 @@ func (w *rheaWorld) submit(mca, wallet, request string) (string, error) {
 	}
 	batch := &rheaBatch{id: newBatchID(), mca: mca, wallet: wallet, request: request, hash: randomHash()}
 	w.batches[batch.id] = batch
+	listed := described || w.faults.ListAllRequests
 
 	argsJSON, _ := json.Marshal(map[string]any{
 		"signer_wallet": req.SignerWallet,
@@ -158,7 +162,7 @@ func (w *rheaWorld) submit(mca, wallet, request string) (string, error) {
 		batch.status, batch.txHash = 2, tx.hash
 		w.histID++
 		w.history[mca] = append([]*rheaHistory{{
-			id: w.histID, mca: mca, wallet: wallet, txHash: tx.hash, batchID: batch.id, status: "pending",
+			id: w.histID, mca: mca, wallet: wallet, txHash: tx.hash, batchID: batch.id, status: "pending", listed: listed,
 			created: time.Now().UTC().Format("2006-01-02 15:04:05"),
 		}}, w.history[mca]...)
 	}

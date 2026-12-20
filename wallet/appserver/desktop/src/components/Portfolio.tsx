@@ -36,7 +36,8 @@ export default function Portfolio () {
   const sortedWalletAssets: TickerAsset[] = []
   const inactiveAssets: TickerAsset[] = []
   for (const ta of tickerList) {
-    if (ta.hasWallets) sortedWalletAssets.push(ta)
+    // A group with money lent but no wallet still has a row.
+    if (ta.hasWallets || ta.hasLending) sortedWalletAssets.push(ta)
     else inactiveAssets.push(ta)
   }
   sortedWalletAssets.sort(compareByFiatValue)
@@ -64,8 +65,8 @@ export default function Portfolio () {
               <tbody>
                 {sortedWalletAssets.map(ta => {
                   const rate = ta.xcRate ?? 0
-                  const usdVal = ta.total * rate
-                  const pct = totals.total > 0 ? (usdVal / totals.total) * 100 : null
+                  const shown = ta.shownTotal
+                  const pct = shown === null || !ta.totalComplete ? null : app.portfolioShare(shown * rate, totals)
                   return (
                     <AssetRow
                       key={ta.ticker}

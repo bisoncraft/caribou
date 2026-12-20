@@ -4,6 +4,8 @@ import { WalletTransaction } from './registry'
 import { TickerAsset, isVariantActive, networkID } from './assets'
 import { TxType, TxRowItem, variantForTx } from './tx'
 import { IntentsSwap, StateExpired, StateDepositFailed, swapIsActive, relateTxToSwaps } from './intents'
+import { LendingOp } from './lending'
+import { claimingOp, listedOps, opClaimsSwap, opMatchesQuery, opOutcome, opTime, opTouches } from './lendingFeed'
 
 // The Activity feed merges each active ticker's transaction history (served
 // per ticker, time-ordered, by /api/txhistoryticker) with the persisted
@@ -40,13 +42,14 @@ export function swapTime (s: IntentsSwap): number {
   return Math.floor(new Date(s.createdAt).getTime() / 1000)
 }
 
-// FeedEntry is one row of the merged feed: an on-chain transaction or a
-// completed cross-chain swap record. time carries the entry's ordering and
-// bucketing timestamp in seconds.
+// FeedEntry is one row of the merged feed: an on-chain transaction, a
+// completed cross-chain swap record, or a lending operation. time carries the
+// entry's ordering and bucketing timestamp in seconds.
 export interface FeedEntry {
   time: number
   tx?: TxRowItem
   swap?: IntentsSwap
+  op?: LendingOp
 }
 
 // swapMatchesQuery reports whether a transaction-ID search hits any of the
@@ -186,30 +189,44 @@ function watermark (sources: Map<string, TxSource>): number {
   return wm
 }
 
-// mergeFeed merges the per-ticker streams and the terminal swap records,
-// sorts newest first, and applies the watermark, filter, and txid query.
-// Active swaps are excluded; views pin them above the feed.
-export function mergeFeed (sources: Map<string, TxSource>, swaps: IntentsSwap[], filter: ActivityFilter, query: string): FeedEntry[] {
+// mergeFeed merges the per-ticker streams, the terminal swap records and the
+// lending operations, sorts newest first, and applies the watermark, filter,
+// and txid query. Active swaps and operations under way are excluded; views
+// pin them above the feed. A txid search, which hides the pinned list, finds
+// an operation under way here. A transaction or swap that is a leg of a
+// lending operation is left out: the operation stands for it. Operations are
+// listed under All.
+export function mergeFeed (sources: Map<string, TxSource>, swaps: IntentsSwap[], filter: ActivityFilter, query: string,
+  lendingOps: LendingOp[] = []): FeedEntry[] {
+  const ops = listedOps(lendingOps)
   const entries: FeedEntry[] = []
   for (const s of Array.from(sources.values())) {
     for (const tx of s.txs) {
       const variant = variantForTx(s.ta, tx)
       if (!variant) continue
+      if (claimingOp(ops, tx, variant.assetID)) continue
       entries.push({ time: effectiveTime(tx), tx: { tx, ta: s.ta, variant, swapRelation: relateTxToSwaps(swaps, tx) } })
     }
   }
   for (const s of swaps) {
-    if (!swapIsActive(s)) entries.push({ time: swapTime(s), swap: s })
+    if (!swapIsActive(s) && !opClaimsSwap(ops, s)) entries.push({ time: swapTime(s), swap: s })
+  }
+  const searching = query.trim() !== ''
+  for (const op of ops) {
+    if (searching || opOutcome(op) !== 'active') entries.push({ time: opTime(op), op })
   }
   entries.sort((a, b) => b.time - a.time)
   const q = query.trim().toLowerCase()
   // A transaction-ID search overrides the type filter and the watermark: the
   // searcher wants that transaction, whatever its type or position.
   if (q !== '') {
-    return entries.filter(e => e.tx ? e.tx.tx.id.toLowerCase().includes(q) : swapMatchesQuery(e.swap as IntentsSwap, q))
+    return entries.filter(e => e.tx
+      ? e.tx.tx.id.toLowerCase().includes(q)
+      : e.op ? opMatchesQuery(e.op, q) : swapMatchesQuery(e.swap as IntentsSwap, q))
   }
   const wm = watermark(sources)
   return entries.filter(e => {
+    if (e.op) return opTime(e.op) >= wm && filter === 'all'
     if (e.swap) {
       if (swapTime(e.swap) < wm) return false
       return filter === 'all' || filter === 'swapped'
@@ -218,6 +235,19 @@ export function mergeFeed (sources: Map<string, TxSource>, swaps: IntentsSwap[],
     if (tx.timestamp !== 0 && tx.timestamp < wm) return false
     return filter === 'all' || filterTypes[filter].has(tx.type)
   })
+}
+
+// pinnedSwaps lists the swaps under way that a view pins above its feed:
+// those that aren't the leg of a listed lending operation, which stands for
+// it.
+export function pinnedSwaps (swaps: IntentsSwap[], lendingOps: LendingOp[] | null | undefined): IntentsSwap[] {
+  return swaps.filter(s => swapIsActive(s) && !opClaimsSwap(lendingOps, s))
+}
+
+// pinnedOps lists the listed lending operations under way, which views pin
+// with the swaps.
+export function pinnedOps (lendingOps: LendingOp[] | null | undefined): LendingOp[] {
+  return listedOps(lendingOps).filter(o => opOutcome(o) === 'active')
 }
 
 // mergeSwaps folds a fetched swap list into the current one. The initial
@@ -244,11 +274,15 @@ export function upsertSwap (prev: IntentsSwap[], s: IntentsSwap): IntentsSwap[] 
 // expired quote, a failed deposit) are left out. Each source's batch must
 // hold at least n entries for the result to be complete; the watermark of
 // mergeFeed drops anything below the deepest complete point.
-export function classFeed (sources: Map<string, TxSource>, swaps: IntentsSwap[], selected: (assetID: number) => boolean, n: number): FeedEntry[] {
+export function classFeed (sources: Map<string, TxSource>, swaps: IntentsSwap[], selected: (assetID: number) => boolean, n: number,
+  lendingOps: LendingOp[] = []): FeedEntry[] {
   const touches = (s: IntentsSwap) => selected(s.originAssetID) || selected(s.destAssetID)
-  const active: FeedEntry[] = swaps.filter(s => swapIsActive(s) && touches(s)).map(s => ({ time: swapTime(s), swap: s }))
+  const active: FeedEntry[] = pinnedSwaps(swaps, lendingOps).filter(touches).map(s => ({ time: swapTime(s), swap: s }))
+  // Lending operations still under way are pinned with the swaps.
+  for (const op of pinnedOps(lendingOps)) if (opTouches(op, selected)) active.push({ time: opTime(op), op })
   active.sort((a, b) => b.time - a.time)
-  const done = mergeFeed(sources, swaps, 'all', '').filter(e => {
+  const done = mergeFeed(sources, swaps, 'all', '', lendingOps).filter(e => {
+    if (e.op) return opOutcome(e.op) !== 'active' && opTouches(e.op, selected)
     if (e.swap) return touches(e.swap) && e.swap.state !== StateExpired && e.swap.state !== StateDepositFailed
     return !e.tx?.swapRelation
   })
@@ -265,9 +299,9 @@ const MAX_CLASS_FEED_BATCHES = 10
 // fold into their swaps, so one batch per ticker can leave fewer than n.
 // isCurrent is checked before each batch is applied, as in loadMoreSources.
 export async function loadClassFeed (filter: (ta: TickerAsset) => boolean, selected: (assetID: number) => boolean,
-  swaps: IntentsSwap[], n: number, batch: number, isCurrent: () => boolean): Promise<Map<string, TxSource>> {
+  swaps: IntentsSwap[], n: number, batch: number, isCurrent: () => boolean, ops: LendingOp[] = []): Promise<Map<string, TxSource>> {
   const sources = await fetchSources(batch, filter)
-  for (let i = 0; i < MAX_CLASS_FEED_BATCHES && isCurrent() && anyMore(sources) && classFeed(sources, swaps, selected, n).length < n; i++) {
+  for (let i = 0; i < MAX_CLASS_FEED_BATCHES && isCurrent() && anyMore(sources) && classFeed(sources, swaps, selected, n, ops).length < n; i++) {
     await loadMoreSources(sources, batch, isCurrent)
   }
   return sources

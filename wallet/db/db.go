@@ -101,6 +101,11 @@ type kvDB struct {
 	rheaStampIdx  kvstore.StoreIndex
 	rheaActiveIdx kvstore.StoreIndex
 	rheaAccounts  kvstore.StoreTable
+	rheaReadings  kvstore.StoreTable
+	rheaPoolDays  kvstore.StoreTable
+	// rheaMtx serializes the lending revision counter's read-modify-write
+	// with the store it follows (see bumpRheaRevision).
+	rheaMtx sync.Mutex
 }
 
 var _ DB = (*kvDB)(nil)
@@ -164,6 +169,12 @@ func newDB(store kvstore.Store, log util.Logger) (*kvDB, error) {
 		return nil, err
 	}
 	if d.rheaAccounts, err = store.Table(rheaAccountsTable); err != nil {
+		return nil, err
+	}
+	if d.rheaReadings, err = store.Table(rheaReadingsTable); err != nil {
+		return nil, err
+	}
+	if d.rheaPoolDays, err = store.Table(rheaPoolDaysTable); err != nil {
 		return nil, err
 	}
 	return d, nil

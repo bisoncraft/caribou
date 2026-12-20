@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, ChangeEvent } from 'react'
-import t from './intl'
+import t, { tvar } from './intl'
 import app from './application'
 import Doc from './doc'
 import State from './state'
 import { getJSON, postJSON } from './http'
 import { useForceUpdate } from './hooks'
 import { IntentsAsset, IntentsPreview, IntentsSwap, conventionalToAtoms, assetTicker } from './intents'
-import { availableAtoms, balanceUSD, cannotPayFee, feeAssetID, plainAtoms, plainUSD, unitInfoFor, usdRate, usdValue } from './swap'
+import { MIN_TRADE_USD, appBalanceUSD, availableAtoms, balanceUSD, cannotPayFee, feeAssetID, plainAtoms, plainUSD, unitInfoFor, usdRate, usdValue } from './swap'
 import { normalizedTicker } from './assets'
 
 // localStorage keys for sticky swap-form preferences.
@@ -40,6 +40,13 @@ export interface UseSwapFormOptions {
   // it holds a balance, else the buy side. Without it the last-used pair is
   // restored.
   ticker?: string
+  // tickerSide puts the focused asset on the buy side whatever its balance,
+  // as a trade for dollars asks for the dollar coin. The buy side must then
+  // be a ready wallet of the focused group, and the sell side is chosen only
+  // from ready wallets that can pay their network fee, are neither gold nor
+  // of the focus's own class, and hold at least MIN_TRADE_USD. A side that
+  // cannot be filled stays empty and focusNote says why.
+  tickerSide?: 'buy'
   // onExecuted receives the new swap record after a successful execute.
   onExecuted: (swap: IntentsSwap) => void
   // pin optionally fixes an asset to one side of the pair, as the gold
@@ -61,7 +68,7 @@ export interface UseSwapFormOptions {
 // side, in asset units or USD), slippage, sequenced preview quoting with
 // debounce and periodic refresh, the deposit network-fee projection, and
 // execution. The shells own layout and view routing.
-export function useSwapForm ({ liveView, ticker, onExecuted, pin, targetMinAtomsOut }: UseSwapFormOptions) {
+export function useSwapForm ({ liveView, ticker, tickerSide, onExecuted, pin, targetMinAtomsOut }: UseSwapFormOptions) {
   const redraw = useForceUpdate()
 
   const [assets, setAssets] = useState<IntentsAsset[] | null>(null)
@@ -76,6 +83,9 @@ export function useSwapForm ({ liveView, ticker, onExecuted, pin, targetMinAtoms
   const [editSide, setEditSide] = useState<SwapSide>('sell')
   const [editUnit, setEditUnit] = useState<SwapUnit>('asset')
   const [slippageBps, setSlippageBps] = useState<number>(State.fetchLocal(slippageLK) || 100)
+  // focusNote says why a side asked for by tickerSide could not be filled,
+  // or is ''. A pick by the user clears it.
+  const [focusNote, setFocusNote] = useState('')
 
   // Preview state. previewSeq orders requests: a response is applied only if
   // no newer request has been issued since, so a slow stale quote can never
@@ -258,6 +268,49 @@ export function useSwapForm ({ liveView, ticker, onExecuted, pin, targetMinAtoms
         return (sa ? normalizedTicker(sa) : assetTicker(a)).toUpperCase()
       }
       const focus = want ? byValue.find(a => groupOf(a) === want) : undefined
+      if (want && tickerSide === 'buy') {
+        // An explicit buy side delivers only to a ready wallet of the
+        // focused group. Without one, the pair is left empty, rather than
+        // falling back to the restored or default pair, which would deliver
+        // something else; the empty pair is not stored, so the last-used
+        // pair survives.
+        if (!focus) {
+          const members = list.filter(a => groupOf(a) === want)
+          setFocusNote(members.length === 0
+            ? tvar('Trades for {{ ticker }} are not available right now.', { ticker: want })
+            : members.some(a => app.wallet(a.assetID))
+              ? tvar('Your {{ ticker }} wallet is not connected. Reconnect it to trade for {{ ticker }}.', { ticker: want })
+              : tvar('{{ ticker }} needs to be added to this wallet before a trade can deliver it.', { ticker: want }))
+          return
+        }
+        // The paying side comes from ready wallets only, and only from ones
+        // that can pay their own network fee, are not gold, are not of the
+        // focus's class and hold at least MIN_TRADE_USD. Payers priced by the
+        // app come first, as the Cash view names only those, and one priced
+        // only by the catalog is taken when there are none. The restored sell
+        // side stays when it is among those preferred. With none, it stays
+        // empty.
+        const focusID = focus.assetID
+        const focusClass = app.user?.assets[focusID]?.assetClass
+        const hasAppRate = (a: IntentsAsset) => (app.idRate(a.assetID) ?? 0) > 0
+        const eligible = (a: IntentsAsset | undefined): a is IntentsAsset => {
+          if (!a || !a.walletReady || a.assetID === focusID || availableAtoms(a.assetID) <= 0) return false
+          const cls = app.user?.assets[a.assetID]?.assetClass
+          if (cls === 'Gold' || cls === focusClass) return false
+          if (feeAssetID(a.assetID) === focusID || cannotPayFee(a.assetID, null)) return false
+          // An app rate values the balance as the Cash view does; the
+          // catalog's price values one the app has no rate for.
+          return (hasAppRate(a) ? appBalanceUSD(a.assetID) : balanceUSD(a)) >= MIN_TRADE_USD
+        }
+        const pool = byValue.filter(a => eligible(a))
+        const appPriced = pool.filter(hasAppRate)
+        const preferred = appPriced.length > 0 ? appPriced : pool
+        const payer = preferred.find(a => a.assetID === sell) ?? preferred[0]
+        if (!payer) setFocusNote(tvar('None of your coins can be traded for {{ ticker }} right now.', { ticker: want }))
+        setSellID(payer?.assetID ?? null)
+        setBuyID(focusID)
+        return
+      }
       if (focus) {
         if (availableAtoms(focus.assetID) > 0) {
           if (buy === focus.assetID) buy = sell
@@ -407,6 +460,7 @@ export function useSwapForm ({ liveView, ticker, onExecuted, pin, targetMinAtoms
   // takes no other asset and is never displaced.
   const pick = (side: SwapSide, a: IntentsAsset) => {
     if (pin && (side === pin.side || a.assetID === pin.assetID)) return
+    setFocusNote('')
     if (side === 'sell') {
       if (a.assetID === buyID) setBuyID(sellID)
       setSellID(a.assetID)
@@ -566,7 +620,7 @@ export function useSwapForm ({ liveView, ticker, onExecuted, pin, targetMinAtoms
 
   return {
     // catalog and pair
-    assets, assetsErr, assetMap, sellID, buyID, sellAsset, buyAsset, sellAvail, buyAvail,
+    assets, assetsErr, focusNote, assetMap, sellID, buyID, sellAsset, buyAsset, sellAvail, buyAvail,
     // entry
     amount, editSide, editUnit, exactOutput, editAsset, editAtoms, slippageBps, setSlippageBps,
     // quote

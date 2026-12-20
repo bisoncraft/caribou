@@ -20,6 +20,41 @@ Seed-only recovery for lending is not claimed until the mandatory steps
 pass and the recovery limitation in the design doc (execution outside the
 relayer) is resolved.
 
+## Account code 0.1.7
+
+The procedure runs on the MCA code the account manager gives a new
+account, which on 2026-12-16 was version 0.1.7
+(`9ccDF9P8DoSbvHHLcKH3ja6j62yQboyoFH1cVfSA8j8C`). The fixtures, the
+captured execs and the earlier notes in this document come from 0.1.6
+(`FDX6nYTmwVVwkjSXwFZ8xRjkPsyU1BEt1QqB9TbXwD11`). The design doc's Account
+code section compares the two. Without a funded run it shows:
+
+| Read without funds | Source | Result |
+| --- | --- | --- |
+| Exported methods | Both wasm files | Unchanged |
+| The five refusal names checked in this comparison (`InvalidNonce`, `DeadlineExpired`, `InvalidEvmSignature`, `InvalidCaller`, `WalletDoesNotExist`) | Both wasm files | Present in both; 0.1.7 adds others, such as zlib decoding errors |
+| `mca` `public_authorization_accepted` event | 0.1.7 wasm | Present |
+| `ft_on_transfer` message decoding | 0.1.7 wasm | Contains zlib and base64 decoding beside JSON; plain JSON acceptance is expected, not observed |
+| One third party's 0.1.7 withdrawal exec, through `wallet/rhea` | Observed | Tree complete; transfers, Burrow events and the exec call decoded; the canonical business recovered its signer |
+| Transfer resolution in that exec | Observed | None present: three plain `ft_transfer` actions, so `ResolvedTransfers` returned an empty list; no 0.1.7 resolution was captured |
+| Events that exec shares with the 0.1.6 captures (`ft_transfer`, `withdraw_started`, `withdraw_succeeded`, `fee_detail`) | Observed | Same keys; `decrease_collateral` has no earlier capture to compare |
+| The authorization event in that exec | Observed | One in the MCA's receipt, `auth_source` `exec_wallet_signature`; the decoders skip it |
+
+What only this procedure confirms on 0.1.7:
+
+| Behavior | Step |
+| --- | --- |
+| Creation through the account manager gives the new MCA the latest code | 1 |
+| A plain JSON supply message is still accepted by `ft_on_transfer`, for creation and for an existing MCA | 1, 2 |
+| Caribou's withdrawal business (`simple_withdraw` of the fee, `execute` with `Withdraw`, the transfer to the deposit address) runs and attributes | 3, 10 |
+| The relayer accepts the computed fee (U1) | 3 |
+| `InvalidNonce` on an identical resubmission and `DeadlineExpired` past the deadline (U5) | 4, 5 |
+| Restore, admission and the nonce walk over 0.1.7 execs | 7 |
+| `GasPayment` sweeps into supply and to a wallet | 8, 9 |
+
+The NEAR-origin refund (step 6) is a 1Click payout to the MCA and does
+not run MCA code beyond receiving the transfer.
+
 ## Preparation
 
 - A mainnet build of the branch under test, started with a data directory
@@ -104,11 +139,21 @@ an amount equal to `get_create_mca_fee` plus the MCA's initial NEAR
 balance at the token's near value (0.6 USDC at the 2026-11-17 config),
 the two components `fixed` and `accountFunding`, and a USD value at the
 wallet's displayed USDC rate. Expect a `creationMinimum` of about 5 USDC
-(5.00 USD), and a preview of about 4 USD to be refused with that minimum
-named. Record whether the fee amount matches what the account manager's
-fee events report for the creation.
-Execute. Expect the operation to reach `SUPPLIED`, the account to report
-the new MCA, and the supply in the positions. Record the MCA as `$MCA`.
+(5.00 USD). Preview about 4 USD as well: expect it to succeed with
+`belowCreationMinimum: true`, the `creationMinimum` and a `previewID`,
+which is not a swap-minimum error (that is a failed preview with code 41
+naming the swap service's minimum in the source coin). Do not execute it:
+execute plans again and is refused with code 41 if the fresh plan still
+falls short. Record whether the fee amount matches what the account
+manager's fee events report for the creation. Execute the preview of
+about 10 USD, by its own `previewID`. Expect the operation to reach
+`SUPPLIED`, the account to report the new MCA, and the supply in the
+positions. Record the MCA as `$MCA`.
+Expect the account view's `codeHash` and `latestCodeHash` both to equal
+`9ccDF9P8DoSbvHHLcKH3ja6j62yQboyoFH1cVfSA8j8C`, and record both. If
+either differs, stop: later steps do not count as 0.1.7, and the
+comparison in the design doc is repeated for the new code before the
+procedure goes on.
 Expect the operation's leg to carry `intentHashes` alongside
 `nearTxHashes`, `creditedTx` equal to the delivery transaction, and
 `creditedIntent` equal to the `intent_hash` of its `ft_withdraw` event,
@@ -130,6 +175,9 @@ the computed fee is the U1 observation. On the explorer the exec shows
 `simple_withdraw` of the fee, `execute` with `Withdraw`, and the transfer
 to the deposit address, with 0.00125 NEAR attached to `exec` (one storage
 deposit). Before executing, record the account view's `unlockedNEAR`.
+The MCA's `exec` receipt logs one `mca` `public_authorization_accepted`
+event with `auth_source` `exec_wallet_signature` and the business's nonce;
+record it, and save the transaction for a 0.1.7 fixture.
 
 ### 4. Identical resubmission (U5, nonce)
 
@@ -293,6 +341,7 @@ question.
 
 ## Results
 
-Record, per step: pass or fail, operation IDs, transaction hashes, and
-deviations. Failures and every new receipt shape go to the branch as
-fixtures under `wallet/rhea/testdata` with a test that reproduces them.
+Record, per step: pass or fail, operation IDs, transaction hashes, the
+MCA code hash the step ran under, and deviations. Failures and every new
+receipt shape go to the branch as fixtures under `wallet/rhea/testdata`
+with a test that reproduces them.

@@ -297,7 +297,7 @@ func TestRheaWithdrawSubmitClaim(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := r.rig.core.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
+		_, err := testWithdrawExecute(r.rig.core, tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
 		done <- err
 	}()
 	<-entered
@@ -329,7 +329,7 @@ func TestRheaNonceReuse(t *testing.T) {
 	if err := r.rig.db.StoreRheaOp(used); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.rig.core.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750"); err == nil ||
+	if _, err := testWithdrawExecute(r.rig.core, tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750"); err == nil ||
 		!strings.Contains(err.Error(), "already used nonce 90") {
 		t.Fatalf("nonce reuse: %v", err)
 	}
@@ -337,7 +337,7 @@ func TestRheaNonceReuse(t *testing.T) {
 	if err := r.rig.db.StoreRheaOp(used); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.rig.core.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750"); err != nil {
+	if _, err := testWithdrawExecute(r.rig.core, tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750"); err != nil {
 		t.Fatalf("nonce of a NOT_EXECUTED operation: %v", err)
 	}
 }
@@ -690,6 +690,54 @@ func TestRheaForeignExecs(t *testing.T) {
 	if acct := walk(false); len(acct.ForeignExecs) != 0 {
 		t.Fatalf("local exec recorded as foreign: %+v", acct.ForeignExecs)
 	}
+
+	// A foreign exec that can't be saved leaves the checkpoint where it
+	// was, and the next walk records it.
+	for _, fail := range []string{"operations read", "account store"} {
+		r, op := submittedWithdraw(t)
+		moved := r.op(t, op.ID)
+		moved.MCA = "rhea000001.multica.near"
+		if err := r.rig.db.StoreRheaOp(moved); err != nil {
+			t.Fatal(err)
+		}
+		r.chain.execTx("below", rheaTestMCA, 89, true, true)
+		r.chain.execTree("ourtx", execArgs(t, op.Relayer.SignedRequest), true, fullSteps)
+		h := r.eng.history.(*fakeRheaHistory)
+		h.add(rhea.HistoryTypeRelayer, "below")
+		h.add(rhea.HistoryTypeRelayer, "ourtx")
+		load := func() *db.RheaAccount {
+			t.Helper()
+			acct, err := r.rig.db.RheaAccount(rhea.Mainnet.AccountManager, 1, string(r.id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return acct
+		}
+		acct := load()
+		acct.VerifiedBelow = 90
+		if err := r.rig.db.StoreRheaAccount(acct); err != nil {
+			t.Fatal(err)
+		}
+		r.rig.db.rheaMtx.Lock()
+		if fail == "operations read" {
+			r.rig.db.rheaOpsFails = 1
+		} else {
+			r.rig.db.rheaAccountStoreFails = 1
+		}
+		r.rig.db.rheaMtx.Unlock()
+		if err := r.eng.walkNonces(tCtx, load(), 91); err == nil {
+			t.Fatalf("%s failed: walk succeeded", fail)
+		}
+		if acct := load(); acct.VerifiedBelow != 90 || len(acct.ForeignExecs) != 0 {
+			t.Fatalf("%s failed: checkpoint %d, foreign %+v", fail, acct.VerifiedBelow, acct.ForeignExecs)
+		}
+		if err := r.eng.walkNonces(tCtx, load(), 91); err != nil {
+			t.Fatalf("%s failed, second walk: %v", fail, err)
+		}
+		if acct := load(); acct.VerifiedBelow != 91 || len(acct.ForeignExecs) != 1 || acct.ForeignExecs[0].Nonce != 90 {
+			t.Fatalf("%s failed, second walk: checkpoint %d, foreign %+v", fail, acct.VerifiedBelow, acct.ForeignExecs)
+		}
+	}
 }
 
 // TestRheaCreationProofEmptyList voids a no-account proof when 1Click
@@ -870,7 +918,7 @@ func TestRheaErrorBackoff(t *testing.T) {
 
 	// A sweep's exec cannot be read on reattribution.
 	r = newSweepRig(t)
-	sop, err := r.rig.core.RheaSweepExecute(tPW, usdcTokenForTest, sweepDest(), "", 4950000, sweepOutFee)
+	sop, err := testSweepExecute(r.rig.core, tPW, usdcTokenForTest, sweepDest(), "", 4950000, sweepOutFee)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1792,7 +1840,7 @@ func TestRheaKeysAfterStateChange(t *testing.T) {
 	}
 	done := make(chan error)
 	go func() {
-		_, err := r.rig.core.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
+		_, err := testWithdrawExecute(r.rig.core, tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
 		done <- err
 	}()
 	id := <-entered

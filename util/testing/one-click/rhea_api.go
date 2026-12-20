@@ -29,6 +29,35 @@ func (r *RheaWorld) Fund(token, account string, amt *big.Int) error {
 	return r.w.Fund(token, account, amt)
 }
 
+// Accrue adds interest (internal units) to a market's supplied balance, so
+// every supplied share is worth more.
+func (r *RheaWorld) Accrue(token string, internal *big.Int) error {
+	return r.w.Accrue(token, internal)
+}
+
+// SupplyFor supplies internal units of token to account's Burrow position
+// from outside the account's businesses, as a deposit made elsewhere
+// would. The position is registered with Burrow if it was not.
+func (r *RheaWorld) SupplyFor(account, token string, internal *big.Int) {
+	r.w.mtx.Lock()
+	defer r.w.mtx.Unlock()
+	r.w.st.burrowReg[account] = true
+	r.w.st.addSupplied(account, token, internal)
+}
+
+// SetCollateral sets an account's collateral of token (internal units);
+// zero removes it.
+func (r *RheaWorld) SetCollateral(account, token string, internal *big.Int) {
+	r.w.SetCollateral(account, token, internal)
+}
+
+// Shares returns an account's supplied shares of token.
+func (r *RheaWorld) Shares(account, token string) *big.Int {
+	r.w.mtx.Lock()
+	defer r.w.mtx.Unlock()
+	return r.w.st.sharesOf(account, token)
+}
+
 // SetFaults replaces the fault injections.
 func (r *RheaWorld) SetFaults(f RheaFaults) { r.w.SetFaults(f) }
 

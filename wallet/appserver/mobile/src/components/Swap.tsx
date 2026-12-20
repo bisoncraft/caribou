@@ -88,7 +88,7 @@ type SheetKind = 'pick' | 'slippage' | 'review'
 // live quote, with the asset picker, slippage presets, and the review in
 // bottom sheets. The shared useSwapForm hook owns quoting and execution; on
 // success the progress screen replaces this one.
-export default function Swap ({ ticker }: { ticker?: string }) {
+export default function Swap ({ ticker, tickerSide }: { ticker?: string, tickerSide?: 'buy' }) {
   const nav = useNav()
   const [sheet, setSheet] = useState<SheetKind | null>(null)
   const [pickSide, setPickSide] = useState<SwapSide>('sell')
@@ -99,7 +99,7 @@ export default function Swap ({ ticker }: { ticker?: string }) {
   const buyRef = useRef<HTMLInputElement>(null)
 
   const {
-    assets, assetsErr, sellID, buyID, sellAsset, buyAsset, sellAvail, buyAvail,
+    assets, assetsErr, focusNote, sellID, buyID, sellAsset, buyAsset, sellAvail, buyAvail,
     exactOutput, editAtoms, slippageBps, setSlippageBps,
     preview, previewErr, previewing, nextRefreshAt, depositFeeReady, depositFeeErr, depositFeeText, retryDepositFee,
     requirePW, pw, setPW, executing, execErr, setExecErr, canExecute,
@@ -110,6 +110,7 @@ export default function Swap ({ ticker }: { ticker?: string }) {
     // The picker suspends live quoting, as the desktop picker view does.
     liveView: sheet === 'pick' ? null : sheet === 'review' ? 'review' : 'form',
     ticker,
+    tickerSide,
     onExecuted: s => {
       seedSwapRecord(s)
       nav.replace({ kind: 'swapProgress', depositAddress: s.depositAddress })
@@ -461,6 +462,7 @@ export default function Swap ({ ticker }: { ticker?: string }) {
             </div>
           )}
           {previewErr && <div role='alert' className='warn swap-msg'>{previewErr}</div>}
+          {focusNote && <div role='alert' className='warn swap-msg'>{focusNote}</div>}
         </div>
       </div>
       <div className='foot'>

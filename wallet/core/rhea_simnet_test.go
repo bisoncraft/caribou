@@ -5,6 +5,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log"
 	"math/big"
@@ -37,6 +38,7 @@ type simnetRig struct {
 	world *oneclickmock.RheaWorld
 	tw    *TXCWallet
 	url   string
+	hs    *httptest.Server
 }
 
 func newSimnetRig(t *testing.T) *simnetRig {
@@ -56,8 +58,21 @@ func newSimnetRig(t *testing.T) *simnetRig {
 	srv.Run(ctx)
 	hs := httptest.NewServer(srv.Handler())
 	t.Cleanup(hs.Close)
+	return newSimnetWallet(t, btc, srv.Rhea(), hs)
+}
 
-	r := &simnetRig{rig: newTestRig(), btc: btc, world: srv.Rhea(), url: hs.URL}
+// device starts another wallet on the same seed against the rig's mock, as
+// a second installation would be: its own database, from empty.
+func (r *simnetRig) device(t *testing.T) *simnetRig {
+	t.Helper()
+	return newSimnetWallet(t, r.btc, r.world, r.hs)
+}
+
+// newSimnetWallet starts a wallet against a running mock.
+func newSimnetWallet(t *testing.T, btc *oneclickmock.MemDriver, world *oneclickmock.RheaWorld, hs *httptest.Server) *simnetRig {
+	t.Helper()
+	var err error
+	r := &simnetRig{rig: newTestRig(), btc: btc, world: world, url: hs.URL, hs: hs}
 	t.Cleanup(r.rig.shutdown)
 	c := r.rig.core
 	r.c = c
@@ -86,7 +101,9 @@ func newSimnetRig(t *testing.T) *simnetRig {
 
 	dep := *rhea.Simnet
 	dep.RelayerAPI = hs.URL + "/rhea/relayer"
-	c.cfg.RheaTest = &RheaTestConfig{Deployment: &dep, RPCEndpoints: []string{hs.URL + "/rhea/rpc"}}
+	dep.HistoryAPI = hs.URL + "/rhea/data"
+	rpc := []string{hs.URL + "/rhea/rpc"}
+	c.cfg.RheaTest = &RheaTestConfig{Deployment: &dep, RPCEndpoints: rpc, ArchivalEndpoints: rpc}
 	c.startRheaEngine(c.ctx)
 	if r.eng, err = c.rheaEngine(); err != nil {
 		t.Fatal(err)
@@ -161,8 +178,10 @@ func (r *simnetRig) fund(t *testing.T, mca string, amount int64) {
 
 // verifyNonces runs the refresh that walks the relayer history and
 // advances the nonce checkpoint, which admission pokes in the background.
+// The walk's back-off is cleared in place of waiting it out.
 func (r *simnetRig) verifyNonces(t *testing.T) {
 	t.Helper()
+	r.eng.clearWalkBackoff()
 	r.eng.refresh(tCtx)
 	r.eng.walkMtx.Lock()
 	defer r.eng.walkMtx.Unlock()
@@ -188,7 +207,7 @@ func TestRheaSimnetEndToEnd(t *testing.T) {
 	if !pv.Creating || pv.CreationFee == nil || pv.CreationFee.Amount != "600000" || !pv.CreationFee.OneTime {
 		t.Fatalf("supply preview %+v", pv)
 	}
-	op, err := c.RheaSupplyExecute(tPW, 0, simUSDC, 100_000, pv.MinDelivered, true, pv.CreationFee.Amount)
+	op, err := testSupplyExecute(c, tPW, 0, simUSDC, 100_000, pv.MinDelivered, true, pv.CreationFee.Amount)
 	if err != nil {
 		t.Fatalf("RheaSupplyExecute: %v", err)
 	}
@@ -203,19 +222,61 @@ func TestRheaSimnetEndToEnd(t *testing.T) {
 		t.Fatalf("op supplied %s, world %s", op.Supplied, supplied)
 	}
 
+	// The first settled reading starts the count at the deposit: no
+	// interest yet.
+	ms := r.marketSummary(t)
+	if ms.Lent.Amount != supplied.String() || ms.Lent.Status != RheaAmountCurrent || ms.InterestAllPeriods.Amount != "0" || ms.Started == nil {
+		t.Fatalf("summary after supply: lent %+v, interest %+v", ms.Lent, ms.InterestAllPeriods)
+	}
+
+	// Interest: the pool's balance grows by 1% with no new shares, so each
+	// share is worth 1% more.
+	pool := new(big.Int).Mul(big.NewInt(100_000), new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil))
+	if err := r.world.Accrue(simUSDC, pool); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	grown := r.world.Supplied(mca, simUSDC)
+	earned := new(big.Int).Sub(grown, supplied)
+	if earned.Sign() <= 0 || r.world.Shares(mca, simUSDC).Cmp(grown) == 0 {
+		t.Fatalf("no interest in the mock: %s -> %s", supplied, grown)
+	}
+	ms = r.marketSummary(t)
+	if ms.Lent.Amount != grown.String() || !rheaAmountNear(ms.InterestAllPeriods.Amount, earned) || !rheaAmountNear(ms.InterestInBalance.Amount, earned) {
+		t.Fatalf("summary after interest: lent %+v, interest %+v, in balance %+v, want %s", ms.Lent, ms.InterestAllPeriods, ms.InterestInBalance, earned)
+	}
+
 	// Withdraw everything to BTC once admission opens.
 	r.openAdmission(t)
 	wpv, err := c.RheaWithdrawPreview(tCtx, simUSDC, 0, "")
 	if err != nil {
 		t.Fatalf("RheaWithdrawPreview: %v", err)
 	}
-	wop, err := c.RheaWithdrawExecute(tPW, simUSDC, 0, wpv.Amount, wpv.MinAtomsOut, wpv.Fee)
+	wop, err := testWithdrawExecute(c, tPW, simUSDC, 0, wpv.Amount, wpv.MinAtomsOut, wpv.Fee)
 	if err != nil {
 		t.Fatalf("RheaWithdrawExecute: %v", err)
 	}
 	wop = r.await(t, wop.ID, db.RheaStateWithdrawn)
 	if r.world.Nonce(mca) != 1 || wop.Fees != wpv.Fee {
 		t.Fatalf("withdrawn: nonce %d, fees %s (%s)", r.world.Nonce(mca), wop.Fees, wop.Notes)
+	}
+	// The withdrawal took the interest first.
+	if sp := wop.Split; sp == nil || !sp.Recorded() || sp.Interest == "" || sp.Interest == "0" {
+		t.Fatalf("withdrawal split %+v", wop.Split)
+	}
+	res, err := c.RheaWithdrawResult(wop.ID)
+	if err != nil || !res.Known || res.Fee != wpv.Fee || res.Released == "" {
+		t.Fatalf("withdrawal result %+v, %v", res, err)
+	}
+	// The interest stays counted after the money leaves.
+	ms = r.marketSummary(t)
+	if !rheaAmountNear(ms.InterestAllPeriods.Amount, earned) || !rheaAmountNear(ms.InterestInBalance.Amount, big.NewInt(0)) {
+		t.Fatalf("summary after withdrawal: interest %+v, in balance %+v, want %s", ms.InterestAllPeriods, ms.InterestInBalance, earned)
+	}
+	left := r.world.Supplied(mca, simUSDC)
+	if res, err = c.RheaWithdrawResult(wop.ID); err != nil || res.Remaining != left.String() || ms.Lent.Amount != left.String() ||
+		res.RemainingAt == nil || !res.RemainingAt.Equal(*ms.Lent.Time) {
+		t.Fatalf("after withdrawal: result %+v (%v), lent %+v, world %s", res, err, ms.Lent, left)
 	}
 	if r.btc.Sent("bc1qrefund").Sign() == 0 {
 		t.Fatalf("no BTC paid out")
@@ -231,7 +292,7 @@ func TestRheaSimnetEndToEnd(t *testing.T) {
 	if spv.Recovered != "1000000" || spv.Attributed != "0" {
 		t.Fatalf("sweep preview %+v", spv)
 	}
-	sop, err := c.RheaSweepExecute(tPW, simUSDC, nil, "", 0, spv.Fee)
+	sop, err := testSweepExecute(c, tPW, simUSDC, nil, "", 0, spv.Fee)
 	if err != nil {
 		t.Fatalf("RheaSweepExecute: %v", err)
 	}
@@ -248,7 +309,7 @@ func TestRheaSimnetEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RheaSweepPreview out: %v", err)
 	}
-	oop, err := c.RheaSweepExecute(tPW, simUSDC, &dest, "", opv.MinAtomsOut, opv.Fee)
+	oop, err := testSweepExecute(c, tPW, simUSDC, &dest, "", opv.MinAtomsOut, opv.Fee)
 	if err != nil {
 		t.Fatalf("RheaSweepExecute out: %v", err)
 	}
@@ -256,6 +317,39 @@ func TestRheaSimnetEndToEnd(t *testing.T) {
 	if n := r.world.Nonce(mca); n != 3 {
 		t.Fatalf("nonce %d after three businesses", n)
 	}
+}
+
+// marketSummary refreshes the engine, which reads the account's positions,
+// and returns the USDC market's lending summary.
+func (r *simnetRig) marketSummary(t *testing.T) *RheaMarketSummary {
+	t.Helper()
+	r.eng.refresh(tCtx)
+	pf, err := r.c.RheaPortfolio()
+	if err != nil {
+		t.Fatalf("RheaPortfolio: %v", err)
+	}
+	if pf.Lending == nil {
+		t.Fatalf("no lending summary")
+	}
+	for _, ms := range pf.Lending.Markets {
+		if ms.TokenID == simUSDC {
+			return ms
+		}
+	}
+	t.Fatalf("no USDC market in %+v", pf.Lending)
+	return nil
+}
+
+// rheaAmountNear reports whether a summary amount is within one base unit
+// of want: the summary scales internal amounts down once, after summing,
+// and the mock scales each balance down on its own.
+func rheaAmountNear(amount string, want *big.Int) bool {
+	v, ok := new(big.Int).SetString(amount, 10)
+	if !ok {
+		return false
+	}
+	d := new(big.Int).Sub(v, want)
+	return d.CmpAbs(big.NewInt(1)) <= 0
 }
 
 // supplyCreating supplies 0.001 BTC to USDC, creating the account, and
@@ -266,7 +360,7 @@ func (r *simnetRig) supplyCreating(t *testing.T, state string) *RheaOp {
 	if err != nil {
 		t.Fatalf("RheaSupplyPreview: %v", err)
 	}
-	op, err := r.c.RheaSupplyExecute(tPW, 0, simUSDC, 100_000, pv.MinDelivered, true, pv.CreationFee.Amount)
+	op, err := testSupplyExecute(r.c, tPW, 0, simUSDC, 100_000, pv.MinDelivered, true, pv.CreationFee.Amount)
 	if err != nil {
 		t.Fatalf("RheaSupplyExecute: %v", err)
 	}
@@ -281,7 +375,7 @@ func (r *simnetRig) withdraw(t *testing.T, amount string) *RheaOp {
 	if err != nil {
 		t.Fatalf("RheaWithdrawPreview: %v", err)
 	}
-	op, err := r.c.RheaWithdrawExecute(tPW, simUSDC, 0, pv.Amount, pv.MinAtomsOut, pv.Fee)
+	op, err := testWithdrawExecute(r.c, tPW, simUSDC, 0, pv.Amount, pv.MinAtomsOut, pv.Fee)
 	if err != nil {
 		t.Fatalf("RheaWithdrawExecute: %v", err)
 	}
@@ -313,6 +407,7 @@ func (r *simnetRig) restart(t *testing.T, wipe bool) {
 		r.rig.db.rheaMtx.Lock()
 		r.rig.db.rheaOps = nil
 		r.rig.db.rheaAccounts = nil
+		r.rig.db.rheaReadings = nil
 		r.rig.db.rheaMtx.Unlock()
 	}
 	r.c.startRheaEngine(r.c.ctx)
@@ -339,6 +434,7 @@ func (r *simnetRig) account(t *testing.T) *db.RheaAccount {
 // walkError runs the nonce walk and returns its error text ("" on
 // success).
 func (r *simnetRig) walkError(mca string) string {
+	r.eng.clearWalkBackoff()
 	r.eng.refresh(tCtx)
 	r.eng.walkMtx.Lock()
 	defer r.eng.walkMtx.Unlock()
@@ -365,7 +461,12 @@ func TestRheaSimnetFaults(t *testing.T) {
 		r := newSimnetRig(t)
 		r.supplyCreating(t, db.RheaStateSupplied)
 		r.openAdmission(t)
-		r.world.SetFaults(oneclickmock.RheaFaults{LostResponses: 1})
+		// The withdrawal finds its exec through the relayer history, which
+		// lists Caribou's requests here only with ListAllRequests. On
+		// mainnet the history does not list them, so a withdrawal whose
+		// reply is lost and whose exec is missing from the batch result
+		// stays NONCE_CONSUMED_UNATTRIBUTED.
+		r.world.SetFaults(oneclickmock.RheaFaults{LostResponses: 1, ListAllRequests: true})
 		op := r.withdraw(t, "1000000")
 		if op.State != db.RheaStateSubmitUnknown {
 			t.Fatalf("lost reply: %s", op.State)
@@ -408,7 +509,7 @@ func TestRheaSimnetFaults(t *testing.T) {
 		if pv.Attributed != op.Stranded || pv.Recovered != "0" {
 			t.Fatalf("sweep preview %+v", pv)
 		}
-		sop, err := r.c.RheaSweepExecute(tPW, simUSDC, nil, "", 0, pv.Fee)
+		sop, err := testSweepExecute(r.c, tPW, simUSDC, nil, "", 0, pv.Fee)
 		if err != nil {
 			t.Fatalf("RheaSweepExecute: %v", err)
 		}
@@ -525,88 +626,235 @@ func TestRheaSimnetFaults(t *testing.T) {
 	})
 }
 
+// TestRheaSimnetLookup runs the restore lookup to each outcome: an account
+// found, none, more than one, and the lookup unavailable.
+func TestRheaSimnetLookup(t *testing.T) {
+	setPending := func(t *testing.T, r *simnetRig) {
+		t.Helper()
+		if err := r.rig.db.SetRheaLookup(&db.RheaLookup{Pending: true, Status: db.RheaLookupPending}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lookup := func(t *testing.T, r *simnetRig) *db.RheaLookup {
+		t.Helper()
+		l, err := r.rig.db.RheaLookup()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+
+	t.Run("found", func(t *testing.T) {
+		r := newSimnetRig(t)
+		mca := r.supplyCreating(t, db.RheaStateSupplied).MCA
+		// A restore into a clean database: only the flag engages lending.
+		r.restart(t, true)
+		ids := r.eng.identities()
+		if mustEngaged(t, r.eng, ids) {
+			t.Fatalf("engaged with no records and no lookup")
+		}
+		setPending(t, r)
+		if !mustEngaged(t, r.eng, ids) {
+			t.Fatalf("not engaged while the lookup is pending")
+		}
+		ms := r.marketSummary(t)
+		if l := lookup(t, r); l != nil {
+			t.Fatalf("flag after the account was found: %+v", l)
+		}
+		// The position was found with money in it: interest is counted
+		// from the reading that found it, not from the first deposit.
+		if ms.Lent.Amount != r.world.Supplied(mca, simUSDC).String() || ms.InterestSince == nil || ms.InterestAllPeriods.Amount != "0" {
+			t.Fatalf("found position: lent %+v, since %v, interest %+v", ms.Lent, ms.InterestSince, ms.InterestAllPeriods)
+		}
+		periods := r.periods(t, mca)
+		if len(periods) != 1 || periods[0].Reason != db.RheaPeriodFound {
+			t.Fatalf("periods %+v", periods)
+		}
+	})
+
+	t.Run("none", func(t *testing.T) {
+		r := newSimnetRig(t)
+		setPending(t, r)
+		r.eng.refresh(tCtx)
+		if l := lookup(t, r); l != nil {
+			t.Fatalf("flag after no account was found: %+v", l)
+		}
+		if mustEngaged(t, r.eng, r.eng.identities()) {
+			t.Fatalf("still engaged after the lookup found nothing")
+		}
+	})
+
+	t.Run("none at an old block", func(t *testing.T) {
+		r := newSimnetRig(t)
+		r.eng.stop()
+		setPending(t, r)
+		// The local clock is a week past the final block: its absence of an
+		// account says nothing about now.
+		r.eng.now = func() time.Time { return r.world.ChainTime().Add(7 * 24 * time.Hour) }
+		r.eng.refresh(tCtx)
+		if l := lookup(t, r); l == nil || !l.Pending || l.Status != db.RheaLookupUnavailable {
+			t.Fatalf("flag after a stale absence: %+v", l)
+		}
+		if !mustEngaged(t, r.eng, r.eng.identities()) {
+			t.Fatalf("not engaged while the lookup is pending")
+		}
+		r.eng.now = r.world.ChainTime
+		r.eng.refresh(tCtx)
+		if l := lookup(t, r); l != nil {
+			t.Fatalf("flag after a recent absence: %+v", l)
+		}
+	})
+
+	t.Run("multiple and unavailable", func(t *testing.T) {
+		r := newSimnetRig(t)
+		setPending(t, r)
+		block, err := r.eng.chain.FinalBlock(tCtx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := r.eng.identities()
+		r.eng.settleLookup(tCtx, ids, &rheaDiscovery{Status: RheaMultiple}, block, nil)
+		if l := lookup(t, r); l == nil || !l.Pending || l.Status != db.RheaLookupMultiple {
+			t.Fatalf("multiple: %+v", l)
+		}
+		pf, err := r.c.RheaPortfolio()
+		if err != nil || pf.Lending == nil || len(pf.Lending.Incomplete) == 0 {
+			t.Fatalf("portfolio with more than one account: %+v, %v", pf, err)
+		}
+		r.eng.settleLookup(tCtx, ids, &rheaDiscovery{Status: RheaUnavailable, Bindings: []*RheaBinding{{Error: "rpc down"}}}, block, nil)
+		if l := lookup(t, r); l == nil || !l.Pending || l.Status != db.RheaLookupUnavailable || l.Error != "rpc down" {
+			t.Fatalf("unavailable: %+v", l)
+		}
+		// An account found but not recorded keeps the flag.
+		r.eng.settleLookup(tCtx, ids, &rheaDiscovery{Status: RheaFound, found: &RheaBinding{MCA: "x"}}, block, errors.New("disk full"))
+		if l := lookup(t, r); l == nil || !l.Pending || l.Error != "disk full" {
+			t.Fatalf("found but not recorded: %+v", l)
+		}
+	})
+}
+
 // TestRheaSimnetRestore restores the identity into a clean database
-// against the same mock: no local operation or account record survives,
-// so admission rests on chain state and the relayer history alone.
+// against the same mock: no local operation or account record survives.
+//
+// The mainnet relayer history lists only the requests RHEA's site submits
+// with display data, not Caribou's, and the simnet history does the same
+// by default, so a restored wallet can't find the execs of its earlier
+// requests. It takes them as complete once the nonce has held still for
+// the signature window since the gap was seen (the gap assumption), and
+// reads nothing below the assumed nonce.
 func TestRheaSimnetRestore(t *testing.T) {
-	t.Run("child receipts outstanding", func(t *testing.T) {
+	t.Run("restore assumption", func(t *testing.T) {
 		r := newSimnetRig(t)
 		r.supplyCreating(t, db.RheaStateSupplied)
 		r.openAdmission(t)
-		r.world.SetFaults(oneclickmock.RheaFaults{FinalLag: 2, HoldReceipts: true})
-		op := r.withdraw(t, "1000000")
+		op := r.await(t, r.withdraw(t, "1000000").ID, db.RheaStateWithdrawn)
 		mca := op.MCA
-		deadline := time.Now().Add(10 * time.Second)
-		for r.world.Nonce(mca) != 1 && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
-		}
-		if r.world.Nonce(mca) != 1 {
-			t.Fatalf("exec did not consume the nonce")
-		}
 
 		r.restart(t, true)
-		// Finalized views lag the head by 40 blocks from here on.
-		r.world.SetFaults(oneclickmock.RheaFaults{FinalLag: 40, HoldReceipts: true})
-		time.Sleep(300 * time.Millisecond)
-		// The restored discovery is a new first sighting; chain time then
-		// passes both the original business's deadline and the restored
-		// window.
 		if _, err := r.c.RheaAccount(tCtx); err != nil {
 			t.Fatalf("RheaAccount: %v", err)
 		}
-		firstSeen := r.account(t).FirstSeenTime
-		r.world.Warp(rhea.DeadlineWindow + rhea.MaxDeadlineWindow + 3*time.Minute)
-		time.Sleep(300 * time.Millisecond)
-		if final, err := r.eng.chain.FinalBlock(tCtx); err != nil || !final.Timestamp.After(firstSeen.Add(rhea.MaxDeadlineWindow+2*time.Minute)) ||
-			!final.Timestamp.After(op.Relayer.Deadline) {
-			t.Fatalf("final block %v (%v) not past the window", final, err)
+		// Held for the window, with nothing assumed.
+		if _, err := r.c.RheaWithdrawPreview(tCtx, simUSDC, 0, "1000000"); !notAdmittedFor(err, RheaAdmitWindow) {
+			t.Fatalf("withdrawal during the window: %v", err)
 		}
-
-		// The exec that consumed nonce 0 is found through the history but
-		// its child receipts are outstanding: no checkpoint, no business.
-		if e := r.walkError(mca); !strings.Contains(e, "not complete") {
-			t.Fatalf("walk with receipts held: %q", e)
+		if a := r.account(t); a.AssumedHeight != 0 || a.VerifiedBelow != 0 {
+			t.Fatalf("account during the window: %+v", a)
 		}
-		if v := r.account(t).VerifiedBelow; v != 0 {
-			t.Fatalf("checkpoint advanced to %d over an incomplete exec", v)
-		}
-		if _, err := r.c.RheaWithdrawPreview(tCtx, simUSDC, 0, "1000000"); err == nil || !strings.Contains(err.Error(), "not verified complete") {
-			t.Fatalf("withdrawal admitted: %v", err)
-		}
-		r.fund(t, mca, 1_000_000)
-		if _, err := r.c.RheaSweepPreview(tCtx, simUSDC, nil, ""); err == nil || !strings.Contains(err.Error(), "not verified complete") {
-			t.Fatalf("sweep admitted: %v", err)
-		}
-
-		// The receipts run and become final; the walk then verifies the
-		// contiguous range and admission opens.
-		r.world.SetFaults(oneclickmock.RheaFaults{FinalLag: 40})
-		deadline = time.Now().Add(10 * time.Second)
-		var e string
-		for time.Now().Before(deadline) {
-			if e = r.walkError(mca); e == "" {
-				break
+		// The balance counts during the window: the first reading after the
+		// lookup gives the lent amount in full, with interest unknown.
+		lentShown := func(when string) *RheaMarketSummary {
+			t.Helper()
+			ms := r.marketSummary(t)
+			pf, err := r.c.RheaPortfolio()
+			if err != nil {
+				t.Fatalf("RheaPortfolio: %v", err)
 			}
-			time.Sleep(20 * time.Millisecond)
+			v, ok := new(big.Int).SetString(ms.Value.Amount, 10)
+			if !ok || v.Sign() <= 0 || ms.Value.Status != RheaAmountCurrent || pf.Lending.Lookup != nil || len(pf.Lending.Incomplete) != 0 {
+				t.Fatalf("balance %s: value %+v, lookup %+v, incomplete %v", when, ms.Value, pf.Lending.Lookup, pf.Lending.Incomplete)
+			}
+			return ms
 		}
-		if e != "" {
-			t.Fatalf("walk after release: %s", e)
+		if ms := lentShown("during the window"); ms.InterestAllPeriods.Status != RheaAmountUnknown {
+			t.Fatalf("interest during the window: %+v", ms.InterestAllPeriods)
 		}
-		if v := r.account(t).VerifiedBelow; v != 1 {
-			t.Fatalf("checkpoint %d after release", v)
+
+		// Late in the window, a request of another device moves the nonce,
+		// which restarts the wait: past the first sight's window, the gap
+		// still holds the account, with its own code.
+		r.world.Warp(rhea.MaxDeadlineWindow - time.Minute)
+		r.world.SetNonce(mca, 2)
+		time.Sleep(50 * time.Millisecond)
+		r.eng.refresh(tCtx)
+		if g := r.account(t).GapSince; g == nil || g.Nonce != 2 {
+			t.Fatalf("gap after the nonce moved: %+v", g)
+		}
+		r.world.Warp(4 * time.Minute)
+		time.Sleep(50 * time.Millisecond)
+		r.eng.refresh(tCtx)
+		if a := r.account(t); a.AssumedHeight != 0 || a.VerifiedBelow != 0 {
+			t.Fatalf("assumed before the moved wait is over: %+v", a)
+		}
+		if _, err := r.c.RheaWithdrawPreview(tCtx, simUSDC, 0, "1000000"); !notAdmittedFor(err, RheaAdmitGap) {
+			t.Fatalf("withdrawal while the moved gap waits: %v", err)
+		}
+
+		// Once the nonce has held still for the wait, it is assumed, the
+		// reading settles, and interest counts from it.
+		r.world.Warp(rheaGapWait)
+		time.Sleep(50 * time.Millisecond)
+		ms := r.marketSummary(t)
+		a := r.account(t)
+		if a.VerifiedBelow != 2 || a.AssumedBelow != 2 || a.AssumedHeight <= a.FirstSeenHeight || a.GapSince != nil {
+			t.Fatalf("account after the wait: %+v", a)
+		}
+		if !ms.Found || ms.Started == nil || ms.InterestAllPeriods.Amount != "0" {
+			t.Fatalf("summary after the window: found %v, started %v, interest %+v", ms.Found, ms.Started, ms.InterestAllPeriods)
+		}
+
+		// A withdrawal is admitted and executes; this wallet's own request
+		// moves the checkpoint, not the assumption.
+		r.await(t, r.withdraw(t, "1000000").ID, db.RheaStateWithdrawn)
+		r.verifyNonces(t)
+		if a := r.account(t); a.VerifiedBelow != 3 || a.AssumedBelow != 2 {
+			t.Fatalf("account after a withdrawal: %+v", a)
+		}
+
+		// A later request this wallet didn't make holds the account, and
+		// the walk then backs off.
+		r.world.SetNonce(mca, 4)
+		time.Sleep(50 * time.Millisecond)
+		if e := r.walkError(mca); !strings.Contains(e, "no exec found for nonce 3") {
+			t.Fatalf("walk over a later gap: %q", e)
+		}
+		if _, err := r.c.RheaWithdrawPreview(tCtx, simUSDC, 0, "1000000"); !notAdmittedFor(err, RheaAdmitGap) {
+			t.Fatalf("withdrawal admitted over a later gap: %v", err)
+		}
+		lentShown("over a later gap")
+		r.eng.walkMtx.Lock()
+		last := r.eng.lastWalks[mca]
+		r.eng.walkMtx.Unlock()
+		if last == nil || last.RetryAt == nil || !last.RetryAt.After(last.At) {
+			t.Fatalf("walk %+v sets no retry", last)
+		}
+		r.eng.refresh(tCtx)
+		r.eng.walkMtx.Lock()
+		again := r.eng.lastWalks[mca]
+		r.eng.walkMtx.Unlock()
+		if again != last {
+			t.Fatal("walked during the back-off")
+		}
+		// It is assumed in turn once the nonce has held still for the wait.
+		r.world.Warp(rheaGapWait + time.Minute)
+		time.Sleep(50 * time.Millisecond)
+		r.eng.refresh(tCtx)
+		if a := r.account(t); a.VerifiedBelow != 4 || a.AssumedBelow != 4 || a.GapSince != nil {
+			t.Fatalf("account after the later gap's wait: %+v", a)
 		}
 		if _, err := r.c.RheaWithdrawPreview(tCtx, simUSDC, 0, "1000000"); err != nil {
-			t.Fatalf("withdrawal after release: %v", err)
+			t.Fatalf("withdrawal after the later gap's wait: %v", err)
 		}
-		pv, err := r.c.RheaSweepPreview(tCtx, simUSDC, nil, "")
-		if err != nil {
-			t.Fatalf("sweep after release: %v", err)
-		}
-		sop, err := r.c.RheaSweepExecute(tPW, simUSDC, nil, "", 0, pv.Fee)
-		if err != nil {
-			t.Fatalf("RheaSweepExecute: %v", err)
-		}
-		r.await(t, sop.ID, db.RheaStateSupplied)
 	})
 
 	t.Run("completed refund in the account", func(t *testing.T) {
@@ -622,8 +870,8 @@ func TestRheaSimnetRestore(t *testing.T) {
 		if e := r.walkError(mca); e != "" {
 			t.Fatalf("walk: %s", e)
 		}
-		if v := r.account(t).VerifiedBelow; v != 1 {
-			t.Fatalf("history covers nonces below %d", v)
+		if a := r.account(t); a.VerifiedBelow != 1 || a.AssumedBelow != 1 {
+			t.Fatalf("assumption %+v", a)
 		}
 		// The refund is discovered as a balance of unknown origin and
 		// swept without the operation that put it there.
@@ -634,7 +882,7 @@ func TestRheaSimnetRestore(t *testing.T) {
 		if pv.Attributed != "0" || pv.Recovered != wop.Stranded || pv.Balance != wop.Stranded {
 			t.Fatalf("restored sweep preview %+v, refund %s", pv, wop.Stranded)
 		}
-		sop, err := r.c.RheaSweepExecute(tPW, simUSDC, nil, "", 0, pv.Fee)
+		sop, err := testSweepExecute(r.c, tPW, simUSDC, nil, "", 0, pv.Fee)
 		if err != nil {
 			t.Fatalf("RheaSweepExecute: %v", err)
 		}
@@ -647,4 +895,94 @@ func TestRheaSimnetRestore(t *testing.T) {
 			t.Fatalf("%d operations after the restore", len(ops))
 		}
 	})
+}
+
+// TestRheaSimnetSecondDevice runs two installations of one seed against
+// one mock. The first creates the account and verifies its own take-out by
+// its batch; the second, restored, takes out too. The relayer history lists
+// neither, so the first sees a gap, waits for the nonce to hold still,
+// assumes it, and goes on: its interest counted before the gap is kept, a
+// new counting period starts after it, and its next take-out is admitted.
+func TestRheaSimnetSecondDevice(t *testing.T) {
+	a := newSimnetRig(t)
+	sop := a.supplyCreating(t, db.RheaStateSupplied)
+	mca := sop.MCA
+	a.marketSummary(t)
+	pool := new(big.Int).Mul(big.NewInt(100_000), new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil))
+	if err := a.world.Accrue(simUSDC, pool); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	a.openAdmission(t)
+	a.await(t, a.withdraw(t, "1000000").ID, db.RheaStateWithdrawn)
+	a.verifyNonces(t)
+	if acct := a.account(t); acct.VerifiedBelow != 1 || acct.AssumedHeight != 0 || acct.GapSince != nil {
+		t.Fatalf("first device after its take-out: %+v", acct)
+	}
+	before, ok := new(big.Int).SetString(a.marketSummary(t).InterestAllPeriods.Amount, 10)
+	if !ok || before.Sign() <= 0 {
+		t.Fatalf("no interest before the gap")
+	}
+
+	// The second device, on the same seed, finds the account, assumes the
+	// first device's take-out once its window has passed, and takes out.
+	b := a.device(t)
+	if b.c.rheaIdentities()[0].Identity != a.c.rheaIdentities()[0].Identity {
+		t.Fatal("the second device has another identity")
+	}
+	b.openAdmission(t)
+	b.marketSummary(t)
+	if acct := b.account(t); acct.MCA != mca || acct.AssumedBelow != 1 || acct.VerifiedBelow != 1 {
+		t.Fatalf("second device: %+v", acct)
+	}
+	b.await(t, b.withdraw(t, "1000000").ID, db.RheaStateWithdrawn)
+	if n := a.world.Nonce(mca); n != 2 {
+		t.Fatalf("nonce %d after two take-outs", n)
+	}
+
+	// The first device sees the gap: take-outs wait, and the balance shows.
+	ms := a.marketSummary(t)
+	acct := a.account(t)
+	if g := acct.GapSince; g == nil || g.Nonce != 2 || acct.VerifiedBelow != 1 {
+		t.Fatalf("first device over the gap: %+v", acct)
+	}
+	if _, err := a.c.RheaWithdrawPreview(tCtx, simUSDC, 0, "1000000"); !notAdmittedFor(err, RheaAdmitGap) {
+		t.Fatalf("take-out over the gap: %v", err)
+	}
+	if ms.Value.Amount != a.world.Supplied(mca, simUSDC).String() {
+		t.Fatalf("balance over the gap %+v, world %s", ms.Value, a.world.Supplied(mca, simUSDC))
+	}
+
+	// After the wait, the gap is assumed and the readings settle again.
+	a.world.Warp(rheaGapWait + time.Minute)
+	time.Sleep(50 * time.Millisecond)
+	ms = a.marketSummary(t)
+	if acct := a.account(t); acct.VerifiedBelow != 2 || acct.AssumedBelow != 2 || acct.GapSince != nil {
+		t.Fatalf("first device after the wait: %+v", acct)
+	}
+	// The interest before the gap is kept in a period that ended, and a
+	// new one counts from the first settled reading after it.
+	recs, err := a.rig.db.RheaReadings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var periods []*db.RheaPeriod
+	for _, rec := range recs {
+		if rec.MCA == mca && rec.Token == simUSDC {
+			periods = rec.Periods
+		}
+	}
+	if len(periods) != 2 || !periods[0].Ended || periods[1].Ended {
+		t.Fatalf("periods across the gap: %d", len(periods))
+	}
+	final, ok := new(big.Int).SetString(periods[0].FinalInterest, 10)
+	if !ok || final.Sign() <= 0 {
+		t.Fatalf("first period's interest %q", periods[0].FinalInterest)
+	}
+	if !rheaAmountNear(ms.InterestAllPeriods.Amount, before) {
+		t.Fatalf("interest after the gap %+v, before %s", ms.InterestAllPeriods, before)
+	}
+
+	// The first device's next take-out is admitted.
+	a.await(t, a.withdraw(t, "1000000").ID, db.RheaStateWithdrawn)
 }

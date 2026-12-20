@@ -4,13 +4,14 @@ import app from '@caribou/shared/application'
 import { useForceUpdate } from '@caribou/shared/hooks'
 import { CoreNote, WalletNote } from '@caribou/shared/registry'
 import { TxRowItem } from '@caribou/shared/tx'
-import { IntentsSwap, swapIsActive, fetchSwaps } from '@caribou/shared/intents'
+import { IntentsSwap, fetchSwaps } from '@caribou/shared/intents'
 import {
   ActivityFilter, TxSource, activityFilters, sections, bucketBySection, fetchSources, loadMoreSources,
-  anyMore, mergeFeed, mergeSwaps, upsertSwap
+  anyMore, mergeFeed, mergeSwaps, upsertSwap, pinnedOps, pinnedSwaps
 } from '@caribou/shared/activity'
 import { Icon, Spinner } from './ui'
-import { TxRow, SwapRow, TxDetailSheet } from './TxRow'
+import { TxRow, SwapRow, OpRow, TxDetailSheet } from './TxRow'
+import { lending } from '@caribou/shared/lending'
 import RecoverSwapsSheet from './RecoverSwaps'
 
 // Per-ticker fetch batch.
@@ -69,6 +70,10 @@ export default function Activity () {
   useEffect(() => {
     fetchInitial()
     fetchSwaps().then(fetched => setSwaps(prev => mergeSwaps(prev, fetched)))
+    // Lending operations load once lending is in use and stay current
+    // through its notes.
+    lending.loadOps()
+    const lendK = lending.subscribe(redraw)
     // Transaction notes arrive in bursts (syncing wallets, rescans), and every
     // refetch costs one request per active ticker, so a trailing debounce
     // coalesces a burst into a single refetch.
@@ -87,10 +92,12 @@ export default function Activity () {
     return () => {
       window.clearTimeout(debounce)
       app.unregisterNoteFeed(noteK)
+      lending.unsubscribe(lendK)
     }
   }, [])
 
-  const feed = mergeFeed(sourcesRef.current, swaps, filter, query)
+  const ops = lending.ops ?? []
+  const feed = mergeFeed(sourcesRef.current, swaps, filter, query, ops)
   const hasMore = feed.length > shown || (anyMore(sourcesRef.current) && !stalledRef.current)
 
   const loadedCount = () => Array.from(sourcesRef.current.values()).reduce((n, src) => n + src.txs.length, 0)
@@ -105,7 +112,7 @@ export default function Activity () {
     const gen = fetchGenRef.current
     const pageGen = pageGenRef.current
     try {
-      for (let i = 0; i < MAX_ROUNDS && mergeFeed(sourcesRef.current, swaps, filter, query).length < target && anyMore(sourcesRef.current); i++) {
+      for (let i = 0; i < MAX_ROUNDS && mergeFeed(sourcesRef.current, swaps, filter, query, ops).length < target && anyMore(sourcesRef.current); i++) {
         const before = loadedCount()
         await loadMoreSources(sourcesRef.current, BATCH, () => gen === fetchGenRef.current)
         if (gen !== fetchGenRef.current || pageGen !== pageGenRef.current) break
@@ -141,7 +148,9 @@ export default function Activity () {
 
   const buckets = bucketBySection(feed.slice(0, shown))
   const showActive = query.trim() === '' && (filter === 'all' || filter === 'swapped')
-  const activeSwaps = showActive ? swaps.filter(swapIsActive) : []
+  const activeSwaps = showActive ? pinnedSwaps(swaps, lending.ops) : []
+  // Lending operations under way pin with the swaps, under All.
+  const activeOps = query.trim() === '' && filter === 'all' ? pinnedOps(ops) : []
   const totalItems = loadedCount()
 
   return (
@@ -177,17 +186,20 @@ export default function Activity () {
 
         {loading && <div className='empty'><Spinner large /></div>}
 
-        {!loading && feed.length === 0 && activeSwaps.length === 0 && (
+        {!loading && feed.length === 0 && activeSwaps.length === 0 && activeOps.length === 0 && (
           <div className='empty'>
             <Icon name='bell' className='empty-ico' />
             <div className='mt12'>{totalItems === 0 ? t('No transactions yet.') : t('No transactions found.')}</div>
           </div>
         )}
 
-        {!loading && activeSwaps.length > 0 && (
+        {!loading && (activeSwaps.length > 0 || activeOps.length > 0) && (
           <>
             <h2 className='lbl sec-sm'>{t('In progress')}</h2>
-            <div className='stack'>{activeSwaps.map(s => <SwapRow key={s.depositAddress} swap={s} />)}</div>
+            <div className='stack'>
+              {activeOps.map(o => <OpRow key={o.id} op={o} />)}
+              {activeSwaps.map(s => <SwapRow key={s.depositAddress} swap={s} />)}
+            </div>
           </>
         )}
 
@@ -198,9 +210,11 @@ export default function Activity () {
             <div key={key}>
               <h2 className='lbl sec-sm'>{t(label)}</h2>
               <div className='stack'>
-                {list.map(entry => entry.tx
-                  ? <TxRow key={`${entry.tx.variant.assetID}:${entry.tx.tx.id}`} item={entry.tx} onOpen={setDetail} showNetwork />
-                  : <SwapRow key={(entry.swap as IntentsSwap).depositAddress} swap={entry.swap as IntentsSwap} />)}
+                {list.map(entry => entry.op
+                  ? <OpRow key={`op:${entry.op.id}`} op={entry.op} />
+                  : entry.tx
+                    ? <TxRow key={`${entry.tx.variant.assetID}:${entry.tx.tx.id}`} item={entry.tx} onOpen={setDetail} showNetwork />
+                    : <SwapRow key={(entry.swap as IntentsSwap).depositAddress} swap={entry.swap as IntentsSwap} />)}
               </div>
             </div>
           )

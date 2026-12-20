@@ -16,8 +16,12 @@ import Settings from './components/Settings'
 import Send from './components/Send'
 import Receive from './components/Receive'
 import Swap from './components/Swap'
+import OpDetailScreen from './components/OpDetail'
 import SwapProgressScreen from './components/SwapProgress'
 import Gold from './components/Gold'
+import Cash from './components/Cash'
+import Earn from './components/Earn'
+import LendingFlow, { openingOf } from './components/LendingFlow'
 import { BuyGold, SellGold } from './components/GoldTrade'
 
 // Disable form submissions (handled in components) at a global level.
@@ -43,13 +47,20 @@ function renderLayer (l: Layer) {
   switch (l.kind) {
     case 'asset': return <AssetScreen key={l.ticker} ticker={l.ticker} />
     case 'network': return <NetworkScreen key={l.assetID} assetID={l.assetID} />
+    case 'cash': return <Cash />
+    case 'earn': return <Earn />
+    // Each opening of a lending series mounts fresh.
+    case 'addMoney':
+    case 'takeOut':
+    case 'unlent': return <LendingFlow key={openingOf(l)} layer={l} />
     case 'gold': return <Gold />
     case 'goldBuy': return <BuyGold />
     case 'goldSell': return <SellGold />
     case 'receive': return <Receive ticker={l.ticker} assetID={l.assetID} />
     case 'send': return <Send ticker={l.ticker} assetID={l.assetID} />
-    case 'swap': return <Swap ticker={l.ticker} />
+    case 'swap': return <Swap ticker={l.ticker} tickerSide={l.tickerSide} />
     case 'swapProgress': return <SwapProgressScreen key={l.depositAddress} depositAddress={l.depositAddress} />
+    case 'opDetail': return <OpDetailScreen key={l.opID} opID={l.opID} />
   }
 }
 

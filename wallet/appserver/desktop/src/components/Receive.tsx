@@ -63,6 +63,19 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
   const initial = preselected(ticker, assetID)
   const [ta, setTa] = useState<TickerAsset | null>(initial.ta)
   const [variant, setVariant] = useState<AssetVariant | null>(initial.v)
+  // A caller's ticker can name an asset whose wallet is still being created
+  // when the form opens, as after a setup that returns here. Until it
+  // resolves or the user picks an asset, it is tried again as wallet notes
+  // arrive (useReceiveUpdates re-renders on them).
+  const awaitingTicker = useRef(Boolean(ticker) && initial.ta === null)
+  useEffect(() => {
+    if (!awaitingTicker.current || ta) return
+    const p = preselected(ticker, assetID)
+    if (!p.ta) return
+    awaitingTicker.current = false
+    setTa(p.ta)
+    setVariant(p.v)
+  })
   const [address, setAddress] = useState('')
   const [err, setErr] = useState('')
   const [loading, setLoading] = useState(false)
@@ -149,6 +162,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
   }, [variant, gate === null])
 
   const pickAsset = (chosen: TickerAsset) => {
+    awaitingTicker.current = false
     setTa(chosen)
     setActivating(null)
     setActivateErr({})
