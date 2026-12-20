@@ -4430,11 +4430,12 @@ func (c *Core) fiatConversions() map[uint32]float64 {
 		}
 	}
 
+	sources := c.fiatSources()
 	fiatRatesMap := make(map[uint32]float64, len(supportedAssets))
+	rates := make([]float64, 0, len(sources))
 	for assetID := range assetIDs {
-		var rateSum float64
-		var sources int
-		for _, source := range c.fiatSources() {
+		rates = rates[:0]
+		for _, source := range sources {
 			// Adjust a couple custom bip ids to get the eth equivalent.
 			getAssetID := assetID
 			switch assetID {
@@ -4444,12 +4445,11 @@ func (c *Core) fiatConversions() map[uint32]float64 {
 			}
 			rateInfo := source.assetRate(getAssetID)
 			if rateInfo != nil && time.Since(rateInfo.lastUpdate) < fiatRateDataExpiry && rateInfo.rate > 0 {
-				sources++
-				rateSum += rateInfo.rate
+				rates = append(rates, rateInfo.rate)
 			}
 		}
-		if rateSum != 0 {
-			fiatRatesMap[assetID] = rateSum / float64(sources) // get average rate.
+		if rate := combineFiatRates(rates); rate > 0 {
+			fiatRatesMap[assetID] = rate
 		}
 	}
 	return fiatRatesMap

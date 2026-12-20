@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"testing"
@@ -303,5 +304,32 @@ func TestInitFiatRateSourcesIsSynchronized(t *testing.T) {
 		if got != want {
 			t.Fatalf("source %s enabled = %v, want %v", token, got, want)
 		}
+	}
+}
+
+func TestCombineFiatRates(t *testing.T) {
+	tests := []struct {
+		name  string
+		rates []float64
+		want  float64
+	}{
+		{"none", nil, 0},
+		{"one", []float64{100}, 100},
+		{"two agree", []float64{100, 104}, 102},
+		{"two at the spread", []float64{100, 110}, 105},
+		// A source far below the other could be lowering the rate to loosen
+		// a fee cap, so the higher is used.
+		{"two disagree, low source", []float64{100, 10}, 100},
+		{"two disagree, high source", []float64{100, 1000}, 1000},
+		{"three, one far low", []float64{100, 0.01, 101}, 100},
+		{"three, one far high", []float64{100, 1e6, 101}, 101},
+		{"four", []float64{100, 1, 102, 104}, 101},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := combineFiatRates(slices.Clone(tt.rates)); got != tt.want {
+				t.Fatalf("combineFiatRates(%v) = %v, want %v", tt.rates, got, tt.want)
+			}
+		})
 	}
 }

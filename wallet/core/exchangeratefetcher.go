@@ -6,6 +6,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -51,6 +52,39 @@ var (
 	btcBipID, _ = util.BipSymbolID("btc")
 	dcrBipID, _ = util.BipSymbolID("dcr")
 )
+
+// maxFiatRateSpread is how far apart, as a fraction of the lower, two
+// sources' rates for an asset may be and still be averaged.
+const maxFiatRateSpread = 0.1
+
+// combineFiatRates makes one rate from the current rates the sources give for
+// an asset, or returns 0 when there are none. The rate prices fees against
+// USD caps, the send fee cap and the RHEA fee cap among them, so one bad or
+// lying source must not lower it: a lower rate makes a fee look cheaper and
+// loosens the cap. Three or more rates give their median, which no single
+// source moves far. Two rates are averaged when they agree within
+// maxFiatRateSpread. When they don't, nothing tells which is wrong, and the
+// higher is used, which can only make a cap stricter. rates is reordered.
+func combineFiatRates(rates []float64) float64 {
+	switch n := len(rates); n {
+	case 0:
+		return 0
+	case 1:
+		return rates[0]
+	case 2:
+		lo, hi := min(rates[0], rates[1]), max(rates[0], rates[1])
+		if hi-lo > lo*maxFiatRateSpread {
+			return hi
+		}
+		return (lo + hi) / 2
+	default:
+		slices.Sort(rates)
+		if n%2 == 1 {
+			return rates[n/2]
+		}
+		return (rates[n/2-1] + rates[n/2]) / 2
+	}
+}
 
 // fiatRateFetchers is the list of all supported fiat rate fetchers.
 var fiatRateFetchers = map[string]rateFetcher{
