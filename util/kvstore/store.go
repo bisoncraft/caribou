@@ -122,6 +122,11 @@ type StoreIndex interface {
 	// either direction. A key with no row, or a row that generated no entry
 	// in this index, returns ErrKeyNotFound.
 	Seeker(k KV) (seek []byte, err error)
+	// EntryForKey returns the entry this index's function generated for the
+	// row at k, without the suffix the engine appends to keep entries unique,
+	// as a copy. A key with no row returns ErrKeyNotFound; a row that
+	// generated no entry in this index returns ErrNotIndexed.
+	EntryForKey(k KV) ([]byte, error)
 }
 
 // StoreIter is an entry yielded during iteration. The exposed bytes are only
@@ -143,4 +148,10 @@ type StoreIter interface {
 	// named index returns ErrKeyNotFound; a name matching no index on the
 	// table is an error.
 	CrossIndex(name string) ([]byte, error)
+	// Position returns a copy of the entry's full position in the index or
+	// table being iterated: for an index, the entry with the suffix the
+	// engine appends to keep it unique, which is what Seeker returns for
+	// the row; for a table, the primary key. Positions order exactly as the
+	// iteration does, and WithAfter resumes after one.
+	Position() []byte
 }

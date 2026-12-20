@@ -5,14 +5,17 @@ import Doc from '@caribou/shared/doc'
 import { postJSON } from '@caribou/shared/http'
 import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
 import { ApprovalStatus, CoreNote, WalletNote, WalletTransaction } from '@caribou/shared/registry'
-import { AssetVariant, networkAsset, networkID } from '@caribou/shared/assets'
+import { AssetVariant, historyReadable, networkAsset } from '@caribou/shared/assets'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import NetworkedTokenLogo from '@caribou/shared/components/NetworkedTokenLogo'
 import Spinner from './Spinner'
 import TxRow from './TxRow'
-import { TxRowItem, variantForTx } from '@caribou/shared/tx'
-import { IntentsSwap, fetchIntentsAssets, fetchSwaps, relateTxToSwaps } from '@caribou/shared/intents'
+import { TxRowItem, appendTxPage, variantForTx } from '@caribou/shared/tx'
+import { IntentsSwap, fetchIntentsAssets, relateTxToSwaps } from '@caribou/shared/intents'
 import { balanceWarningText } from '@caribou/shared/balancewarning'
+import { SwapList } from '@caribou/shared/activity'
+import { RefreshQueue, followsHistoryNotes, historyNetworks, watchHistory } from '@caribou/shared/refresh'
+import RetryLine from './RetryLine'
 
 interface AssetParams {
   ticker: string
@@ -32,12 +35,11 @@ function variantTotal (v: AssetVariant): number {
 
 export default function Asset ({ ticker }: AssetParams) {
   const redraw = useForceUpdate()
-  const [loadingTxns, setLoadingTxns] = useState(true)
-  const [loadingMore, setLoadingMore] = useState(false)
   const [page, setPage] = useState(0)
   // The fetched history feed. A mutable ref rather than state so nextPage can
-  // recompute after fetches without waiting on a render.
-  const txSrcRef = useRef<{ txs: WalletTransaction[], more: boolean }>({ txs: [], more: false })
+  // recompute after fetches without waiting on a render. loaded is set once a
+  // read since the last change of asset has been applied.
+  const txSrcRef = useRef<{ txs: WalletTransaction[], more: boolean, loaded: boolean }>({ txs: [], more: false, loaded: false })
 
   const ta = app.tickerMap?.[ticker]
 
@@ -46,89 +48,120 @@ export default function Asset ({ ticker }: AssetParams) {
   const walletVariants = ta ? ta.variants.filter(v => app.wallet(v.assetID)) : []
   const assetIDs = walletVariants.map(v => v.assetID)
   const assetIDsKey = assetIDs.join(',')
+  const follows = ta ? followsHistoryNotes(ta) : false
+  // readable is whether the history can be read now (see historyReadable).
+  // Reads wait for it; rows already shown stay when it turns false.
+  const readable = ta ? historyReadable(ta) : false
+  const readableRef = useRef(readable)
+  readableRef.current = readable
+  // missedRef is set when a refresh was asked for while the history was not
+  // readable. The refresh runs once it is.
+  const missedRef = useRef(false)
 
-  // fetchHistory pulls one batch of transactions, resuming after last when
-  // given. A multi-network ticker uses the ticker endpoint, which the master
+  // fetchHistory pulls n transactions, resuming from last when given. The
+  // batch begins with last itself, which appendTxPage folds into the loaded
+  // rows. A multi-network ticker uses the ticker endpoint, which the master
   // txdb serves merged and time-ordered from its ticker index. A
   // single-network ticker uses the per-asset endpoint: it is one call either
   // way, and it also covers wallets that keep their own history store rather
   // than the master txdb (only xmr today), which the ticker index does not
   // see.
-  const fetchHistory = (last: WalletTransaction | null) => {
+  const fetchHistory = (last: WalletTransaction | null, n: number) => {
     if (!ta) return Promise.resolve({ ok: false })
     if (ta.variants.length > 1) {
-      const req: Record<string, unknown> = { ticker: ta.ticker, n: TX_PAGE_SIZE, past: true }
+      const req: Record<string, unknown> = { ticker: ta.ticker, n, past: true }
       if (last) {
         req.refID = last.id
-        const v = variantForTx(ta, last)
-        if (v) req.refNetwork = networkID(v)
+        req.refNetwork = last.networkID
       }
       return postJSON('/api/txhistoryticker', req)
     }
-    const req: Record<string, unknown> = { assetID: ta.variants[0].assetID, n: TX_PAGE_SIZE, past: true }
+    const req: Record<string, unknown> = { assetID: ta.variants[0].assetID, n, past: true }
     if (last) req.refID = last.id
     return postJSON('/api/txhistory', req)
   }
+  const fetchHistoryRef = useRef(fetchHistory)
+  fetchHistoryRef.current = fetchHistory
 
-  // Initial fetches are fired from both the assetIDsKey effect and every
-  // transaction walletnote, and responses can land out of order — switching
-  // assets mid-flight would otherwise let the previous asset's slower
-  // response overwrite this one's rows. fetchGenRef stamps each fetch and
-  // only the newest is allowed to apply.
-  const fetchTxnsRef = useRef<() => Promise<void>>()
-  const fetchGenRef = useRef(0)
-  fetchTxnsRef.current = async () => {
-    if (!ta) return
-    const gen = ++fetchGenRef.current
-    const r = await fetchHistory(null)
-    if (gen !== fetchGenRef.current) return
-    txSrcRef.current = { txs: r.ok && r.txs ? r.txs : [], more: Boolean(r.moreAvailable) }
-    setLoadingTxns(false)
-    redraw()
-  }
-
-  const loadMore = async () => {
-    const gen = fetchGenRef.current
-    const src = txSrcRef.current
-    const last = src.txs[src.txs.length - 1]
-    if (!last || !src.more) return
-    setLoadingMore(true)
-    try {
-      const r = await fetchHistory(last)
-      // The gen check gates only the data application: a superseding refetch
-      // mid-flight discards this batch, but loadingMore must clear regardless
-      // or the pager wedges disabled.
-      if (gen !== fetchGenRef.current) return
-      if (r.ok) {
-        src.txs = src.txs.concat(r.txs ?? [])
-        src.more = Boolean(r.moreAvailable)
-      } else {
-        src.more = false
+  // One read at a time (see RefreshQueue). A refresh reads again as many rows
+  // as are loaded, so the list does not shrink under the reader. A load reads
+  // the next batch after the last row loaded when it starts.
+  const queueRef = useRef<RefreshQueue | null>(null)
+  const swapsRef = useRef<SwapList | null>(null)
+  // pageGenRef counts starts over. A press of Next that began before one
+  // stops and does not move the new list's page.
+  const pageGenRef = useRef(0)
+  useEffect(() => {
+    const queue = queueRef.current = new RefreshQueue({
+      refresh: async isCurrent => {
+        // Skipped while the history is not readable, without a request. A
+        // skipped step reports the failure already outstanding, so it does
+        // not clear it.
+        if (!readableRef.current) {
+          missedRef.current = true
+          return queueRef.current?.failed !== 'refresh'
+        }
+        missedRef.current = false
+        const r = await fetchHistoryRef.current(null, Math.max(TX_PAGE_SIZE, txSrcRef.current.txs.length))
+        if (!r.ok) return false
+        if (isCurrent()) txSrcRef.current = { txs: r.txs ?? [], more: Boolean(r.moreAvailable), loaded: true }
+        return true
+      },
+      load: async isCurrent => {
+        const src = txSrcRef.current
+        const last = src.txs[src.txs.length - 1]
+        if (!readableRef.current) return queueRef.current?.failed !== 'load'
+        if (!last || !src.more) return true
+        const r = await fetchHistoryRef.current(last, TX_PAGE_SIZE)
+        if (!r.ok) return false
+        if (isCurrent()) txSrcRef.current = { txs: appendTxPage(src.txs, r.txs ?? []), more: Boolean(r.moreAvailable), loaded: true }
+        return true
       }
-    } finally {
-      setLoadingMore(false)
-      redraw()
+    }, redraw)
+    const swapList = swapsRef.current = new SwapList(redraw)
+    swapList.fetch()
+    return () => {
+      queue.close()
+      swapList.close()
     }
-  }
-
-  useEffect(() => {
-    setLoadingTxns(true)
-    setPage(0)
-    fetchTxnsRef.current?.()
-  }, [assetIDsKey])
-
-  // Cross-chain swap records, for marking transactions that serve as swap
-  // legs.
-  const [swaps, setSwaps] = useState<IntentsSwap[]>([])
-  useEffect(() => {
-    // Merge rather than replace: a live intentsswap upsert (the note
-    // handler below) can land before this initial fetch resolves, and
-    // the note's record is newer than the fetch's snapshot.
-    fetchSwaps().then(fetched => setSwaps(prev => {
-      const have = new Set(prev.map(s => s.depositAddress))
-      return [...prev, ...fetched.filter(s => !have.has(s.depositAddress))]
-    }))
   }, [])
+
+  // A change of asset discards the read in progress and starts over. The
+  // page follows the history notes of its networks, the first opening of the
+  // socket and the page becoming visible again; the xmr page follows none of
+  // them (see followsHistoryNotes) and reads on its wallet's transaction
+  // notes instead.
+  useEffect(() => {
+    const queue = queueRef.current
+    if (!queue || !ta) return
+    queue.reset()
+    pageGenRef.current++
+    missedRef.current = false
+    txSrcRef.current = { txs: [], more: false, loaded: false }
+    setPage(0)
+    const stop = follows
+      ? watchHistory({
+        networks: historyNetworks(ta),
+        refresh: () => queue.refresh(),
+        socketOpened: () => { swapsRef.current?.fetch() }
+      })
+      : null
+    redraw()
+    return () => { stop?.() }
+  }, [assetIDsKey, ticker])
+
+  // The first read, and a refresh missed while the history was not readable,
+  // wait until it is: at once, or when the wallet starts running. A note that
+  // leaves it readable starts nothing, and nor does a restart with nothing
+  // missed.
+  useEffect(() => {
+    const queue = queueRef.current
+    if (!queue || !readable || queue.refreshing || queue.pending()) return
+    if (txSrcRef.current.loaded && !missedRef.current) return
+    queue.refresh()
+  }, [assetIDsKey, ticker, readable])
+
+  const loadMore = () => queueRef.current?.load() ?? Promise.resolve()
 
   // Asset IDs with a cross-chain swap route, for gating the hero's swap
   // button. null (loading or engine unavailable) stays optimistic.
@@ -154,7 +187,7 @@ export default function Asset ({ ticker }: AssetParams) {
           if (!assetIDs.includes(n.payload.assetID)) break
           if (n.payload.route === 'transaction') {
             redraw()
-            fetchTxnsRef.current?.()
+            if (!follows) queueRef.current?.refresh()
           } else if (n.payload.route === 'trustline' || n.payload.route === 'balanceWarning') {
             redraw()
           }
@@ -162,7 +195,7 @@ export default function Asset ({ ticker }: AssetParams) {
         }
         case 'intentsswap': {
           const s = (note as CoreNote & { swap: IntentsSwap }).swap
-          if (s) setSwaps(prev => [s, ...prev.filter(x => x.depositAddress !== s.depositAddress)])
+          if (s) swapsRef.current?.upsert(s)
           break
         }
       }
@@ -197,6 +230,19 @@ export default function Asset ({ ticker }: AssetParams) {
 
   // computeTxItems reads txSrcRef so nextPage can recompute after fetches
   // without waiting on a render. Rows without a resolvable variant drop out.
+  const swaps = swapsRef.current?.swaps ?? []
+  const queue = queueRef.current
+  const failed = queue?.failed ?? null
+  const loadingTxns = readable && !txSrcRef.current.loaded && !failed
+  // A failed swap request leaves the transactions right but their swap links
+  // possibly missing or stale. Retry repeats only what failed: a retry for
+  // the swaps alone reads no history.
+  const swapsFailed = Boolean(swapsRef.current?.failed)
+  const retry = () => {
+    if (swapsRef.current?.failed) swapsRef.current.fetch()
+    if (queueRef.current?.failed) queueRef.current.retry()
+  }
+  const loadingMore = Boolean(queue?.loading)
   const computeTxItems = (): TxRowItem[] => {
     const items: TxRowItem[] = []
     for (const tx of txSrcRef.current.txs) {
@@ -210,11 +256,15 @@ export default function Asset ({ ticker }: AssetParams) {
   // cannot fill the next page (dropped rows can thin a fetch batch, hence
   // the bounded loop rather than a single fetch).
   const nextPage = async () => {
+    const gen = pageGenRef.current
+    // A start over, a failure or a history no longer readable ends it.
+    const ended = () => gen !== pageGenRef.current || Boolean(queueRef.current?.failed) || !readableRef.current
     const needed = (curPage + 1) * TX_PAGE_ROWS + 1
     for (let i = 0; i < 10 && computeTxItems().length < needed && txSrcRef.current.more; i++) {
       await loadMore()
+      if (ended()) return
     }
-    if (computeTxItems().length > (curPage + 1) * TX_PAGE_ROWS) setPage(curPage + 1)
+    if (gen === pageGenRef.current && computeTxItems().length > (curPage + 1) * TX_PAGE_ROWS) setPage(curPage + 1)
   }
 
   const txItems = computeTxItems()
@@ -377,10 +427,11 @@ export default function Asset ({ ticker }: AssetParams) {
 
         <div className="network-section">
           <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('TRANSACTIONS')}</div>
+          {(failed || swapsFailed) && <RetryLine onRetry={retry} />}
           {loadingTxns
             ? <div className="flex-center py-4"><Spinner size={20} /></div>
             : txItems.length === 0
-              ? <div className="grey flex-center py-4">{t('No transactions yet.')}</div>
+              ? !failed && <div className="grey flex-center py-4">{t('No transactions yet.')}</div>
               : pageItems.map(item => <TxRow key={`${item.variant.assetID}-${item.tx.id}`} item={item} />)}
           {!loadingTxns && (curPage > 0 || hasNextTxns) && (
             <div className="flex-center pt-3">

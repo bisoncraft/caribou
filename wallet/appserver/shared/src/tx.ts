@@ -132,6 +132,34 @@ export function variantForTx (ta: TickerAsset, tx: WalletTransaction): AssetVari
   return ta.variantLookup[tx.assetID]
 }
 
+// txKey identifies a history transaction by its network and ID, the master
+// txdb's primary key. An ID alone is ambiguous: the same ID can exist on two
+// networks.
+export function txKey (tx: WalletTransaction): string {
+  return `${tx.networkID}:${tx.id}`
+}
+
+// appendTxPage returns the loaded history with a further page appended. History
+// cursors are inclusive, so a page requested with a refID begins with the refID
+// transaction, which is already loaded. A transaction that changes position
+// between two requests (a pending transaction re-dated or confirmed) can also
+// come back elsewhere in the page. A row in both takes the page's position and
+// copy: the result is the loaded rows that are not in the page, followed by the
+// page in server order with its own repeats removed. Its last row is therefore
+// always the server's last row, which the next request resumes from and which
+// marks how far the server has been read. loaded is not modified.
+export function appendTxPage<T extends WalletTransaction> (loaded: T[], page: T[]): T[] {
+  const fresh: T[] = []
+  const seen = new Set<string>()
+  for (const tx of page) {
+    const k = txKey(tx)
+    if (seen.has(k)) continue
+    seen.add(k)
+    fresh.push(tx)
+  }
+  return loaded.filter(tx => !seen.has(txKey(tx))).concat(fresh)
+}
+
 // txTitle names a row: past tense for the common types, the generic type
 // label otherwise.
 export function txTitle (tx: WalletTransaction, ticker: string): string {

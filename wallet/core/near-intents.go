@@ -261,7 +261,7 @@ func (c *Core) intentsEngine() (*intentsEngine, error) {
 	if eng, ok := c.intentsEng.Load().(*intentsEngine); ok {
 		return eng, nil
 	}
-	return nil, errors.New("cross-chain swap engine not available")
+	return nil, newError(intentsUnavailableErr, "cross-chain swap engine not available")
 }
 
 // run resumes any active swaps and polls until the context dies. The

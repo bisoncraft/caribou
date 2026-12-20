@@ -150,8 +150,21 @@ export async function fetchIntentsAssets (): Promise<IntentsAsset[] | null> {
 // The endpoint errors when the swap engine is unavailable this session, in
 // which case there are simply no swaps to show.
 export async function fetchSwaps (): Promise<IntentsSwap[]> {
+  return (await tryFetchSwaps()) ?? []
+}
+
+// intentsUnavailableCode is the error code core returns when the cross-chain
+// swap engine is not running this session (intentsUnavailableErr in
+// wallet/core/errors.go).
+export const intentsUnavailableCode = 40
+
+// tryFetchSwaps is fetchSwaps that returns null when the request fails, so a
+// failure is not taken for an empty list. An unavailable swap engine
+// (intentsUnavailableCode) has no swaps; any other error is the failure.
+export async function tryFetchSwaps (): Promise<IntentsSwap[] | null> {
   const r = await getJSON('/api/intents/swaps')
-  return r.ok ? (r.swaps as IntentsSwap[]) ?? [] : []
+  if (r.ok) return (r.swaps as IntentsSwap[]) ?? []
+  return r.code === intentsUnavailableCode ? [] : null
 }
 
 // SwapRelation identifies the role an on-chain transaction plays in a

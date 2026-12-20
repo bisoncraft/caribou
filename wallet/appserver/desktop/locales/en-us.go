@@ -18,6 +18,7 @@ var EnUS = map[string]*intl.Translation{
 	"Accept and continue":             {T: "Accept and continue"},
 	"Decline":                         {T: "Decline"},
 	"Retry":                           {T: "Retry"},
+	"Could not update the list.":      {T: "Could not update the list."},
 	"Could not load the terms.":       {T: "Could not load the terms."},
 	"Could not save your acceptance.": {T: "Could not save your acceptance."},
 	"Unlock":                          {T: "Unlock"},

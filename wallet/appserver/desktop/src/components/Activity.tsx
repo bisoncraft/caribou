@@ -2,121 +2,164 @@ import { useEffect, useRef, useState } from 'react'
 import t, { tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { useForceUpdate } from '@caribou/shared/hooks'
-import { CoreNote, WalletNote } from '@caribou/shared/registry'
+import { CoreNote } from '@caribou/shared/registry'
 import Spinner from './Spinner'
 import TxRow from './TxRow'
 import SwapRow from './SwapRow'
-import { IntentsSwap, swapIsActive, fetchSwaps } from '@caribou/shared/intents'
+import RetryLine from './RetryLine'
+import { IntentsSwap, swapIsActive } from '@caribou/shared/intents'
 import {
-  ActivityFilter, TxSource, activityFilters, sections, bucketBySection, fetchSources, loadMoreSources,
-  anyMore as sourcesHaveMore, mergeFeed, mergeSwaps, upsertSwap
+  ActivityFeed, ActivityFilter, FEED_REFRESH_ROWS, SwapList, activityFilters, sections, bucketBySection, feedEntries, feedTypes, walletSetKey
 } from '@caribou/shared/activity'
+import { watchHistory } from '@caribou/shared/refresh'
 
-const PAGE_SIZE = 20
-// Rows shown per display page. Distinct from PAGE_SIZE, the per-source fetch
-// batch: display pages slice the merged, filtered feed.
+// Rows each request for more asks for. A search asks for FEED_REFRESH_ROWS,
+// the server's most, to scan the history in fewer requests.
+const FEED_ROWS = 25
+// Rows shown per display page.
 const PAGE_ROWS = 10
+// Bound on the requests one press of Next makes: a filter can leave whole
+// pages without a row to show.
+const MAX_LOADS = 10
 
 export default function Activity () {
   const redraw = useForceUpdate()
-  const [loading, setLoading] = useState(true)
-  const [loadingMore, setLoadingMore] = useState(false)
+  const [paging, setPaging] = useState(false)
   const [filter, setFilter] = useState<ActivityFilter>('all')
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(0)
-  const sourcesRef = useRef<Map<string, TxSource>>(new Map())
-  const fetchGenRef = useRef(0)
-  // Cross-chain swap records. The full list is small and served whole, so
-  // it lives in state rather than the paged per-ticker source map.
-  const [swaps, setSwaps] = useState<IntentsSwap[]>([])
+  const feedRef = useRef<ActivityFeed | null>(null)
+  const swapsRef = useRef<SwapList | null>(null)
   // The deposit address of the swap served by the hovered row, so every
   // row belonging to that swap can light up together.
   const [hoverSwap, setHoverSwap] = useState('')
 
-  const fetchInitial = async () => {
-    const gen = ++fetchGenRef.current
-    const next = await fetchSources(PAGE_SIZE)
-    if (gen !== fetchGenRef.current) return // superseded
-    sourcesRef.current = next
-    setLoading(false)
-    redraw()
-  }
+  const types = feedTypes(filter, query)
+  const typesRef = useRef(types)
+  typesRef.current = types
+  const filterRef = useRef(filter)
+  filterRef.current = filter
+  const queryRef = useRef(query)
+  queryRef.current = query
+  const searching = query.trim() !== ''
+  // pageGenRef counts starts over and changes of the search text. A press of
+  // Next that began before one does not move the new list's page.
+  const pageGenRef = useRef(0)
+  // fillLoadsRef counts the loads made to fill the page shown, up to
+  // MAX_LOADS. A new page, a start over or a press of Next clears it.
+  const fillLoadsRef = useRef(0)
 
-  const loadMore = async () => {
-    const gen = fetchGenRef.current
-    setLoadingMore(true)
-    try {
-      // The gen check gates only the data application: a superseding refetch
-      // mid-flight discards these batches, but loadingMore must clear
-      // regardless or the pager wedges disabled.
-      await loadMoreSources(sourcesRef.current, PAGE_SIZE, () => gen === fetchGenRef.current)
-    } finally {
-      setLoadingMore(false)
-      redraw()
-    }
-  }
-
-  // The initial fetch races the note feed: a live intentsswap upsert can
-  // land while the GET is in flight, and a blind replace would revert the
-  // record to the fetch's stale snapshot. Existing (note-delivered)
-  // entries win the merge; the fetch only fills in what notes haven't
-  // already delivered.
-  const loadSwaps = async () => {
-    const fetched = await fetchSwaps()
-    setSwaps(prev => mergeSwaps(prev, fetched))
-  }
-
+  // The note handler is registered before the first request, so a store
+  // after that request reaches this view as a note.
   useEffect(() => {
-    fetchInitial()
-    loadSwaps()
-    // Transaction notes arrive in bursts (syncing wallets, rescans), and
-    // every refetch costs one request per active ticker, so a trailing
-    // debounce coalesces a burst into a single refetch.
-    let debounce = 0
-    const noteK = app.registerNoteFeed((n: CoreNote) => {
-      if (n.type === 'intentsswap') {
-        // The note carries the full updated record; upsert it in place.
+    const feed = feedRef.current = new ActivityFeed({ pageRows: FEED_ROWS, onChange: redraw })
+    const swapList = swapsRef.current = new SwapList(redraw)
+    const stop = watchHistory({
+      refresh: () => feed.queue.refresh(),
+      socketOpened: () => { swapList.fetch() },
+      walletSet: walletSetKey,
+      walletSetChanged: () => {
+        pageGenRef.current++
+        fillLoadsRef.current = 0
+        setPage(0)
+        feed.startOver(typesRef.current)
+      },
+      note: (n: CoreNote) => {
+        if (n.type !== 'intentsswap') return
         const s = (n as CoreNote & { swap: IntentsSwap }).swap
-        if (s) setSwaps(prev => upsertSwap(prev, s))
-        return
+        if (s) swapList.upsert(s)
       }
-      if (n.type !== 'walletnote') return
-      const payload = (n as WalletNote).payload
-      if (payload?.route !== 'transaction') return
-      window.clearTimeout(debounce)
-      debounce = window.setTimeout(fetchInitial, 300)
     })
+    swapList.fetch()
     return () => {
-      window.clearTimeout(debounce)
-      app.unregisterNoteFeed(noteK)
+      stop()
+      feed.queue.close()
+      swapList.close()
     }
   }, [])
 
-  // computeFiltered reads sourcesRef so nextPage can recompute after
-  // fetches without waiting on a render.
-  const computeFiltered = () => mergeFeed(sourcesRef.current, swaps, filter, query)
+  // A search reads pages of the server's most rows. Set before a start over,
+  // so its first request uses it.
+  useEffect(() => {
+    if (feedRef.current) feedRef.current.pageRows = searching ? FEED_REFRESH_ROWS : FEED_ROWS
+  }, [searching])
 
-  const anyMore = () => sourcesHaveMore(sourcesRef.current)
+  // A change of the types requested starts over: a new filter, or a search
+  // that turns the filter off.
+  const typesKey = JSON.stringify(types)
+  useEffect(() => {
+    feedRef.current?.startOver(typesRef.current)
+  }, [typesKey])
 
-  // nextPage advances the pager, fetching more from the sources first when
-  // the local buffer cannot fill the next page (filters can consume whole
-  // fetch batches, hence the bounded loop rather than a single fetch).
+  // A change of the search text keeps the loaded feed but returns to the
+  // first page and voids a press of Next still loading.
+  useEffect(() => {
+    pageGenRef.current++
+    fillLoadsRef.current = 0
+    setPage(0)
+  }, [typesKey, query])
+
+  const feed = feedRef.current
+  const swapList = swapsRef.current
+  const swaps = swapList?.swaps ?? []
+  // computeEntries reads the current filter, search and swaps, so a press of
+  // Next decides on what is shown when its loads end.
+  const computeEntries = () => feed ? feedEntries(feed, swapsRef.current?.swaps ?? [], filterRef.current, queryRef.current) : []
+
+  // nextPage advances the pager, loading more first when the loaded rows
+  // cannot fill the next page.
   const nextPage = async () => {
-    const needed = (curPage + 1) * PAGE_ROWS + 1
-    for (let i = 0; i < 10 && computeFiltered().length < needed && anyMore(); i++) {
-      await loadMore()
+    if (!feed) return
+    // A page not yet full fills before the pager moves past it.
+    if (pageItems.length < PAGE_ROWS) {
+      fillLoadsRef.current = 0
+      redraw()
+      return
     }
-    if (computeFiltered().length > (curPage + 1) * PAGE_ROWS) setPage(curPage + 1)
+    const gen = pageGenRef.current
+    const needed = (curPage + 1) * PAGE_ROWS
+    setPaging(true)
+    try {
+      for (let i = 0; i < MAX_LOADS && computeEntries().length <= needed && feed.more; i++) {
+        await feed.queue.load()
+        if (gen !== pageGenRef.current || feed.queue.failed === 'load') return
+      }
+    } finally {
+      setPaging(false)
+    }
+    if (gen === pageGenRef.current && computeEntries().length > needed) {
+      fillLoadsRef.current = 0
+      setPage(curPage + 1)
+    }
   }
 
-  const filtered = computeFiltered()
-  const totalItems = Array.from(sourcesRef.current.values()).reduce((n, s) => n + s.txs.length, 0)
-  // Clamp against shrinkage (filter changes, refetches) rather than tracking
-  // resets in every state setter.
-  const maxPage = Math.max(0, Math.ceil(filtered.length / PAGE_ROWS) - 1)
+  const entries = computeEntries()
+  const failed = feed?.queue.failed ?? null
+  const swapsFailed = Boolean(swapList?.failed)
+  const loading = !feed?.loaded && !failed
+  // The empty text needs both lists: without the swaps it is not known.
+  const knownEmpty = Boolean(feed?.loaded && swapList?.loaded && !feed.more)
+  const retry = () => {
+    if (swapList?.failed) swapList.fetch()
+    if (feed?.queue.failed) feed.queue.retry()
+  }
+  // Clamp against shrinkage (refreshes) rather than tracking resets in every
+  // state setter.
+  const maxPage = Math.max(0, Math.ceil(entries.length / PAGE_ROWS) - 1)
   const curPage = Math.min(page, maxPage)
-  const pageItems = filtered.slice(curPage * PAGE_ROWS, (curPage + 1) * PAGE_ROWS)
-  const hasNext = filtered.length > (curPage + 1) * PAGE_ROWS || anyMore()
+  const pageItems = entries.slice(curPage * PAGE_ROWS, (curPage + 1) * PAGE_ROWS)
+  const hasNext = entries.length > (curPage + 1) * PAGE_ROWS || Boolean(feed?.more)
+  const loadingMore = paging || Boolean(feed?.queue.loading)
+  const nothingYet = filter === 'all' && query.trim() === '' && swaps.length === 0
+
+  // A page left short by a filter loads more until it is full, the feed ends,
+  // a request fails or MAX_LOADS loads were made.
+  useEffect(() => {
+    if (!feed || !feed.loaded || failed || feed.queue.loading || feed.queue.refreshing || paging) return
+    if (pageItems.length >= PAGE_ROWS || !feed.more || fillLoadsRef.current >= MAX_LOADS) return
+    fillLoadsRef.current++
+    feed.queue.load()
+  })
 
   const buckets = bucketBySection(pageItems)
 
@@ -154,10 +197,12 @@ export default function Activity () {
 
         {loading && <div className="flex-center py-5"><Spinner size={24} /></div>}
 
-        {!loading && filtered.length === 0 && activeSwaps.length === 0 && (
+        {(failed || swapsFailed) && <RetryLine onRetry={retry} />}
+
+        {!loading && !failed && knownEmpty && entries.length === 0 && activeSwaps.length === 0 && (
           <div className="text-center grey py-5">
             <span className="ico-bell fs28 d-block mb-3" />
-            {totalItems === 0 ? t('No transactions yet.') : t('No transactions found.')}
+            {nothingYet ? t('No transactions yet.') : t('No transactions found.')}
           </div>
         )}
 

@@ -15,7 +15,9 @@ type NetworkTxDB interface {
 	// network-specific representation should be encoded into wt.RawTx. The
 	// wallet must set wt.NetworkID (this handle's network) and wt.AssetID; a
 	// mismatched NetworkID is rejected, as is a zero AssetID on any network
-	// whose own asset ID is not zero.
+	// whose own asset ID is not zero. History is ordered by wt.Timestamp; a
+	// transaction without one keeps the time it was last ordered at, and a
+	// new one is ordered at the time it is first stored.
 	StoreTx(wt *WalletTransaction) error
 	// StoreTxs inserts or updates many transactions in a single underlying
 	// write. It is intended for bulk paths - an initial history sync or a

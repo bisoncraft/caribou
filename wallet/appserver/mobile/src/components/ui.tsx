@@ -488,3 +488,14 @@ export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, re
     </div>
   )
 }
+
+// RetryLine says a list could not be updated, with a button to read it again.
+// The rows already shown stay.
+export function RetryLine ({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div className='sec-row' role='alert'>
+      <span className='t2'>{t('Could not update the list.')}</span>
+      <button type='button' className='link' onClick={onRetry}>{t('Retry')}</button>
+    </div>
+  )
+}
