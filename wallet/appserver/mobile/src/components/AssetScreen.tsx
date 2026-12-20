@@ -8,7 +8,7 @@ import { ApprovalStatus, CoreNote, WalletNote, WalletTransaction } from '@caribo
 import { AssetVariant, networkAsset, networkID } from '@caribou/shared/assets'
 import { TxRowItem, variantForTx } from '@caribou/shared/tx'
 import { IntentsSwap, fetchIntentsAssets, fetchSwaps, relateTxToSwaps } from '@caribou/shared/intents'
-import { mergeSwaps, upsertSwap } from '@caribou/shared/activity'
+import { mergeSwaps, refetchesTxList, upsertSwap } from '@caribou/shared/activity'
 import { balanceWarningText } from '@caribou/shared/balancewarning'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import NetworkedTokenLogo from '@caribou/shared/components/NetworkedTokenLogo'
@@ -79,14 +79,17 @@ export default function AssetScreen ({ ticker }: { ticker: string }) {
         case 'balance':
         case 'walletstate':
         case 'walletconfig':
+          redraw()
+          break
         case 'walletsync':
           redraw()
+          if (refetchesTxList(note, assetIDs)) fetchRef.current()
           break
         case 'walletnote': {
           const n = note as WalletNote
           if (!assetIDs.includes(n.payload.assetID)) break
           redraw()
-          if (n.payload.route === 'transaction') fetchRef.current()
+          if (refetchesTxList(note, assetIDs)) fetchRef.current()
           break
         }
         case 'intentsswap': {

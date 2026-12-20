@@ -2368,13 +2368,18 @@ func listTransactions(tx walletdb.ReadTx, details *wtxmgr.TxDetails, addrMgr *wa
 
 	addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 
+	// blockHeight is nil for an unmined transaction. A mined row carries it so
+	// a consumer can store the row final, with its block, on first sight.
 	var (
 		blockHashStr  string
+		blockHeight   *int32
 		blockTime     int64
 		confirmations int64
 	)
 	if details.Block.Height != -1 {
 		blockHashStr = details.Block.Hash.String()
+		height := details.Block.Height
+		blockHeight = &height
 		blockTime = details.Block.Time.Unix()
 		confirmations = int64(confirms(details.Block.Height, syncHeight))
 	}
@@ -2406,10 +2411,8 @@ func listTransactions(tx walletdb.ReadTx, details *wtxmgr.TxDetails, addrMgr *wa
 
 outputs:
 	for i, output := range details.Tx.TxOut {
-		// Determine if this output is a credit, and if so, determine
-		// its spentness.
+		// Determine if this output is a credit.
 		var isCredit bool
-		var spentCredit bool
 		for _, cred := range details.Credits {
 			if cred.Index == uint32(i) {
 				// Change outputs are ignored.
@@ -2418,7 +2421,6 @@ outputs:
 				}
 
 				isCredit = true
-				spentCredit = cred.Spent
 				break
 			}
 		}
@@ -2454,6 +2456,7 @@ outputs:
 			Confirmations:   confirmations,
 			Generated:       generated,
 			BlockHash:       blockHashStr,
+			BlockHeight:     blockHeight,
 			BlockTime:       blockTime,
 			TxID:            txHashStr,
 			WalletConflicts: []string{},
@@ -2462,16 +2465,19 @@ outputs:
 		}
 
 		// Add a received/generated/immature result if this is a credit.
-		// If the output was spent, create a second result under the
-		// send category with the inverse of the output amount.  It is
-		// therefore possible that a single output may be included in
-		// the results set zero, one, or two times.
+		// Every output of a transaction with debits also gets a result
+		// under the send category with the inverse of the output amount,
+		// so an output paid back to this wallet appears twice. A credit
+		// spent later by another transaction gets no send result here:
+		// the spend is reported under the spending transaction, and a send
+		// result in this one would make a received transaction read as a
+		// send to a consumer that keeps the first result per txid.
 		//
 		// Since credits are not saved for outputs that are not
 		// controlled by this wallet, all non-credits from transactions
 		// with debits are grouped under the send category.
 
-		if send || spentCredit {
+		if send {
 			result.Category = "send"
 			result.Amount = -amountF64
 			result.Fee = &feeF64

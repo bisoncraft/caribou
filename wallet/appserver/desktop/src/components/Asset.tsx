@@ -13,6 +13,7 @@ import TxRow from './TxRow'
 import { TxRowItem, variantForTx } from '@caribou/shared/tx'
 import { IntentsSwap, fetchIntentsAssets, fetchSwaps, relateTxToSwaps } from '@caribou/shared/intents'
 import { balanceWarningText } from '@caribou/shared/balancewarning'
+import { refetchesTxList } from '@caribou/shared/activity'
 
 interface AssetParams {
   ticker: string
@@ -149,10 +150,13 @@ export default function Asset ({ ticker }: AssetParams) {
         case 'walletconfig':
           redraw()
           break
+        case 'walletsync':
+          if (refetchesTxList(note, assetIDs)) fetchTxnsRef.current?.()
+          break
         case 'walletnote': {
           const n = note as WalletNote
           if (!assetIDs.includes(n.payload.assetID)) break
-          if (n.payload.route === 'transaction') {
+          if (refetchesTxList(note, assetIDs)) {
             redraw()
             fetchTxnsRef.current?.()
           } else if (n.payload.route === 'trustline' || n.payload.route === 'balanceWarning') {
