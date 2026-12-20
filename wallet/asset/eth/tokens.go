@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math/big"
 	"os"
-	"os/user"
 	"path/filepath"
 
 	"github.com/bisoncraft/caribou/util"
@@ -325,12 +324,12 @@ func MaybeReadSimnetAddrsDir(
 	paxgToken *NetToken,
 	xautToken *NetToken,
 ) {
-	usr, err := user.Current()
+	home, err := HarnessHomeDir()
 	if err != nil {
 		return
 	}
 
-	harnessDir := filepath.Join(usr.HomeDir, "dextest", dir)
+	harnessDir := filepath.Join(home, "dextest", dir)
 	fi, err := os.Stat(harnessDir)
 	if err != nil {
 		return

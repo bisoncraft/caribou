@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math/big"
 	"os"
-	"os/user"
 	"path/filepath"
 	"strings"
 
@@ -37,12 +36,11 @@ var (
 
 // simnetDataDir returns the data directory for Base simnet.
 func simnetDataDir() (string, error) {
-	u, err := user.Current()
+	home, err := eth.HarnessHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("error getting current user: %w", err)
+		return "", err
 	}
-
-	return filepath.Join(u.HomeDir, "dextest", "base"), nil
+	return filepath.Join(home, "dextest", "base"), nil
 }
 
 // NetworkCompatibilityData returns the CompatibilityData for the specified

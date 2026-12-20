@@ -17,4 +17,10 @@ func TestSimnetDataDir(t *testing.T) {
 	if !strings.HasSuffix(dir, filepath.Join("dextest", "polygon")) {
 		t.Errorf("simnetDataDir = %q, want a path ending in dextest/polygon", dir)
 	}
+	// The harness data is found under the home directory HOME names.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if dir, err := simnetDataDir(); err != nil || dir != filepath.Join(home, "dextest", "polygon") {
+		t.Fatalf("simnetDataDir under HOME %q = %q: %v", home, dir, err)
+	}
 }
