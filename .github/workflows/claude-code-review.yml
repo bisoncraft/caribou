@@ -420,6 +420,15 @@ jobs:
           # gh-only Bash allowlist, no bypassPermissions) are what keep
           # this safe for the contributors who pass either gate.
           allowed_non_write_users: "*"
+          # The action skips pull requests from forks unless this is
+          # "true". A skipped step still succeeds, so the check passes
+          # with no review posted. Contributors here work from forks, so
+          # without it no PR is reviewed. The action declines forks by
+          # default so that it never checks out a fork's code. With a
+          # `prompt` it runs in agent mode, which does not check out the
+          # PR head, so the working tree stays on the base ref. See "Pull
+          # requests from forks" in the action's docs/security.md.
+          allow_fork_prs: "true"
           prompt: |
             Review pull request #${{ env.PR_NUMBER }}.
 
