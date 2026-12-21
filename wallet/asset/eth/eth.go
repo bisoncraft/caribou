@@ -2227,6 +2227,7 @@ func (w *assetWallet) getLatestBridgeCompletion(initiationTxID string) (*extende
 				continue
 			}
 			if tx.BridgeCounterpartTx.IDs[0] == initiationTxID {
+				w.nonceMtx.RUnlock()
 				return tx, nil
 			}
 		}

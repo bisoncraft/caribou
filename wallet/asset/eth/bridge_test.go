@@ -717,6 +717,10 @@ func TestCompleteBridge(t *testing.T) {
 			}
 
 			err := ethWallet.CompleteBridge(context.Background(), initiationTx, 1e9, []byte("completionData"), "mock")
+			if !ethWallet.nonceMtx.TryLock() {
+				t.Fatal("nonceMtx is still held after CompleteBridge")
+			}
+			ethWallet.nonceMtx.Unlock()
 
 			if tt.expectErr {
 				if err == nil {
