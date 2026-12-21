@@ -3545,7 +3545,7 @@ func (c *Core) BridgeContractApprovalStatus(assetID uint32, bridgeName string, a
 }
 
 // ApproveBridgeContract allows the bridge contract to spend amt of the
-// specified asset, the amount of the bridge about to be made.
+// specified asset. Each bridge spends its amount from that.
 func (c *Core) ApproveBridgeContract(assetID uint32, bridgeName string, amt uint64) (string, error) {
 	wallet, err := c.connectedWallet(assetID)
 	if err != nil {

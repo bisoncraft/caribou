@@ -6,6 +6,7 @@
 package eth
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math/big"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
+	ethmath "github.com/ethereum/go-ethereum/common/math"
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/bisoncraft/caribou/util"
@@ -912,6 +914,83 @@ func TestBridgeApproval(t *testing.T) {
 		_, err := w.initiateBridge(ctx, amt, usdcPolygonID, bridgeName)
 		if err == nil || !strings.Contains(err.Error(), "not approved") {
 			t.Fatalf("bridge over the allowance: err = %v, want not approved", err)
+		}
+	})
+	unminedBridge := func(w *assetWallet, amt uint64) *extendedWalletTx {
+		tx := &extendedWalletTx{
+			WalletTransaction: &txdb.WalletTransaction{
+				Type: txdb.InitiateBridge, ID: "unmined", Amount: amt, AssetID: w.assetID, BridgeName: bridgeName,
+			},
+			Nonce:     new(big.Int),
+			savedToDB: true,
+		}
+		w.nonceMtx.Lock()
+		w.pendingTxs = append(w.pendingTxs, tx)
+		w.nonceMtx.Unlock()
+		return tx
+	}
+
+	t.Run("unmined bridge spends the allowance", func(t *testing.T) {
+		w, mb, shutdown := newWallet(t, amt)
+		defer shutdown()
+		tx := unminedBridge(w, amt)
+		if st, err := w.BridgeContractApprovalStatus(ctx, bridgeName, amt); err != nil || st != asset.Pending {
+			t.Fatalf("status = %v, %v, want Pending", st, err)
+		}
+		if _, err := w.initiateBridge(ctx, amt, usdcPolygonID, bridgeName); err == nil || !strings.Contains(err.Error(), "not mined") {
+			t.Fatalf("second bridge: err = %v, want not mined", err)
+		}
+		if _, err := w.ApproveBridgeContract(ctx, bridgeName, amt, func() {}); err == nil || !strings.Contains(err.Error(), "not mined") {
+			t.Fatalf("approval: err = %v, want not mined", err)
+		}
+		// Mined, the bridge has spent the allowance.
+		tx.BlockNumber = 1
+		mb.allowance = new(big.Int)
+		if st, err := w.BridgeContractApprovalStatus(ctx, bridgeName, amt); err != nil || st != asset.NotApproved {
+			t.Fatalf("status once mined = %v, %v, want NotApproved", st, err)
+		}
+	})
+
+	t.Run("one approval covers several bridges", func(t *testing.T) {
+		w, _, shutdown := newWallet(t, 2*amt)
+		defer shutdown()
+		unminedBridge(w, amt)
+		if st, err := w.BridgeContractApprovalStatus(ctx, bridgeName, amt); err != nil || st != asset.Approved {
+			t.Fatalf("status = %v, %v, want Approved", st, err)
+		}
+		if st, err := w.BridgeContractApprovalStatus(ctx, bridgeName, amt+1); err != nil || st != asset.Pending {
+			t.Fatalf("status over what is left = %v, %v, want Pending", st, err)
+		}
+	})
+
+	t.Run("status needs an amount", func(t *testing.T) {
+		w, _, shutdown := newWallet(t, 0)
+		defer shutdown()
+		if st, err := w.BridgeContractApprovalStatus(ctx, bridgeName, 0); err == nil {
+			t.Fatalf("status of no amount = %v, want an error", st)
+		}
+	})
+
+	t.Run("warns of an unlimited allowance", func(t *testing.T) {
+		for _, tt := range []struct {
+			name      string
+			allowance *big.Int
+			warn      bool
+		}{
+			{"unlimited", ethmath.MaxBig256, true},
+			{"unlimited, partly spent", new(big.Int).Sub(ethmath.MaxBig256, big.NewInt(amt)), true},
+			{"limited", big.NewInt(amt), false},
+			{"none", new(big.Int), false},
+		} {
+			w, mb, shutdown := newWallet(t, 0)
+			mb.allowance = tt.allowance
+			var buf bytes.Buffer
+			w.log = util.NewLogger("T", util.LevelWarn, &buf)
+			w.warnUnlimitedAllowances(ctx, w.bridges)
+			shutdown()
+			if got := strings.Contains(buf.String(), "/api/unapprovebridgecontract"); got != tt.warn {
+				t.Fatalf("%s: warned = %v, want %v: %q", tt.name, got, tt.warn, buf.String())
+			}
 		}
 	})
 }

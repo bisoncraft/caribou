@@ -730,8 +730,8 @@ type Withdrawer interface {
 // another blockchain.
 type Bridger interface {
 	// ApproveBridgeContract submits a transaction allowing the bridge contract
-	// to spend amt of the user's tokens, the amount of the bridge about to be
-	// made, and no more. This step is not needed for some assets. Use
+	// to spend amt of the user's tokens and no more. One approval can cover
+	// several bridges, each of which spends its amount from it. This step is not needed for some assets. Use
 	// BridgeContractApprovalStatus to determine if approval is necessary.
 	// The onConfirm callback is called when the approval transaction confirms.
 	ApproveBridgeContract(ctx context.Context, bridgeName string, amt uint64, onConfirm func()) (string, error)

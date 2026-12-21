@@ -120,6 +120,7 @@ type TCore struct {
 	bridgeCalls          int
 	approveBridgeErr     error
 	approveBridgeCalls   int
+	approveBridgeAmt     uint64
 	unapproveBridgeErr   error
 	unapproveBridgeCalls int
 	intentsExecuteErr    error
@@ -381,6 +382,7 @@ func (c *TCore) Bridge(fromAssetID, toAssetID uint32, amt uint64, bridgeName str
 }
 func (c *TCore) ApproveBridgeContract(assetID uint32, bridgeName string, amt uint64) (string, error) {
 	c.approveBridgeCalls++
+	c.approveBridgeAmt = amt
 	return "txid", c.approveBridgeErr
 }
 func (c *TCore) UnapproveBridgeContract(assetID uint32, bridgeName string) (string, error) {
@@ -1058,8 +1060,9 @@ func TestAPIBridgeRequiresPassword(t *testing.T) {
 	approveBody := &struct {
 		AssetID    uint32           `json:"assetID"`
 		BridgeName string           `json:"bridgeName"`
+		Amount     uint64           `json:"amount"`
 		Pass       encode.PassBytes `json:"pass"`
-	}{}
+	}{Amount: 5}
 	if isOK(s.apiApproveBridgeContract, approveBody) {
 		t.Fatalf("no error for /approvebridgecontract when password required but none supplied")
 	}
@@ -1072,6 +1075,9 @@ func TestAPIBridgeRequiresPassword(t *testing.T) {
 	}
 	if tCore.approveBridgeCalls != 1 {
 		t.Fatalf("Core.ApproveBridgeContract call count = %d, want 1", tCore.approveBridgeCalls)
+	}
+	if tCore.approveBridgeAmt != approveBody.Amount {
+		t.Fatalf("Core.ApproveBridgeContract amount = %d, want %d", tCore.approveBridgeAmt, approveBody.Amount)
 	}
 
 	// /unapprovebridgecontract

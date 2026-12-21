@@ -52,9 +52,9 @@ type simnetBridge struct {
 	chainID *big.Int
 	log     util.Logger
 
-	// Mock approval state tracking
-	approvedAssets map[uint32]bool
-	approvalsMtx   sync.RWMutex
+	// allowances mocks the contract's allowance on each asset.
+	allowances   map[uint32]*big.Int
+	approvalsMtx sync.RWMutex
 }
 
 func newSimnetBridge(assetID uint32, net util.Network, cb bind.ContractBackend, addr common.Address, chainID *big.Int, log util.Logger) (*simnetBridge, error) {
@@ -63,13 +63,13 @@ func newSimnetBridge(assetID uint32, net util.Network, cb bind.ContractBackend, 
 	}
 
 	return &simnetBridge{
-		net:            net,
-		assetID:        assetID,
-		cb:             cb,
-		addr:           addr,
-		chainID:        chainID,
-		log:            log,
-		approvedAssets: make(map[uint32]bool),
+		net:        net,
+		assetID:    assetID,
+		cb:         cb,
+		addr:       addr,
+		chainID:    chainID,
+		log:        log,
+		allowances: make(map[uint32]*big.Int),
 	}, nil
 }
 
@@ -93,15 +93,15 @@ func (b *simnetBridge) bridgeContractAllowance(ctx context.Context, assetID uint
 	b.approvalsMtx.RLock()
 	defer b.approvalsMtx.RUnlock()
 
-	if b.approvedAssets[assetID] {
-		return new(big.Int).SetBytes(common.MaxHash.Bytes()), nil
+	if a := b.allowances[assetID]; a != nil {
+		return new(big.Int).Set(a), nil
 	}
 	return big.NewInt(0), nil
 }
 
 func (b *simnetBridge) approveBridgeContract(txOpts *bind.TransactOpts, amount *big.Int, assetID uint32) (*types.Transaction, error) {
 	b.approvalsMtx.Lock()
-	b.approvedAssets[assetID] = amount.Cmp(big.NewInt(0)) > 0
+	b.allowances[assetID] = new(big.Int).Set(amount)
 	b.approvalsMtx.Unlock()
 
 	action := "approved"
@@ -187,6 +187,14 @@ func (b *simnetBridge) initiateBridge(txOpts *bind.TransactOpts, sourceAssetID, 
 
 	if err := b.cb.SendTransaction(txOpts.Context, signedTx); err != nil {
 		return nil, fmt.Errorf("failed to send transaction: %w", err)
+	}
+
+	if token != nil {
+		b.approvalsMtx.Lock()
+		if a := b.allowances[sourceAssetID]; a != nil {
+			b.allowances[sourceAssetID] = new(big.Int).Sub(a, amount)
+		}
+		b.approvalsMtx.Unlock()
 	}
 
 	if err := b.sendToDestination(destAssetID, amount); err != nil {

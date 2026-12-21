@@ -217,6 +217,11 @@ var (
 			Priority:      true,
 		},
 	}
+
+	// unlimitedAllowanceFloor is the allowance above which an approval is
+	// taken to be one of the unlimited ones that earlier versions made. It is
+	// below the maximum because some tokens subtract what is spent from it.
+	unlimitedAllowanceFloor = new(big.Int).Lsh(big.NewInt(1), 255)
 )
 
 // safeConfs returns the confirmations for a given tip and block number,
@@ -537,6 +542,11 @@ type assetWallet struct {
 
 	approvalsMtx     sync.RWMutex
 	pendingApprovals map[common.Address]*pendingApproval
+
+	// bridgeMtx is held from the check of a bridge contract's allowance until
+	// the transaction that check allowed is recorded, so that two requests at
+	// once can't both rely on the same allowance.
+	bridgeMtx sync.Mutex
 
 	lastPeerCount uint32
 	peersChange   func(uint32, error)
@@ -1024,6 +1034,13 @@ func (w *TokenWallet) Connect(ctx context.Context) (*sync.WaitGroup, error) {
 		case <-w.parent.ctx.Done():
 			w.connected.Store(false)
 		}
+	}()
+
+	bridges := w.bridges
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		w.warnUnlimitedAllowances(ctx, bridges)
 	}()
 
 	return &wg, nil
@@ -1738,13 +1755,63 @@ func (w *assetWallet) bridgeAllowance(ctx context.Context, bridge bridge) (allow
 	return allowance, bridgeAddr, false, nil
 }
 
+// unminedBridged is the total of the wallet's bridges of this token over
+// bridgeName that are sent but not mined. They will spend that much of an
+// allowance read from the latest block.
+func (w *assetWallet) unminedBridged(bridgeName string) *big.Int {
+	w.nonceMtx.RLock()
+	defer w.nonceMtx.RUnlock()
+	total := new(big.Int)
+	for _, tx := range w.pendingTxs {
+		if tx.Type != txdb.InitiateBridge || tx.AssetID != w.assetID || tx.BridgeName != bridgeName {
+			continue
+		}
+		if tx.BlockNumber != 0 || tx.Rejected || tx.AssumedLost || tx.NonceReplacement != "" {
+			continue
+		}
+		total.Add(total, w.evmify(tx.Amount))
+	}
+	return total
+}
+
+// warnUnlimitedAllowances logs a warning for each bridge contract that still
+// has an unlimited allowance on this wallet's token. Earlier versions approved
+// bridges that way, and such an allowance stays until it is revoked.
+func (w *assetWallet) warnUnlimitedAllowances(ctx context.Context, bridges map[string]bridge) {
+	for name, bridge := range bridges {
+		if !bridge.requiresBridgeContractApproval(w.assetID) {
+			continue
+		}
+		allowance, err := bridge.bridgeContractAllowance(ctx, w.assetID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			w.log.Debugf("Error checking the allowance of the %s bridge: %v", name, err)
+			continue
+		}
+		if allowance.Cmp(unlimitedAllowanceFloor) >= 0 {
+			w.log.Warnf("The %s bridge contract has an unlimited allowance and could spend the whole %s balance at any time. "+
+				"Revoke it with /api/unapprovebridgecontract.", name, util.BipIDSymbol(w.assetID))
+		}
+	}
+}
+
 // bridgeContractApprovalStatus reports whether the bridge contract may spend
-// amt of the token. Approvals are made for the amount of one bridge, which
-// the bridge then spends, so amt is the amount about to be bridged.
-func (w *assetWallet) bridgeContractApprovalStatus(ctx context.Context, bridge bridge, amt uint64) (asset.ApprovalStatus, error) {
+// amt of the token, on top of what the wallet's unmined bridges will spend.
+// The status is pending when the allowance covers amt only without them.
+func (w *assetWallet) bridgeContractApprovalStatus(ctx context.Context, bridge bridge, bridgeName string, amt uint64) (asset.ApprovalStatus, error) {
 	if w.assetID == w.baseChainID || !bridge.requiresBridgeContractApproval(w.assetID) {
 		return asset.Approved, nil
 	}
+	// Any allowance covers zero, so a request that leaves the amount out
+	// would always be answered with Approved.
+	if amt == 0 {
+		return asset.NotApproved, errors.New("no amount to check the approval for")
+	}
+	// Read before the allowance: a bridge mined in between is then counted
+	// twice, which reports pending, and not missed.
+	unmined := w.unminedBridged(bridgeName)
 	allowance, _, pending, err := w.bridgeAllowance(ctx, bridge)
 	if err != nil {
 		return asset.NotApproved, err
@@ -1752,10 +1819,15 @@ func (w *assetWallet) bridgeContractApprovalStatus(ctx context.Context, bridge b
 	if pending {
 		return asset.Pending, nil
 	}
-	if allowance.Cmp(w.evmify(amt)) >= 0 {
+	need := w.evmify(amt)
+	switch {
+	case allowance.Cmp(new(big.Int).Add(need, unmined)) >= 0:
 		return asset.Approved, nil
+	case allowance.Cmp(need) >= 0:
+		return asset.Pending, nil
+	default:
+		return asset.NotApproved, nil
 	}
-	return asset.NotApproved, nil
 }
 
 // BridgeContractApprovalStatus returns whether the bridge contract has been
@@ -1766,7 +1838,7 @@ func (w *assetWallet) BridgeContractApprovalStatus(ctx context.Context, bridgeNa
 	if !ok {
 		return asset.NotApproved, fmt.Errorf("bridge %s not found", bridgeName)
 	}
-	return w.bridgeContractApprovalStatus(ctx, bridge, amt)
+	return w.bridgeContractApprovalStatus(ctx, bridge, bridgeName, amt)
 }
 
 // setBridgeAllowance sends a transaction setting the bridge contract's
@@ -1826,18 +1898,21 @@ func (w *assetWallet) setBridgeAllowance(ctx context.Context, bridge bridge, bri
 }
 
 // approveBridgeContract allows the bridge contract to spend amt of the token,
-// the amount of the bridge about to be made. It never grants more: an
-// unlimited allowance would let the contract, which can be upgraded, take the
-// whole balance at any later time. An allowance that is already set but too
+// which may cover one bridge or several. It is never unlimited: that would let
+// the contract, which can be upgraded, take the whole balance at any later
+// time. An allowance that is already set but too
 // small must be revoked first. Some tokens, USDT among them, refuse to change
 // one allowance to another without zero between.
-func (w *assetWallet) approveBridgeContract(ctx context.Context, bridge bridge, amt uint64, onConfirm func()) (string, error) {
+func (w *assetWallet) approveBridgeContract(ctx context.Context, bridge bridge, bridgeName string, amt uint64, onConfirm func()) (string, error) {
+	w.bridgeMtx.Lock()
+	defer w.bridgeMtx.Unlock()
 	if amt == 0 {
 		return "", fmt.Errorf("no amount to approve")
 	}
 	if w.assetID == w.baseChainID || !bridge.requiresBridgeContractApproval(w.assetID) {
 		return "", fmt.Errorf("bridge contract needs no approval for this asset")
 	}
+	unmined := w.unminedBridged(bridgeName)
 	allowance, bridgeAddr, pending, err := w.bridgeAllowance(ctx, bridge)
 	if err != nil {
 		return "", fmt.Errorf("error checking approval status: %w", err)
@@ -1846,6 +1921,9 @@ func (w *assetWallet) approveBridgeContract(ctx context.Context, bridge bridge, 
 		return "", fmt.Errorf("approval is already pending")
 	}
 	amount := w.evmify(amt)
+	if unmined.Sign() > 0 && allowance.Cmp(new(big.Int).Add(amount, unmined)) < 0 {
+		return "", fmt.Errorf("a bridge that spends the current approval is not mined yet")
+	}
 	if allowance.Cmp(amount) >= 0 {
 		return "", fmt.Errorf("bridge contract is already approved for this amount")
 	}
@@ -1863,11 +1941,13 @@ func (w *assetWallet) ApproveBridgeContract(ctx context.Context, bridgeName stri
 	if !ok {
 		return "", fmt.Errorf("bridge %s not found", bridgeName)
 	}
-	return w.approveBridgeContract(ctx, bridge, amt, onConfirm)
+	return w.approveBridgeContract(ctx, bridge, bridgeName, amt, onConfirm)
 }
 
 // unapproveBridgeContract sets the bridge contract's allowance to zero.
 func (w *assetWallet) unapproveBridgeContract(ctx context.Context, bridge bridge, onConfirm func()) (string, error) {
+	w.bridgeMtx.Lock()
+	defer w.bridgeMtx.Unlock()
 	if w.assetID == w.baseChainID || !bridge.requiresBridgeContractApproval(w.assetID) {
 		return "", fmt.Errorf("bridge contract needs no approval for this asset")
 	}
@@ -1900,10 +1980,16 @@ func (w *assetWallet) initiateBridge(ctx context.Context, amt uint64, dest uint3
 		return "", fmt.Errorf("bridge %s not found", bridgeName)
 	}
 
+	w.bridgeMtx.Lock()
+	defer w.bridgeMtx.Unlock()
+
 	// Check that the bridge contract may spend the amount.
-	approvalStatus, err := w.bridgeContractApprovalStatus(ctx, bridge, amt)
+	approvalStatus, err := w.bridgeContractApprovalStatus(ctx, bridge, bridgeName, amt)
 	if err != nil {
 		return "", fmt.Errorf("error checking approval status: %w", err)
+	}
+	if approvalStatus == asset.Pending {
+		return "", fmt.Errorf("an approval of the bridge contract, or a bridge that spends it, is not mined yet")
 	}
 	if approvalStatus != asset.Approved {
 		return "", fmt.Errorf("bridge contract is not approved for this amount")
