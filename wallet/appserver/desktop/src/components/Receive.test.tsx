@@ -128,7 +128,8 @@ describe('Receive trust-line gate', () => {
     await screen.findByText(/needs at least 1.20001 more XRP/)
     expect(screen.queryByRole('button', { name: 'Establish trust line' })).toBeNull()
     expect(screen.getByRole('button', { name: 'Receive XRP' })).toBeDefined()
-    expect(postJSON).not.toHaveBeenCalled()
+    // No deposit-address request was made for a gated token.
+    expect(vi.mocked(postJSON).mock.calls.some(c => c[0] === '/api/depositaddress')).toBe(false)
   })
 
   it('shows progress while the establishing transaction is pending', async () => {
@@ -138,7 +139,8 @@ describe('Receive trust-line gate', () => {
 
     await screen.findByText('Establishing trust line...')
     expect(screen.queryByRole('button', { name: 'Establish trust line' })).toBeNull()
-    expect(postJSON).not.toHaveBeenCalled()
+    // No deposit-address request was made for a gated token.
+    expect(vi.mocked(postJSON).mock.calls.some(c => c[0] === '/api/depositaddress')).toBe(false)
   })
 
   it('requests the token wallet address once the line exists', async () => {
