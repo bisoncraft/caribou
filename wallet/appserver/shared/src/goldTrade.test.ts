@@ -1,8 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import app from './application'
-import { loadLocale } from './intl'
 import { SupportedAsset } from './registry'
-import { goldEnglishStrings, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
 import { IntentsAsset, IntentsSwap } from './intents'
 import { cannotPayFee } from './swap'
 import { leafView, rungName, weightUnit } from './gold'
@@ -14,11 +13,7 @@ import { newRung } from './goldSeries'
 import State from './state'
 import { act, renderHook } from '@testing-library/react'
 
-const english = goldEnglishStrings()
-
-vi.mock('./http', () => ({
-  postJSON: vi.fn(async () => english)
-}))
+const english = englishStrings()
 
 const ethID = 60
 const usdcID = 60003
@@ -75,7 +70,7 @@ const catalog = [
 ]
 
 beforeAll(async () => {
-  await loadLocale('en-US', 'gold-trade-test', true)
+  await loadTestLocale(english)
 })
 
 beforeEach(() => {
@@ -245,6 +240,18 @@ describe('aboutTime', () => {
     expect(aboutTime(60 * 89)).toBe('about 89 minutes')
     expect(aboutTime(60 * 95)).toBe('about 2 hours')
     expect(aboutTime(60 * 60 * 1.2)).toBe('about 72 minutes')
+  })
+
+  it('takes the English form by English rules in a language with one plural category', async () => {
+    // Chinese rules call every count "other", which once gave "about 1 minutes".
+    await loadTestLocale(english, 'zh-CN')
+    try {
+      expect(aboutTime(50)).toBe('about a minute')
+      expect(aboutTime(60 * 95)).toBe('about 2 hours')
+      expect(aboutTime(120)).toBe('about 2 minutes')
+    } finally {
+      await loadTestLocale(english)
+    }
   })
 })
 

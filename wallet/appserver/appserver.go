@@ -33,6 +33,7 @@ import (
 	"github.com/bisoncraft/caribou/util/encrypt"
 	pi "github.com/bisoncraft/caribou/util/politeia/pitypes"
 	"github.com/bisoncraft/caribou/util/version"
+	"github.com/bisoncraft/caribou/wallet/appserver/locales"
 	"github.com/bisoncraft/caribou/wallet/asset"
 	"github.com/bisoncraft/caribou/wallet/core"
 	"github.com/bisoncraft/caribou/wallet/db"
@@ -475,10 +476,7 @@ func New(cfg *Config) (*AppServer, error) {
 
 	lang := cfg.Core.Language()
 
-	langs := make([]string, 0, len(localesMap))
-	for l := range localesMap {
-		langs = append(langs, l)
-	}
+	langs := locales.Languages()
 
 	capToken := cfg.CapabilityToken
 	if capToken == "" && cfg.CapabilityGate {

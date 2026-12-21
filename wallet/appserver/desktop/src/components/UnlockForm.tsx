@@ -47,7 +47,7 @@ export default function UnlockForm ({ setUnlocked }: UnlockedFormParams) {
       <form className="modal form-width-250" onSubmit={onSubmit}>
         <header>
           <img className="logo-full small me-2" />
-          <span>{t('Welcome Back!')}</span>
+          <span>{t('Welcome back')}</span>
         </header>
         <div className="flex-center px-3">
           <PasswordInput

@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { postJSON } from '@caribou/shared/http'
 import app from '@caribou/shared/application'
 import { ApprovalStatus, TrustlineState, traitReceiverLister } from '@caribou/shared/registry'
-import { makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import Receive from './Receive'
 
 vi.mock('@caribou/shared/http', () => ({ postJSON: vi.fn() }))
@@ -35,6 +35,11 @@ function setUpXrp (trustline: TrustlineState, xrpBalance = 5e6) {
 }
 
 const noLine = (shortfall: number): TrustlineState => ({ status: ApprovalStatus.NotApproved, reserve: 2e5, shortfall })
+
+// The wording assertions read the shipped English dictionary.
+beforeAll(async () => {
+  await loadTestLocale(englishStrings())
+})
 
 beforeEach(() => {
   resetApp()

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { resetApp } from '@caribou/shared/testUtils'
+import { loadTestLocale, resetApp } from '@caribou/shared/testUtils'
+import { resetLocale } from '@caribou/shared/intl'
 import Sidebar from './Sidebar'
 
 beforeEach(() => {
@@ -33,6 +34,30 @@ describe('Sidebar', () => {
     expect(toggle.getAttribute('aria-label')).toBe('Collapse')
     // The expanded width is content-measured and applied as an inline var.
     expect(document.body.style.getPropertyValue('--sidebar-width')).toMatch(/px$/)
+  })
+
+  it('labels the page buttons, as a title only while collapsed, reading the labels at render', async () => {
+    const pages = ['Portfolio', 'Gold', 'Activity', 'Networks']
+    const buttons = () => Array.from(document.querySelectorAll('.sidebar-btn')).slice(0, pages.length)
+    const spans = () => buttons().map(b => b.querySelector('.sidebar-label')!.textContent)
+    const titles = () => buttons().map(b => b.getAttribute('title'))
+
+    const { rerender } = render(<Sidebar />)
+    expect(spans()).toEqual(pages)
+    expect(titles()).toEqual([null, null, null, null])
+
+    fireEvent.click(screen.getByRole('button', { name: /collapse/i }))
+    expect(titles()).toEqual(pages)
+
+    await loadTestLocale({ Portfolio: 'Portfel', Gold: 'Złoto', Activity: 'Aktywność', Networks: 'Sieci' }, 'pl-PL')
+    try {
+      rerender(<Sidebar />)
+      const polish = ['Portfel', 'Złoto', 'Aktywność', 'Sieci']
+      expect(spans()).toEqual(polish)
+      expect(titles()).toEqual(polish)
+    } finally {
+      resetLocale()
+    }
   })
 
   it('restores the persisted collapsed state on mount', () => {

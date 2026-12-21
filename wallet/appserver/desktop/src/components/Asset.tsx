@@ -280,7 +280,7 @@ export default function Asset ({ ticker }: AssetParams) {
             </button>
             <button
               type="button" className="round-btn p-0 border-0 icon-40 flex-center has-tip ms-2"
-              aria-label={swapAvailable ? t('Swap') : tvar('No swap route is available for {{ ticker }}.', { ticker: ta.ticker })}
+              aria-label={swapAvailable ? t('Swap') : tvar('swap_no_route', { ticker: ta.ticker })}
               disabled={!swapAvailable}
               onClick={() => app.setForm({ form: 'swap', data: {} })}
             >
@@ -297,8 +297,8 @@ export default function Asset ({ ticker }: AssetParams) {
             <div key={v.assetID} className="asset-notice d-flex align-items-center fs13 px-3 py-2 mb-3">
               <span className="flex-grow-1">
                 {tl.status === ApprovalStatus.Pending
-                  ? tvar('The {{ token }} trust line on {{ network }} is being established.', { token: ta.ticker, network: net?.name ?? '' })
-                  : tvar('{{ token }} on {{ network }} cannot receive deposits until a trust line is established.', { token: ta.ticker, network: net?.name ?? '' })}
+                  ? tvar('trustline_pending', { token: ta.ticker, network: net?.name ?? '' })
+                  : tvar('trustline_required', { token: ta.ticker, network: net?.name ?? '' })}
               </span>
               {tl.status !== ApprovalStatus.Pending && (
                 <button
@@ -325,7 +325,7 @@ export default function Asset ({ ticker }: AssetParams) {
 
         {hasUnavailable && (
           <div className="network-section">
-            <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('BALANCE')}</div>
+            <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('Balance')}</div>
             <div className="network-stat d-flex justify-content-between align-items-center fs14 border-bottom">
               <span className="grey fs13">{t('Available')}</span>
               <span className="mono">{Doc.formatConventionalValue(ta.avail, ta.precision)} {ta.ticker}</span>
@@ -347,7 +347,7 @@ export default function Asset ({ ticker }: AssetParams) {
 
         {isMultiNet && (
           <div className="network-section">
-            <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('NETWORK BALANCES')}</div>
+            <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('Network balances')}</div>
             {ta.variants.map(v => {
               const netAsset = networkAsset(v)
               const vConvFactor = v.ui.conventional.conversionFactor
@@ -377,7 +377,7 @@ export default function Asset ({ ticker }: AssetParams) {
         )}
 
         <div className="network-section">
-          <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('TRANSACTIONS')}</div>
+          <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('Transactions')}</div>
           {loadingTxns
             ? <div className="flex-center py-4"><Spinner size={20} /></div>
             : txItems.length === 0

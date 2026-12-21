@@ -1,5 +1,5 @@
 import { useState, useEffect, FormEvent, ReactNode } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural, tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { getJSON, postJSON } from '@caribou/shared/http'
 import { passwordTooShort, passwordMinLengthArgs } from '@caribou/shared/password'
@@ -45,11 +45,12 @@ interface SelectValueProps<T extends string | number> {
   options: { value: T, label: string }[]
   onChange: (v: T) => void
   label: string
+  disabled?: boolean
 }
 
 // SelectValue shows the current choice with a chevron over an invisible
 // native select, so the platform picker opens on tap.
-function SelectValue<T extends string | number> ({ value, options, onChange, label }: SelectValueProps<T>) {
+function SelectValue<T extends string | number> ({ value, options, onChange, label, disabled }: SelectValueProps<T>) {
   const current = options.find(o => o.value === value)
   return (
     <span className='select-val'>
@@ -57,6 +58,7 @@ function SelectValue<T extends string | number> ({ value, options, onChange, lab
       <select
         value={String(value)}
         aria-label={label}
+        disabled={disabled}
         onChange={e => {
           const o = options.find(x => String(x.value) === e.target.value)
           if (o) onChange(o.value)
@@ -69,15 +71,15 @@ function SelectValue<T extends string | number> ({ value, options, onChange, lab
 }
 
 function LanguageRow () {
-  const [lang, langs, change] = useLocale()
+  const [lang, langs, change, switching] = useLocale()
   if (langs.length === 0) return null
   return (
     <div className='srow'>
       <div className='grow'>
         <div className='st'>{t('Language')}</div>
-        <div className='sd'>{t('Applies across the app, including the unlock screen.')}</div>
+        <div className='sd'>{t('language_desc')}</div>
       </div>
-      <SelectValue value={lang} label={t('Language')} onChange={change} options={langs.map(l => ({ value: l, label: languageName(l) }))} />
+      <SelectValue value={lang} label={t('Language')} onChange={change} disabled={switching} options={langs.map(l => ({ value: l, label: languageName(l) }))} />
     </div>
   )
 }
@@ -127,7 +129,7 @@ function gateLabel (m: number): string {
 }
 function evictLabel (m: number): string {
   if (m === 0) return t('Never')
-  if (m % 60 === 0) return m === 60 ? t('1 hour') : tvar('{{ n }} hours', { n: String(m / 60) })
+  if (m % 60 === 0) return tplural('lock_keys_hours', m / 60, { n: String(m / 60) })
   return tvar('{{ n }} min', { n: String(m) })
 }
 
@@ -212,16 +214,16 @@ function BiometricRows ({ b }: { b: CaribouBridge }) {
   return (
     <>
       {canGate && (
-        <SettingRow title={t('Lock after')} desc={t('Ask for biometrics or the device passcode on return.')}>
+        <SettingRow title={t('Lock after')} desc={t('lock_after_desc')}>
           <SelectValue value={gateMin} label={t('Lock after')} onChange={g => save(g, evictMin)} options={gateOptions.map(m => ({ value: m, label: gateLabel(m) }))} />
         </SettingRow>
       )}
       {(available || enrolled) && (
-        <SettingRow title={t('Unlock with biometrics')} desc={t('Release keys with your fingerprint or face instead of typing your password.')}>
+        <SettingRow title={t('Unlock with biometrics')} desc={t('biometric_unlock_desc')}>
           <Toggle on={enrolled} onChange={toggleBio} label={t('Unlock with biometrics')} />
         </SettingRow>
       )}
-      <SettingRow title={t('Evict keys after')} desc={t('Clears keys from memory. Unlocking then needs biometrics or your password.')}>
+      <SettingRow title={t('Evict keys after')} desc={t('lock_keys_desc')}>
         <SelectValue value={evictMin} label={t('Evict keys after')} onChange={onEvictChange} options={EVICT_OPTIONS.map(m => ({ value: m, label: evictLabel(m) }))} />
       </SettingRow>
     </>
@@ -263,7 +265,7 @@ function SendPasswordRow () {
     <>
       <SettingRow
         title={t('Require password to send')}
-        desc={err ? <span className='err'>{err}</span> : t('Every send and swap will require your password.')}
+        desc={err ? <span className='err'>{err}</span> : t('send_requires_password_desc')}
       >
         <Toggle on={on} onChange={toggle} disabled={saving} label={t('Require password to send')} />
       </SettingRow>
@@ -415,7 +417,7 @@ function SeedSheet ({ onClose }: { onClose: () => void }) {
     >
       <div className='callout caution strong'>
         <Icon name='key' />
-        <span>{t('Anyone with these words controls this wallet\'s funds, on any device. Never photograph them or type them into another app.')}</span>
+        <span>{t('export_seed_warning')}</span>
       </div>
       {seed
         ? (

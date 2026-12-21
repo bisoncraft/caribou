@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import app from '@caribou/shared/application'
 import { postJSON } from '@caribou/shared/http'
 import { SupportedAsset } from '@caribou/shared/registry'
-import { makeAsset, makeUnitInfo, makeUser, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import AddAssetsSheet from './AddAssetsSheet'
 
 vi.mock('@caribou/shared/http', () => ({
@@ -29,6 +29,11 @@ function usdc (id: number, symbol: string, networkID: number): SupportedAsset {
     token: { networkID, name: 'USD Coin', unitInfo: makeUnitInfo('USDC', 1e6), definition: makeWalletDefinition(), contractAddress: '' }
   } as Partial<SupportedAsset>)
 }
+
+// The wording assertions read the shipped English dictionary.
+beforeAll(async () => {
+  await loadTestLocale(englishStrings())
+})
 
 beforeEach(() => {
   resetApp()
@@ -65,5 +70,22 @@ describe('AddAssetsSheet focused on one asset', () => {
     expect(within(sheet).getByText('A note.')).toBeInTheDocument()
     expect(within(sheet).getByRole('button', { name: 'Not now' })).toBeInTheDocument()
     expect(within(sheet).getByRole('button', { name: 'Add it' })).toBeInTheDocument()
+  })
+})
+
+describe('AddAssetsSheet network picker', () => {
+  // The button counts the networks selected: Ethereum, the priority network,
+  // starts selected.
+  it('counts the networks selected on the activate button', () => {
+    render(<AddAssetsSheet onClose={vi.fn()} />)
+    const sheet = screen.getByRole('dialog')
+    fireEvent.click(within(sheet).getByText('USD Coin'))
+    expect(within(sheet).getByRole('button', { name: 'Activate on 1 network' })).toBeDefined()
+    fireEvent.click(within(sheet).getByRole('checkbox', { name: /Polygon/ }))
+    expect(within(sheet).getByRole('button', { name: 'Activate on 2 networks' })).toBeDefined()
+    fireEvent.click(within(sheet).getByRole('checkbox', { name: /Polygon/ }))
+    fireEvent.click(within(sheet).getByRole('checkbox', { name: /Ethereum/ }))
+    const none = within(sheet).getByRole('button', { name: 'Activate on 0 networks' })
+    expect(none.hasAttribute('disabled')).toBe(true)
   })
 })

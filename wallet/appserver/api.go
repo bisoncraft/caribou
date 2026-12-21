@@ -18,6 +18,7 @@ import (
 	"github.com/bisoncraft/caribou/util/encode"
 	"github.com/bisoncraft/caribou/util/encrypt"
 	pi "github.com/bisoncraft/caribou/util/politeia/pitypes"
+	"github.com/bisoncraft/caribou/wallet/appserver/locales"
 	"github.com/bisoncraft/caribou/wallet/asset"
 	"github.com/bisoncraft/caribou/wallet/core"
 	"github.com/bisoncraft/caribou/wallet/db"
@@ -539,26 +540,29 @@ func (s *AppServer) apiValidateSeed(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, simpleAck())
 }
 
+// apiLocale answers with the UI dictionary for the requested language: a flat
+// JSON object from key to text. The bytes are written as they are, since
+// writeJSON would decode nothing but re-marshal them.
 func (s *AppServer) apiLocale(w http.ResponseWriter, r *http.Request) {
 	var lang string
 	if !readPost(w, r, &lang) {
 		return
 	}
-	m, found := localesMap[lang]
-	if !found {
-		s.writeAPIError(w, fmt.Errorf("no locale for language %q", lang))
+	b, err := dictionary(lang)
+	if err != nil {
+		if errors.Is(err, locales.ErrUnknownLanguage) {
+			s.writeAPIError(w, fmt.Errorf("no locale for language %q", lang))
+			return
+		}
+		log.Errorf("Error building the %q dictionary: %v", lang, err)
+		writeJSONWithStatus(w, apiErrorResponse(errors.New("the dictionary could not be loaded")), http.StatusInternalServerError)
 		return
 	}
-	resp := make(map[string]string)
-	for translationID, defaultTranslation := range localesMap["en-US"] {
-		t, found := m[translationID]
-		if !found {
-			t = defaultTranslation
-		}
-		resp[translationID] = t.T
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(b); err != nil {
+		log.Errorf("Write error: %v", err)
 	}
-
-	writeJSON(w, resp)
 }
 
 func (s *AppServer) apiSetLocale(w http.ResponseWriter, r *http.Request) {

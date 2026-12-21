@@ -1,5 +1,5 @@
 import { useState, FormEvent } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural, tvar } from '@caribou/shared/intl'
 import PasswordInput from './PasswordInput'
 import LocaleSelector from './LocaleSelector'
 import Spinner from './Spinner'
@@ -93,7 +93,7 @@ const PasswordForm = ({ setRegistered, setUsingSeed, setSeed, seed }: PasswordFo
         </div>
         <div>
           <PasswordInput
-            placeholder={t('password again')}
+            placeholder={t('Password again')}
             onChange={(e) => { setPW2(e.target.value); if (err) setErr('') }}
             value={pw2}
             disabled={submitting}
@@ -179,7 +179,7 @@ export const SeedInput = ({ setSeed, setUsingSeed }: SeedInputParams) => {
         />
       </div>
       <div className={`px-3 pt-1 fs12 text-center ${wordCount === 0 ? 'o-0' : ''}`}>
-        {wordCount} {wordCount === 1 ? t('word') : t('words')}
+        {tplural('seed_word_count', wordCount, { n: String(wordCount) })}
       </div>
       <div className="px-3 pt-1" aria-live="polite">
         {err && (

@@ -51,7 +51,7 @@ function GoldHeld ({ screen, unit, setUnit }: HeldProps) {
       <header className="d-flex align-items-end justify-content-between gold-wrap">
         <div className="gold-intro">
           <h1 className="fs28 demi m-0">{t('Gold')}</h1>
-          <p className="grey mt-2 mb-0">{t('PAX Gold and Tether Gold. Each token stands for one troy ounce of gold that its issuer keeps in a vault.')}</p>
+          <p className="grey mt-2 mb-0">{t('about_gold_tokens')}</p>
         </div>
         <div className="d-flex align-items-center">
           <button type="button" className="feature demi px-4 py-2" onClick={openBuyGold}>{t('Buy gold')}</button>

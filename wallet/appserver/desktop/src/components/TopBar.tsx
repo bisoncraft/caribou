@@ -30,32 +30,32 @@ export default function TopBar () {
           <div className="topbar-total d-flex flex-column align-items-end me-4 pointer hoverbg br5"
             onClick={() => app.loadPage('portfolio')}>
             <span className="topbar-total-value">{totalDisplay}</span>
-            <span className="topbar-total-label">{t('TOTAL VALUE')}</span>
+            <span className="topbar-total-label">{t('Total value')}</span>
           </div>
         )}
 
         <button type="button" className="topbar-action-btn flex-center flex-column noborder"
           onClick={() => app.setForm({ form: 'receive', data: {} })}>
           <span className="ico-qrcode fs24" />
-          <span className="topbar-action-label">{t('RECEIVE')}</span>
+          <span className="topbar-action-label">{t('Receive')}</span>
         </button>
 
         <button type="button" className="topbar-action-btn flex-center flex-column noborder"
           onClick={() => app.setForm({ form: 'send', data: {} })}>
           <span className="ico-send fs24" />
-          <span className="topbar-action-label">{t('SEND')}</span>
+          <span className="topbar-action-label">{t('Send')}</span>
         </button>
 
         <button type="button" className="topbar-action-btn flex-center flex-column noborder"
           onClick={() => app.setForm({ form: 'swap', data: {} })}>
           <span className="ico-swap fs24" />
-          <span className="topbar-action-label">{t('SWAP')}</span>
+          <span className="topbar-action-label">{t('Swap')}</span>
         </button>
 
         <button type="button" className="topbar-action-btn flex-center flex-column noborder"
           onClick={() => app.loadPage('settings')}>
           <span className="ico-gear fs24" />
-          <span className="topbar-action-label">{t('SETTINGS')}</span>
+          <span className="topbar-action-label">{t('Settings')}</span>
         </button>
       </div>
     </div>

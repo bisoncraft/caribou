@@ -1,26 +1,33 @@
-import { useState } from 'react'
 import app from '@caribou/shared/application'
 
+// LocaleSelector shows the installed language and switches it, offering the
+// languages the server has a dictionary for. It is disabled while a switch
+// runs; app.changeLocale re-renders the app when the switch starts and ends,
+// so the selection always reads the installed language.
 export default function LocaleSelector () {
-  const [lang, setLang] = useState<string>(app.lang)
+  const disabled = app.switching
+  // The server's list is sorted by tag; the menu is sorted by name.
+  const langs = [...(app.langs ?? [])].sort((a, b) => languageName(a).localeCompare(languageName(b)))
 
   const changeLanguage = async (newLang: string) => {
-    await app.changeLocale(newLang)
-    app.reRender()
-    setLang(newLang)
+    try {
+      await app.changeLocale(newLang)
+    } catch (e) {
+      console.error(`switching to ${newLang} failed:`, e)
+    }
   }
 
   return (
     <div className="form-input-bg flex-center form-input-bg p-2 pointer hoverbg"
       onClick={(e) => {
         const select = e.currentTarget.querySelector('select')
-        if (e.target === select) return
+        if (disabled || e.target === select) return
         select.showPicker()
       }}>
-      <select className="pointer" onChange={(e) => changeLanguage(e.target.value)} value={lang}>
-        {Object.keys(localeData).map((key) => (
+      <select className="pointer" onChange={(e) => changeLanguage(e.target.value)} value={app.lang} disabled={disabled}>
+        {langs.map((key) => (
           <option key={key} value={key}>
-            {localeData[key].flag} {localeData[key].name}
+            {localeData[key] ? `${localeData[key].flag} ${localeData[key].name}` : key}
           </option>
         ))}
       </select>
@@ -35,7 +42,9 @@ interface LangData {
   flag: string
 }
 
-const localeData: Record<string, LangData> = {
+// localeData names each language in its own language, with a flag. A tag the
+// table lacks is shown as the tag.
+export const localeData: Record<string, LangData> = {
   'en-US': {
     name: 'English',
     flag: '🇺🇸' // Not 🇬🇧. MURICA!
@@ -61,3 +70,5 @@ const localeData: Record<string, LangData> = {
     flag: '🇪🇬' // Egypt I guess
   }
 }
+
+const languageName = (tag: string) => localeData[tag]?.name ?? tag

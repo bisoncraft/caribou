@@ -1,9 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import app from '@caribou/shared/application'
 import { WalletTransaction } from '@caribou/shared/registry'
 import { TxType, TxRowItem } from '@caribou/shared/tx'
-import { makeAsset, makeUser, makeWallet, resetApp } from '@caribou/shared/testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUser, makeWallet, resetApp } from '@caribou/shared/testUtils'
 import { IntentsSwap } from '@caribou/shared/intents'
 import TxRow from './TxRow'
 
@@ -32,6 +32,11 @@ function setUp (): TxRowItem {
   return { tx, ta, variant, swapRelation: { swap, role: 'deposit' } }
 }
 
+// The badge is found by its English label.
+beforeAll(async () => {
+  await loadTestLocale(englishStrings())
+})
+
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
@@ -58,7 +63,7 @@ describe('TxRow keyboard activation', () => {
     // Space) to open the swap.
     const item = setUp()
     render(<TxRow item={item} />)
-    const badge = screen.getByRole('button', { name: /cross-chain swap/ })
+    const badge = screen.getByRole('button', { name: 'Part of a cross-chain swap — click for details' })
 
     expect(fireEvent.keyDown(badge, { key: 'Enter' })).toBe(true)
     expect(fireEvent.keyDown(badge, { key: ' ' })).toBe(true)

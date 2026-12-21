@@ -23,13 +23,49 @@ import { TickerAsset, normalizedTicker } from './assets'
 import Doc from './doc'
 import State from './state'
 import ws from './ws'
-import { loadLocale } from './intl'
+import { installLocale, loadLocale } from './intl'
+
+// bootDeadlineMS bounds startup and a language switch. No hang of the
+// requests involved is known; the bound exists because the loading screen and
+// a disabled language selector have no other way out.
+export const bootDeadlineMS = 30_000
+
+// bootFailureText is the failure screen's copy. It is fixed English because the
+// screen can show before any dictionary is installed.
+export const bootFailureText = { message: 'Could not load Caribou.', retry: 'Retry' }
+
+// withDeadline settles with p, or rejects once ms have passed. It does not
+// cancel p; the caller applies p's result only after it wins. Startup races
+// reads alone. changeLocale is the exception: it races the /api/setlocale
+// POST, which a timeout does not stop, so the server's language can still
+// change after the switch has failed, even after a later switch. A POST that
+// succeeds before the dictionary load fails also leaves the server's language
+// changed while the old dictionary stays installed, until a refresh that sees
+// the new language, or another switch, installs a matching dictionary.
+function withDeadline<T> (p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer within ${ms / 1000} seconds`)), ms)
+  })
+  return Promise.race([p, deadline]).finally(() => clearTimeout(timer))
+}
 
 export class Application {
   user: User | null
-  commitHash: string
+  // commitHash is the build's VCS revision, or '' when the server does not
+  // report one (release builds have none). It is only logged.
+  commitHash = ''
   langs: string[]
+  // lang is the language of the installed dictionary. It changes only when a
+  // dictionary is installed.
   lang: string
+  // switching is true while a user-initiated language switch runs; the
+  // language selectors are disabled meanwhile. switchEpoch counts switches
+  // and refreshSeq counts /api/user refreshes, so a refresh can tell whether
+  // a switch or a newer refresh has started since it did.
+  switching = false
+  switchEpoch = 0
+  refreshSeq = 0
   // appVersion is the user-facing app version (e.g. "0.1.0"), or '' from a
   // server that predates reporting it.
   appVersion = ''
@@ -60,6 +96,7 @@ export class Application {
     this.noteReceivers = {}
     this.setForm = () => { }
     this.onSessionEnd = () => { }
+    this.reRender = () => { }
 
     // Loggers can be enabled by setting a truthy value to the loggerID using
     // enableLogger. Settings are stored across sessions. See docstring for the
@@ -103,11 +140,30 @@ export class Application {
     window.user = () => this.user
   }
 
+  /*
+   * boot loads what the shells need before leaving their loading state: a
+   * valid app state whose language is one the server offers, and that
+   * language's dictionary. Both are fetched and checked before anything is
+   * applied, within bootDeadlineMS, and then applied together; it throws if
+   * either fails. Build info is requested alongside but neither waited for
+   * nor required.
+   */
+  async boot (): Promise<AppState> {
+    this.fetchBuildInfo()
+    const { state, dict } = await withDeadline(stageBoot(), bootDeadlineMS)
+    this.applyAppState(state)
+    installLocale(dict)
+    this.lang = state.lang
+    return state
+  }
+
+  /*
+   * start registers the app's routes and handlers and loads the first page.
+   * It runs once, after boot, so the socket opens with its routes in place.
+   */
   async start (pageLoaded: (d: PageData) => void, reRender: () => void) {
     this.pageLoaded = pageLoaded
     this.reRender = reRender
-    await this.fetchBuildInfo()
-    console.log('Caribou, Build', this.commitHash.substring(0, 8))
 
     // The socket itself is opened by syncSocket once a session exists; the
     // route registration survives disconnects, so it is only done here.
@@ -126,6 +182,8 @@ export class Application {
       this.loadPage(page, e.state.data, true)
     })
 
+    this.syncSocket()
+
     const page = pageFromURL()
     const lastState = window.history.state
     if (lastState?.page === page) { // probably a refresh
@@ -133,7 +191,9 @@ export class Application {
     } else this.loadPage(page)
   }
 
-  async loadPage (page: string, data?: any, skipPush?: boolean) {
+  // loadPage is synchronous so that a failure, such as pushState throwing,
+  // reaches the caller; app.start's caller turns one into the failure screen.
+  loadPage (page: string, data?: any, skipPush?: boolean) {
     const url = new URL(`/${page}`, window.location.origin)
     if (!skipPush) {
       window.history.pushState({ page: page, data: data }, '', url.toString())
@@ -149,29 +209,70 @@ export class Application {
 
   async fetchBuildInfo () {
     const resp = await getJSON('/api/buildinfo')
-    if (!resp.ok) return
-    this.commitHash = resp.revision
+    this.commitHash = resp.ok && typeof resp.revision === 'string' ? resp.revision : ''
+    console.log('Caribou, Build', this.commitHash.substring(0, 8))
   }
 
+  /*
+   * fetchAppState refreshes the session state from the server. The session is
+   * processed first and in full. If the server's language differs from the
+   * installed one, its dictionary is then loaded in the background, not
+   * awaited, so a slow load cannot delay the session's handling.
+   *
+   * A failed request says nothing of the session: it is returned as is, and
+   * the last good state and the socket are left alone, so a later answer
+   * without a user still counts as the session ending. Callers must check
+   * ok before using the answer.
+   */
   async fetchAppState (): Promise<AppState> {
+    const seq = ++this.refreshSeq
+    const switchingAtStart = this.switching
+    const epoch = this.switchEpoch
     const r = await getJSON('/api/user')
+    if (!r.ok) return r
+    const sessionEnded = this.authed && !r.user
+    this.applyAppState(r)
+    this.syncSocket()
+    if (sessionEnded) this.onSessionEnd(r)
+    if (typeof r.lang === 'string' && r.lang !== this.lang) {
+      // A refresh that began during a switch may hold the language from before
+      // it, and one overtaken by a switch or a newer refresh is stale. A switch
+      // running now either began before this refresh or changed the epoch.
+      const current = () => !switchingAtStart && epoch === this.switchEpoch && seq === this.refreshSeq
+      this.reloadLocale(r.lang, current)
+    }
+    return r
+  }
+
+  // applyAppState takes an /api/user answer's session state. The language is
+  // not part of it: lang changes only when its dictionary is installed.
+  applyAppState (r: AppState) {
     const needsTickers = r.user && !this.user
-    // A failed request has no user either, but says nothing of the session.
-    const sessionEnded = r.ok && this.authed && !r.user
     this.user = r.user
     this.inited = r.inited
     this.authed = Boolean(r.user)
-    if (r.lang !== this.lang) {
-      await loadLocale(r.lang, this.commitHash, false)
-    }
-    this.lang = r.lang
     this.langs = r.langs
     if (r.appSettings) this.appSettings = r.appSettings
     this.appVersion = r.appVersion ?? ''
     if (needsTickers) this.prepareTickerAssets()
-    this.syncSocket()
-    if (sessionEnded) this.onSessionEnd(r)
-    return r
+  }
+
+  // reloadLocale loads lang's dictionary and installs it if current() still
+  // holds both before the load and after it. A failure leaves the installed
+  // dictionary in place for the next refresh to retry.
+  async reloadLocale (lang: string, current: () => boolean) {
+    if (!current()) return
+    let dict: Record<string, string>
+    try {
+      dict = await loadLocale(lang)
+    } catch (e) {
+      console.error(`loading the ${lang} dictionary failed:`, e)
+      return
+    }
+    if (!current()) return
+    installLocale(dict)
+    this.lang = lang
+    this.reRender()
   }
 
   /*
@@ -199,10 +300,30 @@ export class Application {
     return r
   }
 
+  /*
+   * changeLocale switches the app language: the server's setting, then the
+   * dictionary. One switch runs at a time and a call made during one is
+   * ignored. It throws if the server rejects the language or the dictionary
+   * cannot be loaded within bootDeadlineMS, leaving the installed language in
+   * place.
+   */
   async changeLocale (lang: string) {
-    await postJSON('/api/setlocale', lang)
-    await loadLocale(lang, this.commitHash, false)
-    this.lang = lang
+    if (this.switching) return
+    this.switching = true
+    this.switchEpoch++
+    this.reRender()
+    try {
+      const dict = await withDeadline((async () => {
+        const r = await postJSON('/api/setlocale', lang)
+        if (!r.ok) throw new Error(r.msg || r.errMsg || `language ${lang} rejected`)
+        return loadLocale(lang)
+      })(), bootDeadlineMS)
+      installLocale(dict)
+      this.lang = lang
+    } finally {
+      this.switching = false
+      this.reRender()
+    }
   }
 
   async fetchUser (): Promise<User | null> {
@@ -503,6 +624,22 @@ export class Application {
 
 function randomKey (): string {
   return Math.random().toString(36).substring(2, 18)
+}
+
+/*
+ * stageBoot fetches and checks the startup state without applying any of it:
+ * an ok /api/user answer whose language is a string the server lists, and
+ * that language's dictionary. It has no side effects, so it can race a
+ * deadline whose loser keeps running.
+ */
+async function stageBoot (): Promise<{ state: AppState, dict: Record<string, string> }> {
+  const state = await getJSON('/api/user')
+  if (!state.ok) throw new Error(`app state request failed: ${state.errMsg || state.msg || 'unknown error'}`)
+  if (typeof state.lang !== 'string' || !Array.isArray(state.langs) || !state.langs.includes(state.lang)) {
+    throw new Error(`app state has no supported language: ${JSON.stringify(state.lang)}`)
+  }
+  const dict = await loadLocale(state.lang)
+  return { state, dict }
 }
 
 function pageFromURL (): string {

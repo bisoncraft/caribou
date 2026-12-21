@@ -86,7 +86,7 @@ function RestoreSheet ({ assetID, ticker, onClose }: { assetID: number, ticker: 
     >
       <div className='callout caution strong'>
         <Icon name='key' />
-        <span>{tvar('Shows the recovery phrase of this {{ ticker }} wallet and how to open it in other wallet software. Anyone who sees the phrase can take your {{ ticker }}.', { ticker })}</span>
+        <span>{tvar('restore_wallet_desc', { ticker })}</span>
       </div>
       {info
         ? info.map(r => <RestorationEntry key={r.target} r={r} />)
@@ -144,7 +144,7 @@ export default function NetworkScreen ({ assetID }: { assetID: number }) {
 
   return (
     <div className='frame'>
-      <NavHeader title={tvar('{{name}} Network', { name: n.name })} onBack={nav.back} />
+      <NavHeader title={tvar('{{ name }} Network', { name: n.name })} onBack={nav.back} />
       <div className='scroll'>
         <div className='body'>
           <button type='button' className='net-hero' onClick={() => openAsset(assetID)}>
@@ -209,7 +209,7 @@ export default function NetworkScreen ({ assetID }: { assetID: number }) {
                         <span className='av'><Icon name='key' /></span>
                         <div className='grow'>
                           <div className='t1'>{t('Restore in another wallet')}</div>
-                          <div className='t2'>{tvar('The recovery phrase and steps for other {{ ticker }} wallets', { ticker: n.ticker })}</div>
+                          <div className='t2'>{tvar('restore_wallet_row_desc', { ticker: n.ticker })}</div>
                         </div>
                       </button>
                     </div>

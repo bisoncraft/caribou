@@ -1,15 +1,10 @@
-import { beforeAll, describe, expect, it, vi } from 'vitest'
-import { goldEnglishStrings } from './testUtils'
-import { loadLocale } from './intl'
+import { beforeAll, describe, expect, it } from 'vitest'
+import { goldEnglishStrings, loadTestLocale } from './testUtils'
 import { SOLID_SWITCH_GRAMS } from './gold'
 import { holdingArt } from './goldView'
 
-vi.mock('./http', () => ({
-  postJSON: vi.fn(async () => goldEnglishStrings())
-}))
-
 beforeAll(async () => {
-  await loadLocale('en-US', 'gold-view-test', true)
+  await loadTestLocale(goldEnglishStrings())
 })
 
 describe('holdingArt', () => {
