@@ -107,7 +107,11 @@ export class Application {
     this.pageLoaded = pageLoaded
     this.reRender = reRender
     await this.fetchBuildInfo()
-    console.log('Caribou, Build', this.commitHash.substring(0, 8))
+    // Release builds carry no commit, so the revision is often empty.
+    const parts = ['Caribou']
+    if (this.appVersion) parts.push(this.appVersion)
+    if (this.commitHash) parts.push(`(${this.commitHash.substring(0, 8)})`)
+    console.log(parts.join(' '))
 
     // The socket itself is opened by syncSocket once a session exists; the
     // route registration survives disconnects, so it is only done here.
@@ -151,6 +155,7 @@ export class Application {
     const resp = await getJSON('/api/buildinfo')
     if (!resp.ok) return
     this.commitHash = resp.revision
+    this.appVersion = resp.version ?? ''
   }
 
   async fetchAppState (): Promise<AppState> {

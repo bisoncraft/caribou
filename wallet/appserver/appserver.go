@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -1435,6 +1434,12 @@ func readPost(w http.ResponseWriter, r *http.Request, thing any) bool {
 	return true
 }
 
+// readEmbeddedSPAIndex reads the embedded index.html. It is a variable so
+// tests, whose embedded dist holds no built page, can supply one.
+var readEmbeddedSPAIndex = func() ([]byte, error) {
+	return staticSiteRes.ReadFile(path.Join(site, "dist", "index.html"))
+}
+
 // serveSPAIndex serves the bundled UI index.html. Under the SPA UI, the
 // page routes do not render server-side templates; they deliver the SPA
 // bootstrap document and the client performs its own routing.
@@ -1446,7 +1451,10 @@ func (s *AppServer) serveSPAIndex(w http.ResponseWriter) {
 		w.Header().Set("Cache-Control", "no-cache")
 		data, err = os.ReadFile(filepath.Join(s.siteDir, "dist", "index.html"))
 	} else {
-		data, err = staticSiteRes.ReadFile(path.Join(site, "dist", "index.html"))
+		// The page is a few hundred bytes and carries no validator, so it is
+		// never stored and each load gets the running build's page.
+		w.Header().Set("Cache-Control", "no-store")
+		data, err = readEmbeddedSPAIndex()
 	}
 	if err != nil {
 		log.Errorf("SPA index.html read error: %v", err)
@@ -1477,14 +1485,39 @@ func serveFile(w http.ResponseWriter, r *http.Request, fullFilePath string) {
 	http.ServeFile(w, r, fullFilePath)
 }
 
+// embeddedETag returns the ETag of the embedded file name, computing it on
+// first use and storing it in cache. The tag is weak because the compression
+// middleware used under Tor changes the bytes sent; the content they decode
+// to is the same.
+func embeddedETag(cache *sync.Map, fsys embed.FS, name string) (string, error) {
+	if tag, ok := cache.Load(name); ok {
+		return tag.(string), nil
+	}
+	b, err := fsys.ReadFile(name)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	tag := `W/"` + hex.EncodeToString(sum[:8]) + `"`
+	cache.Store(name, tag)
+	return tag, nil
+}
+
 // fileServer is a file server for files in subDir. When diskDir is non-empty
 // (on-disk dev override), files are read from diskDir/subDir; otherwise they are
 // read from the embedded fsys at embedPrefix/subDir. The pathPrefix is stripped
-// from the request path when locating the file.
+// from the request path when locating the file. Embedded files are sent with
+// an ETag and revalidated on each use; on-disk files are revalidated by
+// modification time.
 func fileServer(r chi.Router, pathPrefix, diskDir string, fsys embed.FS, embedPrefix, subDir, forceContentType string) {
 	if strings.ContainsAny(pathPrefix, "{}*") {
 		panic("FileServer does not permit URL parameters.")
 	}
+
+	// etags holds the ETag of each embedded file served here, keyed by its
+	// path in fsys. Embedded files cannot change while the process runs, so
+	// an entry never goes stale. On-disk files, which can, never use it.
+	var etags sync.Map
 
 	// Define a http.HandlerFunc to serve files but not directory indexes.
 	hf := func(w http.ResponseWriter, r *http.Request) {
@@ -1519,8 +1552,8 @@ func fileServer(r chi.Router, pathPrefix, diskDir string, fsys embed.FS, embedPr
 		}
 
 		// If diskDir is set, use system file system only. On-disk serving is
-		// the dev iteration mode, where the bundle's ?v= cache-buster is
-		// stale between commits — instruct browsers to revalidate every use.
+		// the dev iteration mode, where files change under a running server
+		// and URLs carry no version, so browsers revalidate every use.
 		// ServeFile's Last-Modified handling keeps unchanged files answering
 		// 304, so the cost is a conditional request, not a re-download.
 		if diskDir != "" {
@@ -1531,8 +1564,9 @@ func fileServer(r chi.Router, pathPrefix, diskDir string, fsys embed.FS, embedPr
 		}
 
 		// Use the embedded files only.
+		name := path.Join(embedPrefix, subDir, upath)
 		fs := http.FS(fsys) // so f is an http.File instead of fs.File
-		f, err := fs.Open(path.Join(embedPrefix, subDir, upath))
+		f, err := fs.Open(name)
 		if err != nil {
 			http.NotFound(w, r)
 			return
@@ -1550,38 +1584,24 @@ func fileServer(r chi.Router, pathPrefix, diskDir string, fsys embed.FS, embedPr
 			return
 		}
 
-		if forceContentType == "" {
-			// http.ServeFile would do the following type detection.
-			contentType := mime.TypeByExtension(filepath.Ext(upath))
-			if contentType == "" {
-				// Sniff out the content type. See http.serveContent.
-				var buf [512]byte
-				n, _ := io.ReadFull(f, buf[:])
-				contentType = http.DetectContentType(buf[:n])
-				_, err = f.Seek(0, io.SeekStart) // rewind to output whole file
-				if err != nil {
-					http.Error(w, err.Error(), http.StatusInternalServerError)
-					return
-				}
-			}
-			if contentType != "" {
-				w.Header().Set("Content-Type", contentType)
-			} // else don't set it (plain)
-		}
-
-		sendSize := stat.Size()
-		w.Header().Set("Content-Length", strconv.FormatInt(sendSize, 10))
-
-		// TODO: Set Last-Modified for the embedded files.
-		// if modTime != nil {
-		// 	w.Header().Set("Last-Modified", modTime.Format(http.TimeFormat))
-		// }
-
-		_, err = io.CopyN(w, f, sendSize)
+		// Embedded files have fixed URLs in every build and no modification
+		// time, so an upgraded binary must not let a browser reuse the
+		// previous build's copy. The browser keeps the file but revalidates
+		// it on every use against a hash of its content, and an unchanged
+		// file is answered with 304.
+		tag, err := embeddedETag(&etags, fsys, name)
 		if err != nil {
-			log.Errorf("Writing response for path %q failed: %v", r.URL.Path, err)
-			// Too late to write to header with error code.
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
 		}
+		w.Header().Set("ETag", tag)
+		w.Header().Set("Cache-Control", "no-cache")
+
+		// ServeContent answers If-None-Match against the ETag set above,
+		// sets Content-Length, and detects Content-Type from the extension or
+		// the content when forceContentType did not set it. The zero modtime
+		// keeps it from sending Last-Modified.
+		http.ServeContent(w, r, upath, time.Time{}, f)
 	}
 
 	// For the chi.Mux, make sure a path that ends in "/" and append a "*".
