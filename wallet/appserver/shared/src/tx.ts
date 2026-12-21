@@ -150,7 +150,9 @@ export function txIcon (type: number): string {
   return 'ico-upload'
 }
 
-// txStatus renders confirmation progress while confirming, then age.
+// txStatus renders confirmation progress while confirming, then age. A
+// confirmed transaction whose time the wallet never learned reads as
+// confirmed, not pending.
 export function txStatus (tx: WalletTransaction): string {
   if (!tx.confirmed && tx.confirms) {
     return tvar('{{ current }}/{{ target }} confs', {
@@ -159,5 +161,5 @@ export function txStatus (tx: WalletTransaction): string {
     })
   }
   if (tx.timestamp > 0) return tvar('{{ age }} ago', { age: Doc.timeSince(tx.timestamp * 1000) })
-  return t('pending')
+  return tx.confirmed ? t('Confirmed') : t('pending')
 }

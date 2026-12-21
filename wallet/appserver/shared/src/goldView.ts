@@ -384,7 +384,7 @@ function feedRow (entry: FeedEntry): Omit<GoldFeedRow, 'weight'> {
     return {
       key: `tx:${tx.id}`,
       title: txTitle(tx, variant.ticker),
-      sub: tx.confirmed ? shortDate(tx.timestamp) : txStatus(tx),
+      sub: tx.confirmed && tx.timestamp > 0 ? shortDate(tx.timestamp) : txStatus(tx),
       amount: txShowsAmount(tx.type) && !tx.rejected ? goldAmount(variant.assetID, tx.amount, txAmountSign(tx.type)) : undefined,
       entry
     }

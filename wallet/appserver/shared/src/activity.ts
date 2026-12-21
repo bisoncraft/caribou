@@ -29,9 +29,11 @@ export const activityFilters: { key: ActivityFilter, label: string }[] = [
 ]
 
 // effectiveTime orders the merged feed; mempool transactions (timestamp 0)
-// sort newest.
+// sort newest. A confirmed transaction with no recorded time sorts oldest:
+// placing it at the top would present old activity as new.
 function effectiveTime (tx: WalletTransaction): number {
-  return tx.timestamp === 0 ? Number.MAX_SAFE_INTEGER : tx.timestamp
+  if (tx.timestamp > 0) return tx.timestamp
+  return tx.confirmed ? 0 : Number.MAX_SAFE_INTEGER
 }
 
 // swapTime is the ordering timestamp for a swap in the Activity feed, in
@@ -87,7 +89,8 @@ function sectionBounds (): SectionBounds {
 
 // sectionFor buckets a feed timestamp (seconds) by local calendar time.
 // Mempool transactions carry MAX_SAFE_INTEGER (see effectiveTime) and so
-// land in today.
+// land in today; confirmed ones with no recorded time carry 0 and land in
+// older.
 function sectionFor (time: number, bounds: SectionBounds): Section {
   const ms = time * 1000
   if (ms >= bounds.todayStart) return 'today'
@@ -172,16 +175,20 @@ export function anyMore (sources: Map<string, TxSource>): boolean {
 // boundary, so the merge is known-complete only for items at or above the
 // newest boundary. Below it, a deeper source may still hold unfetched items
 // that belong earlier in the feed, and showing loaded items there would
-// misorder the feed and shift rows when the gap is later fetched. A source
-// whose entire loaded batch is mempool (oldest has no timestamp) contributes
-// no confirmed coverage and is skipped rather than blanking the whole feed.
+// misorder the feed and shift rows when the gap is later fetched. A source's
+// boundary is its oldest timestamp in the batch: rows without one (mempool,
+// or confirmed with no recorded time) mark no position in history. A source
+// with no timestamped row contributes no confirmed coverage and is skipped
+// rather than blanking the whole feed.
 function watermark (sources: Map<string, TxSource>): number {
   let wm = 0
   for (const s of Array.from(sources.values())) {
-    if (!s.more || s.txs.length === 0) continue
-    const oldest = s.txs[s.txs.length - 1]
-    if (oldest.timestamp === 0) continue
-    wm = Math.max(wm, oldest.timestamp)
+    if (!s.more) continue
+    let oldest = 0
+    for (const tx of s.txs) {
+      if (tx.timestamp > 0 && (oldest === 0 || tx.timestamp < oldest)) oldest = tx.timestamp
+    }
+    wm = Math.max(wm, oldest)
   }
   return wm
 }
@@ -215,7 +222,7 @@ export function mergeFeed (sources: Map<string, TxSource>, swaps: IntentsSwap[],
       return filter === 'all' || filter === 'swapped'
     }
     const tx = (e.tx as TxRowItem).tx
-    if (tx.timestamp !== 0 && tx.timestamp < wm) return false
+    if (effectiveTime(tx) < wm) return false
     return filter === 'all' || filterTypes[filter].has(tx.type)
   })
 }
