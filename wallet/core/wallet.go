@@ -656,23 +656,23 @@ func (w *xcWallet) usableFeeRate() uint64 {
 }
 
 // BridgeContractApprovalStatus returns the approval status of the bridge
-// contract if the wallet is a Bridger.
-func (w *xcWallet) BridgeContractApprovalStatus(ctx context.Context, bridgeName string) (asset.ApprovalStatus, error) {
+// contract for amt if the wallet is a Bridger.
+func (w *xcWallet) BridgeContractApprovalStatus(ctx context.Context, bridgeName string, amt uint64) (asset.ApprovalStatus, error) {
 	approver, ok := w.Wallet.(asset.Bridger)
 	if !ok {
 		return 0, fmt.Errorf("%s wallet is not a Bridger", unbip(w.AssetID))
 	}
-	return approver.BridgeContractApprovalStatus(ctx, bridgeName)
+	return approver.BridgeContractApprovalStatus(ctx, bridgeName, amt)
 }
 
-// ApproveBridgeContract approves the bridge contract if the wallet is a
-// Bridger.
-func (w *xcWallet) ApproveBridgeContract(ctx context.Context, bridgeName string, onConfirm func()) (string, error) {
+// ApproveBridgeContract approves the bridge contract to spend amt if the
+// wallet is a Bridger.
+func (w *xcWallet) ApproveBridgeContract(ctx context.Context, bridgeName string, amt uint64, onConfirm func()) (string, error) {
 	approver, ok := w.Wallet.(asset.Bridger)
 	if !ok {
 		return "", fmt.Errorf("%s wallet is not a Bridger", unbip(w.AssetID))
 	}
-	return approver.ApproveBridgeContract(ctx, bridgeName, onConfirm)
+	return approver.ApproveBridgeContract(ctx, bridgeName, amt, onConfirm)
 }
 
 // UnapproveBridgeContract removes approval of the bridge contract if the
