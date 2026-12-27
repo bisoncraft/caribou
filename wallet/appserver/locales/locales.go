@@ -33,7 +33,8 @@ var ErrUnknownLanguage = errors.New("unknown language")
 var files embed.FS
 
 // languages lists the tags that have a dictionary, sorted. Core keeps its own
-// list (wallet/core/locale_ntfn.go), and the two change together.
+// list (wallet/core/locale_ntfn.go), and the two change together;
+// TestLocalesMatchUI there fails when they differ.
 var languages = []string{"ar", "de-DE", "en-US", "pl-PL", "pt-BR", "zh-CN"}
 
 // Languages returns a copy of the tags that have a dictionary, sorted.

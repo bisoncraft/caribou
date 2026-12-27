@@ -214,7 +214,11 @@ left behind by a removed call fails it too.
    - When a short key's English text changes, the key keeps its name if the
      meaning is the same and takes a new name if the meaning changes, so a
      stale translation falls back to English instead of showing the old
-     meaning.
+     meaning. For a short key that another language translates,
+     `translatedShortKeys` in `wallet/appserver/locales/locales_test.go`
+     records the English text the translations were made from, and the
+     tests fail until a changed text is either given a new key name or
+     recorded there once the translations have been checked against it.
 2. **Call the helper with a literal key.** Import `t`, `tvar` or `tplural`
    from `@caribou/shared/intl` in desktop and mobile, and from `./intl` inside
    `shared/src`, where the alias does not resolve. The key is a string

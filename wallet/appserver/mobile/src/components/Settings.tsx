@@ -71,13 +71,14 @@ function SelectValue<T extends string | number> ({ value, options, onChange, lab
 }
 
 function LanguageRow () {
-  const [lang, langs, change, switching] = useLocale()
+  const [lang, langs, change, switching, failed] = useLocale()
   if (langs.length === 0) return null
   return (
     <div className='srow'>
       <div className='grow'>
         <div className='st'>{t('Language')}</div>
         <div className='sd'>{t('language_desc')}</div>
+        {failed && <div className='field-err' role='alert'>{t('Could not change the language.')}</div>}
       </div>
       <SelectValue value={lang} label={t('Language')} onChange={change} disabled={switching} options={langs.map(l => ({ value: l, label: languageName(l) }))} />
     </div>

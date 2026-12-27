@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useEffect, useReducer } from 'react'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { postJSON } from '@caribou/shared/http'
+import { getJSON, postJSON } from '@caribou/shared/http'
 import app from '@caribou/shared/application'
 import t, { resetLocale } from '@caribou/shared/intl'
 import { loadTestLocale, resetApp } from '@caribou/shared/testUtils'
@@ -35,6 +35,7 @@ afterEach(() => {
   resetLocale()
   vi.restoreAllMocks()
   vi.mocked(postJSON).mockReset()
+  vi.mocked(getJSON).mockReset()
 })
 
 const select = () => screen.getByRole('combobox', { name: 'Language' }) as HTMLSelectElement
@@ -59,6 +60,29 @@ describe('language names', () => {
   })
 })
 
+// failedSwitch switches to pl-PL with a server that takes the language but
+// fails to send its dictionary, then checks that the error shows, that the
+// refresh after it installs the language the server kept, and that the next
+// switch clears the error.
+async function failedSwitch (settings: boolean) {
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  app.authed = false
+  vi.mocked(postJSON).mockResolvedValue({ ok: true })
+  vi.mocked(window.fetch).mockResolvedValueOnce(new Response('', { status: 500 }))
+  vi.mocked(getJSON).mockImplementation(async (addr: string) => addr === '/api/user'
+    ? { ok: true, user: null, inited: true, lang: 'pl-PL', langs: app.langs }
+    : { ok: false })
+  render(<Shell settings={settings} />)
+  await act(async () => { fireEvent.change(select(), { target: { value: 'pl-PL' } }) })
+  expect(screen.getByRole('alert').textContent).toBe('Could not change the language.')
+  expect(getJSON).toHaveBeenCalledWith('/api/user')
+  expect(select().value).toBe('pl-PL')
+  expect(t('Send')).toBe('Wyślij')
+
+  await act(async () => { fireEvent.change(select(), { target: { value: 'de-DE' } }) })
+  expect(screen.queryByRole('alert')).toBeNull()
+}
+
 describe('LocaleSelector', () => {
   it('shows the installed language, is disabled during a switch, and follows the switch', async () => {
     let answer!: (v: any) => void
@@ -69,9 +93,11 @@ describe('LocaleSelector', () => {
     fireEvent.change(select(), { target: { value: 'pl-PL' } })
     expect(select().disabled).toBe(true)
     expect(select().value).toBe('de-DE')
+    expect(select().parentElement!.classList.contains('disabled')).toBe(true)
 
     await act(async () => { answer({ ok: true }) })
     expect(select().disabled).toBe(false)
+    expect(select().parentElement!.classList.contains('disabled')).toBe(false)
     expect(select().value).toBe('pl-PL')
     expect(t('Send')).toBe('Wyślij')
   })
@@ -85,6 +111,10 @@ describe('LocaleSelector', () => {
     expect(select().value).toBe('de-DE')
     expect(t('Send')).toBe('Senden')
     expect(logged).toHaveBeenCalled()
+  })
+
+  it('reports a failed switch and takes up the language the server kept', async () => {
+    await failedSwitch(false)
   })
 })
 
@@ -114,5 +144,9 @@ describe('Settings language row', () => {
     expect(select().value).toBe('de-DE')
     expect(t('Send')).toBe('Senden')
     expect(logged).toHaveBeenCalled()
+  })
+
+  it('reports a failed switch and takes up the language the server kept', async () => {
+    await failedSwitch(true)
   })
 })

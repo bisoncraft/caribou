@@ -97,7 +97,7 @@ describe('App startup', () => {
       render(<App />)
       const retry = await screen.findByRole('button', { name: 'Retry' })
       expect(retry.closest('[lang="en"]')).not.toBeNull()
-      expect(screen.getByText('Could not load Caribou.')).toBeDefined()
+      expect(screen.getByRole('alert').textContent).toBe('Could not load Caribou.')
       expect(screen.queryByText('unlock form')).toBeNull()
       expect(screen.queryByText('main frame')).toBeNull()
     })

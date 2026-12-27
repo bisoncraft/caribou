@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useEffect, useReducer } from 'react'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { postJSON } from '@caribou/shared/http'
+import { getJSON, postJSON } from '@caribou/shared/http'
 import app from '@caribou/shared/application'
 import t, { resetLocale } from '@caribou/shared/intl'
 import { loadTestLocale, resetApp } from '@caribou/shared/testUtils'
@@ -34,6 +34,7 @@ afterEach(() => {
   resetLocale()
   vi.restoreAllMocks()
   vi.mocked(postJSON).mockReset()
+  vi.mocked(getJSON).mockReset()
 })
 
 const select = () => screen.getByRole('combobox') as HTMLSelectElement
@@ -111,5 +112,26 @@ describe('LocaleSelector', () => {
     expect(select().value).toBe('de-DE')
     expect(t('Send')).toBe('Senden')
     expect(logged).toHaveBeenCalled()
+  })
+
+  it('reports a failed switch and takes up the language the server kept', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    app.authed = false
+    // The server takes the language, but its dictionary fails to arrive.
+    vi.mocked(postJSON).mockResolvedValueOnce({ ok: true })
+    vi.mocked(window.fetch).mockResolvedValueOnce(new Response('', { status: 500 }))
+    vi.mocked(getJSON).mockResolvedValueOnce({ ok: true, user: null, inited: true, lang: 'pl-PL', langs: app.langs })
+    render(<Shell />)
+    await act(async () => { fireEvent.change(select(), { target: { value: 'pl-PL' } }) })
+    expect(screen.getByRole('alert').textContent).toBe('Could not change the language.')
+    expect(getJSON).toHaveBeenCalledWith('/api/user')
+    // The refresh loads the server's language, so the UI matches it.
+    expect(select().value).toBe('pl-PL')
+    expect(t('Send')).toBe('Wyślij')
+
+    // The next switch clears the error.
+    vi.mocked(postJSON).mockResolvedValueOnce({ ok: true })
+    await act(async () => { fireEvent.change(select(), { target: { value: 'de-DE' } }) })
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 })

@@ -204,7 +204,9 @@ form.
     order. `TestOtherLanguages` in
     `wallet/appserver/locales/locales_test.go` holds every translated pair
     as a literal and fails until that literal and its pair count are
-    updated with the new entries.
+    updated with the new entries. A new translation of a short key (one
+    whose English entry has text) also needs that key's English text in
+    `translatedShortKeys` in the same file.
   - `notifications` entries go in `wallet/core/locale_ntfn.go`. An entry
     printed as a topic and field name followed by an `intl.Translation`
     value, such as `TopicSendError template` after a `Version` bump, is not

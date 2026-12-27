@@ -8,7 +8,7 @@ import { bootFailureText } from '@caribou/shared/application'
 export default function BootFailure () {
   return (
     <div className="fill-abs flex-center flex-column" lang="en">
-      <p className="fs16 mb-3">{bootFailureText.message}</p>
+      <p className="fs16 mb-3" role="alert">{bootFailureText.message}</p>
       <button type="button" className="feature fs16 px-4" onClick={() => window.location.reload()}>
         {bootFailureText.retry}
       </button>

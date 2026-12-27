@@ -194,6 +194,7 @@ func TestDecode(t *testing.T) {
 		"literal U+FFFD":          `{"a": "\ufffd"}`,
 		"literal U+FFFD raw":      "{\"a\": \"\uFFFD\"}",
 		"escaped duplicate":       `{"a": "A", "\u0061": "B"}`,
+		"byte order mark":         "\xef\xbb\xbf{}",
 	}
 	for name, in := range bad {
 		if _, err := decode([]byte(in)); err == nil {
@@ -367,10 +368,32 @@ func TestEnglishEntryKinds(t *testing.T) {
 	}
 }
 
+// translatedShortKeys holds, for each short key that some language
+// translates, the English text the translations were made from. A sentence
+// key needs no entry: editing its text changes the key, so its translations
+// stop applying on their own. A short key keeps its name when its text
+// changes without a change of meaning, and its translations then stay in
+// place. TestOtherLanguages fails when the English text no longer matches
+// this literal, so an edit is either given a new key name or recorded here
+// once the translations have been checked against the new text.
+var translatedShortKeys = map[string]string{}
+
 func TestOtherLanguages(t *testing.T) {
 	english, err := Entries(English)
 	if err != nil {
 		t.Fatal(err)
+	}
+	others := make(map[string]map[string]string)
+	for _, lang := range wantLanguages {
+		if lang == English {
+			continue
+		}
+		if others[lang], err = Entries(lang); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, e := range shortKeyTextErrors(english, others, translatedShortKeys) {
+		t.Error(e)
 	}
 	var n int
 	for _, lang := range wantLanguages {
@@ -412,6 +435,61 @@ func TestOtherLanguages(t *testing.T) {
 	if n != 63 {
 		t.Fatalf("%d baseline pairs, want 63", n)
 	}
+}
+
+func TestShortKeyTextErrors(t *testing.T) {
+	english := map[string]string{"Send": "", "swap_refunded": "Refunded to {{ address }}"}
+	others := map[string]map[string]string{"de-DE": {"Send": "Senden", "swap_refunded": "Erstattet an {{ address }}"}}
+	for _, tc := range []struct {
+		name     string
+		recorded map[string]string
+		want     string
+	}{
+		{"recorded", map[string]string{"swap_refunded": "Refunded to {{ address }}"}, ""},
+		{"not recorded", map[string]string{}, "is not recorded"},
+		{"text changed", map[string]string{"swap_refunded": "Refund sent to {{ address }}"}, "changed from"},
+		{"stale record", map[string]string{"swap_refunded": "Refunded to {{ address }}", "swap_gone": "Gone"}, `"swap_gone", which is not`},
+		{"sentence key recorded", map[string]string{"swap_refunded": "Refunded to {{ address }}", "Send": ""}, `"Send", which is not`},
+	} {
+		errs := shortKeyTextErrors(english, others, tc.recorded)
+		switch {
+		case tc.want == "" && len(errs) > 0:
+			t.Errorf("%s: errors %q, want none", tc.name, errs)
+		case tc.want != "" && (len(errs) != 1 || !strings.Contains(errs[0], tc.want)):
+			t.Errorf("%s: errors %q, want one containing %q", tc.name, errs, tc.want)
+		}
+	}
+}
+
+// shortKeyTextErrors checks the short keys that the other languages translate
+// against the English text recorded for them: every such key must be recorded
+// with its current English text, and every recorded key must still be a
+// translated short key.
+func shortKeyTextErrors(english map[string]string, others map[string]map[string]string, recorded map[string]string) []string {
+	var errs []string
+	translated := make(map[string]bool)
+	for _, entries := range others {
+		for k := range entries {
+			if english[k] != "" {
+				translated[k] = true
+			}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(translated)) {
+		was, ok := recorded[k]
+		switch {
+		case !ok:
+			errs = append(errs, fmt.Sprintf("short key %q is translated but its English text is not recorded in translatedShortKeys", k))
+		case was != english[k]:
+			errs = append(errs, fmt.Sprintf("the English text of short key %q changed from %q to %q since it was translated: give the key a new name if the meaning changed, or record the new text in translatedShortKeys once the translations are checked against it", k, was, english[k]))
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(recorded)) {
+		if !translated[k] {
+			errs = append(errs, fmt.Sprintf("translatedShortKeys records %q, which is not a translated short key", k))
+		}
+	}
+	return errs
 }
 
 var (

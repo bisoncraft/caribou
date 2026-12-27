@@ -312,12 +312,18 @@ export class Application {
    * ignored. It throws if the server rejects the language or the dictionary
    * cannot be loaded within bootDeadlineMS, leaving the installed language in
    * place.
+   *
+   * The server may already hold the new language when the dictionary fails to
+   * arrive, and would open the next launch in it. A failed switch therefore
+   * refetches the state, which loads the server's language if it differs from
+   * the installed one.
    */
   async changeLocale (lang: string) {
     if (this.switching) return
     this.switching = true
     this.switchEpoch++
     this.reRender()
+    let failed = true
     try {
       const dict = await withDeadline((async () => {
         const r = await postJSON('/api/setlocale', lang)
@@ -326,9 +332,12 @@ export class Application {
       })(), bootDeadlineMS)
       installLocale(dict)
       this.lang = lang
+      failed = false
     } finally {
       this.switching = false
       this.reRender()
+      // After switching is cleared, so the refresh may load a dictionary.
+      if (failed) this.fetchAppState().catch(e => console.error('refreshing the state after a failed switch:', e))
     }
   }
 

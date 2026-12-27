@@ -95,6 +95,16 @@ body[data-theme="light"] .mark {
     opacity: 0;
     font-size: 16px;
   }
+
+  &.disabled {
+    opacity: 0.5;
+  }
+}
+
+// The error a failed language switch leaves beside the pill.
+.lang-err {
+  font-size: 13px;
+  color: var(--text-error);
 }
 
 // Scrolling legal text on the Terms screen.
