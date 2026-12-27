@@ -149,9 +149,9 @@ export function goldCard (unit: WeightUnit): GoldCard {
   }
 }
 
-export const sellNote = (): string => t("PAX Gold can't be sold here yet, but it can be sent to another wallet or exchange to sell there.")
-export const unpricedNote = (): string => t('The gold price is not available right now, so only weights are shown.')
-export const noFeeNote = (): string => t('Selling gold takes a little ETH for the network fee, and this wallet has none yet.')
+export const sellNote = (): string => t('trade_paxg_not_sellable')
+export const unpricedNote = (): string => t('trade_price_unavailable')
+export const noFeeNote = (): string => t('trade_sell_needs_eth')
 
 /*
  * Rungs and drawings
@@ -489,8 +489,8 @@ export function goldPrices (): GoldPrices | null {
   }
 }
 
-export const emptyIntro = (): string => t('Gold in Caribou is PAX Gold or Tether Gold, held on Ethereum. Each token stands for one troy ounce of gold that its issuer keeps in a vault, and any fraction of an ounce can be bought.')
-export const emptyFeeNote = (): string => t('Gold is kept on Ethereum, so selling it later takes a little ETH for the network fee.')
+export const emptyIntro = (): string => t('about_gold_intro')
+export const emptyFeeNote = (): string => t('about_gold_sell_eth')
 
 // calcUsd reads the calculator's dollar amount as the trade dialogs read an
 // amount, with a comma or a point for decimals, or 0.

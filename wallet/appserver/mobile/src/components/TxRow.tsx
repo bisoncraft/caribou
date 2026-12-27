@@ -74,7 +74,7 @@ export function TxRow ({ item, onOpen, showNetwork }: TxRowProps) {
           )}
         </div>
         <div className='ts mono ellipsis'>
-          {rejected && <span className='err'>{t('failed')} · </span>}
+          {rejected && <span className='err'>{t('Failed')} · </span>}
           {parts.join(' · ')}
         </div>
       </div>
@@ -225,7 +225,7 @@ export function TxDetailSheet ({ assetID, tx, onClose }: { assetID: number, tx: 
 
   let status
   if (tx.rejected) {
-    status = <span className='err'>{t('Failed: no funds moved, network fee spent')}</span>
+    status = <span className='err'>{t('tx_rejected_status')}</span>
   } else if (!tx.confirmed && tx.confirms) {
     const { current, target } = tx.confirms
     status = (

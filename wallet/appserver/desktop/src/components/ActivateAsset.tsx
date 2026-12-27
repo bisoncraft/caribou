@@ -139,7 +139,7 @@ function NativeActivate ({ ticker, close, done, labels }: { ticker: string, clos
           <span>{ta.name}</span>
         </header>
         <div className="px-3 pb-3 grey text-center">
-          {t('Activation for this asset is not yet supported.')}
+          {t('activate_asset_unsupported')}
         </div>
         <div className="flex-stretch-column p-3">
           <button type="button" onClick={close}>{t('Close')}</button>
@@ -333,8 +333,8 @@ function MultiNetActivate ({ ticker, close, done, labels }: { ticker: string, cl
         {labels
           ? labels.note
           : rows.length === 1
-            ? tvar('{{ name }} is a token on the {{ network }} network.', { name: ta.name, network: rows[0].networkName })
-            : tvar('{{ name }} is available on multiple networks. Which networks would you like to activate?', { name: ta.name })}
+            ? tvar('activate_token_on_network', { name: ta.name, network: rows[0].networkName })
+            : tvar('activate_choose_networks', { name: ta.name })}
       </div>
       <div className="pb-2">
         {rows.map(row => {
@@ -402,7 +402,7 @@ function MultiNetActivate ({ ticker, close, done, labels }: { ticker: string, cl
       </div>
       {phase === 'done' && rows.some(r => r.status === 'failed') && (
         <div className="px-3 pb-2 fs12 errcolor text-center">
-          {t('Some networks failed to activate. See above for details.')}
+          {t('activate_some_failed')}
         </div>
       )}
       <div className="d-flex px-3 pb-3">

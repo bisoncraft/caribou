@@ -163,10 +163,13 @@ describe('Application session socket', () => {
     ;(window as any).WebSocket.OPEN = 1
     ws.disconnect()
     ws.handlers = {}
+    // /api/user answers with the installed language, so no dictionary load
+    // starts.
+    app.lang = 'en-US'
     ;(window as any).fetch = vi.fn(async (addr: string) => ({
       status: 200,
       json: async () => addr === '/api/user'
-        ? { user: authed ? makeUser([]) : null, inited: true, lang: app.lang, langs: [] }
+        ? { user: authed ? makeUser([]) : null, inited: true, lang: 'en-US', langs: ['en-US'] }
         : { revision: 'testrevision' }
     }))
     await app.start(() => { /* no page render */ }, () => { /* no re-render */ })

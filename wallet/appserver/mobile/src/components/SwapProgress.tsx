@@ -93,7 +93,7 @@ export default function SwapProgressScreen ({ depositAddress }: { depositAddress
     return (
       <Row key={label + id} label={label}>
         <span className='swap-id'>
-          {failed && <span className='swap-failed'>{t('failed')}</span>}
+          {failed && <span className='swap-failed'>{t('Failed')}</span>}
           {url && canOpenExternal()
             ? (
               <ExternalLink className='swap-txlink' href={url} title={id}>
@@ -173,7 +173,7 @@ export default function SwapProgressScreen ({ depositAddress }: { depositAddress
             <div className='callout swap-outcome'>
               {swap.refundReason
                 ? tvar('Deposit refunded: {{ reason }}', { reason: swap.refundReason })
-                : t('The deposit was refunded to the origin wallet.')}
+                : t('swap_deposit_refunded')}
             </div>
           )}
           {swap.state === StateFailed && (
@@ -182,18 +182,18 @@ export default function SwapProgressScreen ({ depositAddress }: { depositAddress
                 {swap.refundReason
                   ? tvar('The swap did not complete: {{ reason }}.', { reason: swap.refundReason })
                   : t('The swap did not complete.')}{' '}
-                {t('If funds left the origin wallet and no refund arrives, contact support with the deposit address below.')}
+                {t('swap_contact_support')}
               </span>
             </div>
           )}
           {swap.state === StateExpired && (
-            <div className='callout swap-outcome'>{t('The quote expired before the deposit was sent. No funds moved.')}</div>
+            <div className='callout swap-outcome'>{t('swap_quote_expired')}</div>
           )}
           {/* The engine marks the record DEPOSIT_FAILED on its next poll, but
               the fetched deposit tx can prove the rejection first. */}
           {(swap.state === StateDepositFailed || depositRejected) && (
             <div className='err-box swap-outcome'>
-              {t('The deposit transaction was rejected on-chain. The deposited funds never left the wallet, though the network fee was spent.')}
+              {t('swap_deposit_rejected')}
             </div>
           )}
 
@@ -244,7 +244,7 @@ export default function SwapProgressScreen ({ depositAddress }: { depositAddress
           </div>
 
           {active && (
-            <p className='swap-safe'>{t('Safe to close. The swap continues in the background and shows under Activity.')}</p>
+            <p className='swap-safe'>{t('swap_safe_to_close')}</p>
           )}
         </div>
       </div>

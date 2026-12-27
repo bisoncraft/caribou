@@ -41,7 +41,7 @@ function StatusSection ({ wallet }: { wallet: WalletState }) {
     : (
       <span className="d-inline-flex align-items-center gold">
         <Spinner size={12} className="me-2" />
-        {tvar('Syncing {{ pct }}%', { pct: String(Math.round((wallet.syncProgress ?? 0) * 100)) })}
+        {tvar('syncing_pct', { pct: String(Math.round((wallet.syncProgress ?? 0) * 100)) })}
       </span>
       )
   const blockHeight = wallet.synced
@@ -50,7 +50,7 @@ function StatusSection ({ wallet }: { wallet: WalletState }) {
 
   return (
     <div className="network-section">
-      <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('NETWORK STATUS')}</div>
+      <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('Network status')}</div>
       <Stat label={t('Status')} value={status} />
       <Stat label={t('Network type')} value={wallet.class || '—'} />
       <Stat label={t('Peers')} value={Doc.formatInt(wallet.peerCount ?? 0)} />
@@ -88,7 +88,7 @@ function FeeSection ({ assetID, ui, ticker, rate }: { assetID: number, ui: UnitI
 
   return (
     <div className="network-section">
-      <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('FEES')}</div>
+      <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('Fees')}</div>
       <Stat label={t('Network fee rate')} value={rateValue} />
       <Stat label={t('Cost of a standard send')} value={sendValue} />
     </div>
@@ -112,7 +112,7 @@ function RestorationEntry ({ r }: { r: WalletRestoration }) {
       <div className="fs14 demi mb-2">{r.target}</div>
       <div className="d-flex justify-content-between align-items-center fs12 grey mb-1">
         <span>{r.seedName}</span>
-        <button type="button" className="small subtle hoverbg" onClick={copy}>{copied ? t('Copied!') : t('Copy')}</button>
+        <button type="button" className="small subtle hoverbg" onClick={copy}>{copied ? t('Copied') : t('Copy')}</button>
       </div>
       <div className="p-2 fs14 form-input-bg mono br5 mb-2 break-all seed-phrase">{r.seed}</div>
       <div className="fs13 grey">{r.instructions}</div>
@@ -139,10 +139,10 @@ function RestoreSection ({ assetID, ticker }: { assetID: number, ticker: string 
 
   return (
     <div className="network-section">
-      <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('RESTORE IN ANOTHER WALLET')}</div>
+      <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('Restore in another wallet')}</div>
       <div className="d-flex align-items-center py-2">
         <div className="flex-grow-1 fs13 grey me-3">
-          {tvar('Shows the recovery phrase of this {{ ticker }} wallet and how to open it in other wallet software. Anyone who sees the phrase can take your {{ ticker }}.', { ticker })}
+          {tvar('restore_wallet_desc', { ticker })}
         </div>
         <button type="button" onClick={toggle}>
           {open ? (info ? t('Hide') : t('Cancel')) : t('Show')}
@@ -243,10 +243,10 @@ export default function Network ({ symbol }: NetworkParams) {
       <div className="view-inner mx-auto w-100">
         <BackButton onClick={back} />
         <div className="network-detail-header d-flex align-items-center">
-          <div className="fs28">{tvar('{{name}} Network', { name: n.name })}</div>
+          <div className="fs28">{tvar('{{ name }} Network', { name: n.name })}</div>
         </div>
         <div className="network-section">
-          <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('NATIVE ASSET')}</div>
+          <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('Native asset')}</div>
           <div className="d-flex align-items-center">
             <CoinLogo ticker={n.ticker} className="icon-40 me-3" />
             <div>
@@ -257,7 +257,7 @@ export default function Network ({ symbol }: NetworkParams) {
         </div>
         {tokens.length > 0 && (
           <div className="network-section">
-            <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('TOKENS')}</div>
+            <div className="network-section-title fs11 grey demi pb-2 mb-1 border-bottom">{t('Tokens')}</div>
             <table className="asset-table w-100">
               <thead>
                 <tr className="asset-table-header">

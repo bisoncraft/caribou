@@ -1,4 +1,5 @@
 import { postJSON } from './http'
+import t from './intl'
 import app from './application'
 import { WalletTransaction } from './registry'
 import { TickerAsset, isVariantActive, networkID } from './assets'
@@ -20,12 +21,13 @@ const filterTypes: Record<Exclude<ActivityFilter, 'all'>, Set<number>> = {
   swapped: new Set<number>([TxType.Swap])
 }
 
-// English filter labels, translated at render.
-export const activityFilters: { key: ActivityFilter, label: string }[] = [
-  { key: 'all', label: 'All' },
-  { key: 'sent', label: 'Sent' },
-  { key: 'received', label: 'Received' },
-  { key: 'swapped', label: 'Swapped' }
+// Filter labels. Each is a thunk called at render, so a language switch
+// changes it.
+export const activityFilters: { key: ActivityFilter, label: () => string }[] = [
+  { key: 'all', label: () => t('All') },
+  { key: 'sent', label: () => t('Sent') },
+  { key: 'received', label: () => t('Received') },
+  { key: 'swapped', label: () => t('Swapped') }
 ]
 
 // effectiveTime orders the merged feed; mempool transactions (timestamp 0)
@@ -58,12 +60,13 @@ function swapMatchesQuery (s: IntentsSwap, q: string): boolean {
 
 export type Section = 'today' | 'yesterday' | 'week' | 'older'
 
-// English section labels, translated at render.
-export const sections: { key: Section, label: string }[] = [
-  { key: 'today', label: 'Today' },
-  { key: 'yesterday', label: 'Yesterday' },
-  { key: 'week', label: 'Earlier this week' },
-  { key: 'older', label: 'Older' }
+// Section labels. Each is a thunk called at render, so a language switch
+// changes it.
+export const sections: { key: Section, label: () => string }[] = [
+  { key: 'today', label: () => t('Today') },
+  { key: 'yesterday', label: () => t('Yesterday') },
+  { key: 'week', label: () => t('Earlier this week') },
+  { key: 'older', label: () => t('Older') }
 ]
 
 interface SectionBounds {

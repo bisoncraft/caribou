@@ -234,7 +234,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
       return (
         <form className="modal form-width-300" onSubmit={noSubmit}>
           <header><span>{t('Receive')}</span></header>
-          <div className="px-3 pb-3 grey text-center">{t('Activate an asset first to receive funds.')}</div>
+          <div className="px-3 pb-3 grey text-center">{t('receive_no_assets')}</div>
           <div className="flex-stretch-column p-3">
             <button type="button" onClick={close}>{t('Close')}</button>
           </div>
@@ -323,7 +323,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
                     disabled={anyActivating}
                   >
                     {isThisActivating
-                      ? <><Spinner size={12} className="me-1" />{t('Activating...')}</>
+                      ? <><Spinner size={12} className="me-1" />{t('Activating')}</>
                       : t('Activate')}
                   </button>
                 </div>
@@ -400,7 +400,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
                 <button
                   type="button"
                   className="icon-btn d-inline-flex align-items-center justify-content-center p-0 border-0 has-tip ico-copy fs14 ms-2"
-                  aria-label={copied ? t('Copied!') : t('Copy Address')}
+                  aria-label={copied ? t('Copied') : t('Copy Address')}
                   onClick={copy}
                 />
               )}
@@ -411,7 +411,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
             )}
             {minDeposit > 0 && (
               <div className="px-3 pb-2 fs13 gold text-center">
-                {tvar('This account is not on the ledger yet. The first deposit must be at least {{ amount }} {{ ticker }}; the network rejects smaller amounts.',
+                {tvar('receive_unfunded_account',
                   { amount: Doc.formatCoinValue(minDeposit, variant.ui), ticker: variant.ticker })}
               </div>
             )}

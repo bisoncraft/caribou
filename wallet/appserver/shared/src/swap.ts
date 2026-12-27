@@ -18,32 +18,33 @@ export function slippagePct (bps: number): string {
 
 // ---- Custody and bridge trust ----
 
-// bridgeTrustMap classifies settlement chains by the custody model of their
-// Intents bridge leg. Data-driven rather than baked copy because the
-// PoA→Omni migration is ongoing; an unlisted chain falls back to a generic
-// third-party label. Values are translation keys, resolved at call time so
-// the active locale applies.
-const bridgeTrustOmni = 'bridge custody by a distributed MPC signing network (Omni)'
-const bridgeTrustHot = 'bridge custody by a distributed MPC signing network (HOT)'
-const bridgeTrustPoA = 'bridge custody by a validator federation operated for the service'
-const bridgeTrustMap: Record<string, string> = {
-  BTC: bridgeTrustOmni,
-  ETH: bridgeTrustOmni,
-  SOL: bridgeTrustOmni,
-  BNB: bridgeTrustOmni,
-  POL: bridgeTrustHot,
-  LTC: bridgeTrustPoA,
-  DOGE: bridgeTrustPoA,
-  XRP: bridgeTrustPoA,
-  ZEC: bridgeTrustPoA,
-  BCH: bridgeTrustPoA,
-  DASH: bridgeTrustPoA,
-  NEAR: 'settles natively on the NEAR network, with no bridge leg'
-}
-
-// bridgeTrust describes the custody model of a settlement chain's bridge leg.
+// bridgeTrust describes the custody model of a settlement chain's bridge leg,
+// matching the chain case-insensitively. The table follows the PoA to Omni
+// migration, which is ongoing, so it changes as chains move; an unlisted
+// chain gets a generic third-party label. Each label is a literal t() call,
+// resolved at call time so the active locale applies and the coverage test
+// sees its key.
 export function bridgeTrust (chain: string): string {
-  return t(bridgeTrustMap[chain.toUpperCase()] ?? 'bridge custody by a third-party bridge operator')
+  switch (chain.toUpperCase()) {
+    case 'BTC':
+    case 'ETH':
+    case 'SOL':
+    case 'BNB':
+      return t('bridge_custody_omni')
+    case 'POL':
+      return t('bridge_custody_hot')
+    case 'LTC':
+    case 'DOGE':
+    case 'XRP':
+    case 'ZEC':
+    case 'BCH':
+    case 'DASH':
+      return t('bridge_custody_federation')
+    case 'NEAR':
+      return t('bridge_custody_none')
+    default:
+      return t('bridge_custody_default')
+  }
 }
 
 // CustodyEntry is one settlement chain's line in the custody disclosure.
@@ -68,20 +69,20 @@ export function custodyEntries (...assets: Array<IntentsAsset | null | undefined
 // custodyDisclosure is the lead paragraph of the custody disclosure shown
 // before a swap is confirmed.
 export function custodyDisclosure (): string {
-  return t('Swaps are executed by NEAR Intents, operated by Defuse Labs Ltd (Gibraltar). This is not an atomic swap: while it completes, typically within a few minutes, the service and its bridge operators hold the funds.')
+  return t('swap_custody_disclosure')
 }
 
 // screeningDisclosure closes the custody disclosure: compliance screening,
 // automatic refunds, and seed-derived addresses.
 export function screeningDisclosure (): string {
-  return t('Deposits are screened for sanctions compliance and may rarely be delayed or refused. If a swap cannot complete, funds are returned automatically. All refund and destination addresses are derived from the wallet seed, so funds at rest are never in third-party custody.')
+  return t('swap_screening_disclosure')
 }
 
 // gasShortText says the wallet lacks the coin that pays a token deposit's
 // network fee, by the fee asset's ticker.
 export function gasShortText (feeAssetID: number | null | undefined): string {
   const ticker = feeAssetID == null ? '' : app.user?.assets[feeAssetID]?.unitInfo.conventional.unit ?? ''
-  return tvar('Not enough {{ ticker }} for the network fee', { ticker })
+  return tvar('fee_insufficient_balance', { ticker })
 }
 
 // chainTicker resolves the settlement network's native ticker for an Intents

@@ -278,7 +278,7 @@ function Unavailable ({ title, retry }: { title: string, retry?: () => void }) {
     : close
   return (
     <Flow title={title} foot={foot}>
-      <p className='warn fs14'>{t('Gold trading is not available in this wallet right now.')}</p>
+      <p className='warn fs14'>{t('trade_unavailable')}</p>
     </Flow>
   )
 }
@@ -388,7 +388,7 @@ function BuySeries ({ tok, retry }: { tok: GoldToken, retry: () => void }) {
         {f.assets === null
           ? <div className='center mt24'><Spinner /></div>
           : nothing
-            ? <p className='fs14 mt16'>{t("There's nothing in this wallet to pay with yet. Receive some Bitcoin, Ether or USD Coin first.")}</p>
+            ? <p className='fs14 mt16'>{t('trade_nothing_to_pay')}</p>
             : (
               <div role='radiogroup' aria-label={t('Pay with')} className='list mt16'>
                 {options.map(o => <PayRow key={o.asset.assetID} o={o} selected={o.asset.assetID === f.sellID} onPick={() => f.pick('sell', o.asset)} />)}
@@ -430,7 +430,7 @@ function PayRow ({ o, selected, onPick }: { o: PayOption, selected: boolean, onP
     <>
       <div className='t2 mono'>{tradeAmount(bal, a.assetID, ticker, 'floor', unitInfoFor(a))}</div>
       {o.status === 'short' && <div className='t2 warn'>{t('Not enough')}</div>}
-      {o.status === 'gas' && <div className='t2 warn'>{tvar('Not enough {{ ticker }} for the network fee', { ticker: o.feeTicker })}</div>}
+      {o.status === 'gas' && <div className='t2 warn'>{tvar('fee_insufficient_balance', { ticker: o.feeTicker })}</div>}
     </>
   )
   return (
@@ -549,7 +549,7 @@ function SellSeries ({ tok, retry }: { tok: GoldToken, retry: () => void }) {
     return (
       <Flow title={t('Sell gold')} step={2} onBack={() => setStep('paid')}>
         <p className='fs16 demi'>{t('What would you like for it?')}</p>
-        <p className='fs13 grey mt4'>{t("These aren't set up in this wallet yet. Pick one to set it up, and you'll come right back here.")}</p>
+        <p className='fs13 grey mt4'>{t('trade_setup_needed')}</p>
         <div className='list mt16'>
           {s.others.map(a => (
             <button key={a.assetID} type='button' className='row tappable' onClick={() => setActivating(a)}>
@@ -639,11 +639,11 @@ function NoFeeCoin ({ m, loading }: { m: NoFeeCoinModel, loading: boolean }) {
   )
   return (
     <Flow title={t('Sell gold')} foot={foot}>
-      <p className='fs14'>{tvar('Selling gold takes a little {{ ticker }} for the network fee, and this wallet has none yet.', { ticker: m.coin })}</p>
+      <p className='fs14'>{tvar('trade_sell_needs_fee_asset', { ticker: m.coin })}</p>
       <p className='fs14 grey mt8'>
         {m.canSwap
-          ? tvar('Swap a little of something else in this wallet for {{ ticker }} first.', { ticker: m.coin })
-          : tvar("This wallet holds only gold, so there's nothing to swap for {{ ticker }}. Receive a little {{ ticker }} first.", { ticker: m.coin })}
+          ? tvar('trade_swap_for_fee', { ticker: m.coin })
+          : tvar('trade_only_gold', { ticker: m.coin })}
       </p>
     </Flow>
   )

@@ -170,7 +170,7 @@ export default function Activity () {
               aria-pressed={filter === f.key}
               onClick={() => { setFilter(f.key); resetPaging() }}
             >
-              {t(f.label)}
+              {f.label()}
             </button>
           ))}
         </div>
@@ -196,7 +196,7 @@ export default function Activity () {
           if (!list) return null
           return (
             <div key={key}>
-              <h2 className='lbl sec-sm'>{t(label)}</h2>
+              <h2 className='lbl sec-sm'>{label()}</h2>
               <div className='stack'>
                 {list.map(entry => entry.tx
                   ? <TxRow key={`${entry.tx.variant.assetID}:${entry.tx.tx.id}`} item={entry.tx} onOpen={setDetail} showNetwork />

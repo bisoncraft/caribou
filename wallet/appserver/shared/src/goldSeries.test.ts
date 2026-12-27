@@ -1,17 +1,13 @@
-import { beforeAll, describe, expect, it, vi } from 'vitest'
-import { goldEnglishStrings } from './testUtils'
-import { loadLocale } from './intl'
+import { afterEach, beforeAll, describe, expect, it } from 'vitest'
+import app from './application'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, resetApp } from './testUtils'
 import { Form, SALE_PARTS, catalogGate, holdLine, salePartLabel, statusLine } from './goldSeries'
 import { GoldHolding, weightUnit } from './gold'
 import { GoldToken } from './goldTrade'
 import { IntentsAsset } from './intents'
 
-vi.mock('./http', () => ({
-  postJSON: vi.fn(async () => goldEnglishStrings())
-}))
-
 beforeAll(async () => {
-  await loadLocale('en-US', 'gold-series-test', true)
+  await loadTestLocale(englishStrings())
 })
 
 const form = (formStatus: Form['formStatus']) => ({ formStatus }) as unknown as Form
@@ -27,6 +23,22 @@ describe('statusLine', () => {
 
   it('says nothing for a form ready to confirm', () => {
     expect(statusLine(form('ready'), 'USDC')).toBeNull()
+  })
+
+  // Both shortfalls take a ticker; the payment's covers the amount and the
+  // fee, the fee coin's only the fee.
+  describe('shortfalls', () => {
+    afterEach(() => resetApp())
+
+    it('says the payment cannot cover the amount and the network fee', () => {
+      expect(statusLine(form('balance'), 'USDC')).toEqual({ text: 'Not enough USDC to cover this and the network fee.', alert: true })
+    })
+
+    it('says the fee coin cannot cover the network fee', () => {
+      app.user = makeUser([makeAsset(60, 'eth', { unitInfo: makeUnitInfo('ETH', 1e9) })])
+      const f = { formStatus: 'gas', depositFeeAssetID: 60 } as unknown as Form
+      expect(statusLine(f, 'USDC')).toEqual({ text: 'Not enough ETH to cover the network fee.', alert: true })
+    })
   })
 })
 

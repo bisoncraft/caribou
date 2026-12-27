@@ -92,7 +92,7 @@ function GoldHeld ({ screen, unit, setUnit }: HeldProps) {
 
   return (
     <>
-      <p className='fs14 grey'>{t('PAX Gold and Tether Gold. Each token stands for one troy ounce of gold that its issuer keeps in a vault.')}</p>
+      <p className='fs14 grey'>{t('about_gold_tokens')}</p>
       {!priced && <p className='warn fs14 mt8'>{unpricedNote()}</p>}
       {noFeeAsset && <p className='warn fs14 mt8'>{noFeeNote()}</p>}
 

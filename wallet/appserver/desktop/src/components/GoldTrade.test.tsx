@@ -2,16 +2,15 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import app from '@caribou/shared/application'
 import State from '@caribou/shared/state'
-import { loadLocale } from '@caribou/shared/intl'
 import { getJSON, postJSON } from '@caribou/shared/http'
 import { ApprovalStatus, CoreNote, SupportedAsset, TrustlineState } from '@caribou/shared/registry'
 import { IntentsAsset, IntentsPreview, IntentsSwap } from '@caribou/shared/intents'
 import { buyAtoms, formatUsd, goldContent } from '@caribou/shared/gold'
-import { goldEnglishStrings, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import { BuyGold, SellGold, openBuyGold } from './GoldTrade'
 import { modalBusy } from './modalBusy'
 
-const english = goldEnglishStrings()
+const english = englishStrings()
 
 vi.mock('@caribou/shared/http', () => ({ getJSON: vi.fn(), postJSON: vi.fn() }))
 
@@ -174,8 +173,7 @@ function listCatalog () {
 }
 
 beforeAll(async () => {
-  vi.mocked(postJSON).mockImplementation(async () => english)
-  await loadLocale('en-US', 'gold-trade-view-test', true)
+  await loadTestLocale(english)
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
 })
 
@@ -395,7 +393,7 @@ describe('Buy gold', () => {
     const rows = screen.getAllByRole('radio')
     expect(rows.map(r => r.textContent)).toEqual([
       expect.stringMatching(/^Bitcoin.*Not enough\$1,000\.00$/),
-      expect.stringMatching(/^USD Coin.*Not enough ETH for the network fee\$500\.00$/)
+      expect.stringMatching(/^USD Coin.*Not enough ETH to cover the network fee\.\$500\.00$/)
     ])
     expect(rows.every(r => (r as HTMLButtonElement).disabled)).toBe(true)
     expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled()
@@ -462,6 +460,25 @@ describe('Buy gold', () => {
     expect(screen.getByText(/^You bought .* for 107\.39 USDC$/)).toBeInTheDocument()
     expect(screen.getByText('Your gold now')).toBeInTheDocument()
     expect(screen.getByText('Beaten into gold leaf')).toBeInTheDocument()
+  })
+
+  it('states the fees as a share of a purchase that costs more than the gold is worth', async () => {
+    setup()
+    // About $108 of gold for 120 USDC.
+    previewReply = body => {
+      const r = sizedReply(body)
+      if (body.targetMinAtomsOut) r.preview = { ...r.preview, atomsIn: 120_000_000, sizedAtomsIn: 120_000_000 }
+      return r
+    }
+    await show(<BuyGold />)
+    type('grams', '0.913')
+    click('Continue')
+    fireEvent.click(screen.getByRole('radio', { name: /USD Coin/ }))
+    click('Continue')
+    await settle()
+    expect(screen.getByText('120.00 USDC')).toBeDefined()
+    expect(screen.getByText('Fees and pricing take about 10% of this purchase.')).toBeDefined()
+    expect(screen.queryByText(/of this sale\.$/)).toBeNull()
   })
 
   it('prices the holding after a purchase per token, with PAX Gold held', async () => {
@@ -772,6 +789,9 @@ describe('Sell gold', () => {
     expect(screen.getByText('likely about 234.01 USDC')).toBeInTheDocument()
     expect(screen.getByText(/^about \$0\.42, paid in ETH$/)).toBeInTheDocument()
     expect(screen.getByText('0.075 XAUT · Tether Gold')).toBeInTheDocument()
+    // The sale and purchase lines take the same argument; this is the sale's.
+    expect(screen.getByText('Fees and pricing take about 15% of this sale.')).toBeDefined()
+    expect(screen.queryByText(/of this purchase\.$/)).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: /^Sell .* of gold$/ }))
     await settle()
     expect(executeBodies).toEqual([expect.objectContaining({ originAssetID: xautID, destAssetID: usdcID, value: 75_000, minAtomsOut: 231_670_000 })])

@@ -150,6 +150,7 @@ body[data-theme="light"] img.logo-full {
   font-size: 10px;
   letter-spacing: 0.08em;
   color: var(--text-grey);
+  text-transform: uppercase;
 }
 
 .topbar-action-btn {
@@ -170,6 +171,7 @@ body[data-theme="light"] img.logo-full {
   font-size: 9px;
   letter-spacing: 0.07em;
   font-weight: var(--demi-bold);
+  text-transform: uppercase;
 }
 
 .sidebar {
@@ -299,6 +301,14 @@ body.sidebar-collapsed .sidebar-label {
 // breathing room.
 .portfolio-tables {
   padding: 0 2rem 4rem;
+}
+
+// The portfolio table's column titles are written in sentence case and
+// shown in capitals. Not on .asset-table-header as a whole: the Network
+// page's token table shares it, and its "Balance on {{ network }}" would
+// capitalize the network name.
+.portfolio-tables .asset-table-header th {
+  text-transform: uppercase;
 }
 
 // Bottom padding mirrors .view-inner's 2rem top padding so the hero floats
@@ -1138,6 +1148,7 @@ body.sidebar-collapsed .sidebar-label {
 
 .network-section-title {
   letter-spacing: 0.1em;
+  text-transform: uppercase;
 }
 
 .network-stat {

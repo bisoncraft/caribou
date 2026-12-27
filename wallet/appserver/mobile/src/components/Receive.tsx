@@ -136,7 +136,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
   if (!ta) {
     body = (
       <div className='body'>
-        <AssetList assets={receivable} onPick={pickAsset} empty={t('Activate an asset first to receive funds.')} />
+        <AssetList assets={receivable} onPick={pickAsset} empty={t('receive_no_assets')} />
       </div>
     )
   } else {
@@ -221,7 +221,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
             <div className='callout caution mt20'>
               <Icon name='info' />
               <span>
-                {tvar('This account is not on the ledger yet. The first deposit must be at least {{ amount }} {{ ticker }}; the network rejects smaller amounts.',
+                {tvar('receive_unfunded_account',
                   { amount: Doc.formatCoinValue(minDeposit, variant.ui), ticker: variant.ticker })}
               </span>
             </div>
@@ -229,7 +229,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
           <div className='callout mt20'>
             <Icon name='info' />
             <span>
-              {tvar('Send only {{ name }} ({{ ticker }}) on the {{ network }} network to this address. Funds sent from another network may be lost.',
+              {tvar('receive_network_warning',
                 { name: ta.name, ticker: variant.ticker, network: net?.name ?? '' })}
             </span>
           </div>
@@ -244,7 +244,7 @@ export default function Receive ({ ticker, assetID }: ReceiveProps) {
       <div className='scroll'>{body}</div>
       {picker === 'asset' && (
         <PickerSheet title={t('Choose asset')} onClose={() => setPicker(null)}>
-          <AssetList assets={receivable} onPick={pickAsset} empty={t('Activate an asset first to receive funds.')} />
+          <AssetList assets={receivable} onPick={pickAsset} empty={t('receive_no_assets')} />
         </PickerSheet>
       )}
       {picker === 'network' && ta && (

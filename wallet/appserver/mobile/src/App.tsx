@@ -19,6 +19,7 @@ import Swap from './components/Swap'
 import SwapProgressScreen from './components/SwapProgress'
 import Gold from './components/Gold'
 import { BuyGold, SellGold } from './components/GoldTrade'
+import BootFailure from './components/BootFailure'
 
 // Disable form submissions (handled in components) at a global level.
 document.addEventListener('submit', e => e.preventDefault())
@@ -61,15 +62,36 @@ export const App = () => {
   const [appState, setAppState] = useState<AppState | null>(null)
   const [tab, setTabState] = useState<Tab>('portfolio')
   const [stack, setStack] = useState<Layer[]>([])
+  // failed shows BootFailure: startup failed, or the state refresh after a
+  // completed step did.
+  const [failed, setFailed] = useState(false)
 
+  // resetAppState shows the server's current state after a completed step:
+  // the terms accepted, the wallet unlocked or set up. If the request fails,
+  // the step's screen cannot be shown again, since its work is done (setup
+  // has already cleared its seed, and a second /api/init would be refused),
+  // so the failure screen shows instead. Its Retry reloads the page, and
+  // startup picks the screen from the server's state.
   const resetAppState = async () => {
-    setAppState(await app.fetchAppState())
+    const r = await app.fetchAppState()
+    if (r.ok) setAppState(r)
+    else setFailed(true)
   }
 
+  // start leaves the loading state only with a valid app state and an
+  // installed dictionary; any failure shows BootFailure instead.
   const start = async () => {
-    // The mobile shell does its own routing, so page-load data is unused.
-    await app.start(() => {}, reRender)
-    await resetAppState()
+    try {
+      const state = await app.boot()
+      // A session the server ends (a lock, say) shows the unlock screen.
+      app.onSessionEnd = setAppState
+      // The mobile shell does its own routing, so page-load data is unused.
+      await app.start(() => {}, reRender)
+      setAppState(state)
+    } catch (e) {
+      console.error('startup failed:', e)
+      setFailed(true)
+    }
   }
 
   useEffect(() => { start() }, [])
@@ -90,7 +112,9 @@ export const App = () => {
   }
 
   let screen
-  if (appState === null) {
+  if (failed) {
+    screen = <BootFailure />
+  } else if (appState === null) {
     screen = <div className='center-col'><Spinner large /></div>
   } else if (!appState.termsAccepted && (appState.user || !appState.inited)) {
     // A fresh install accepts the terms before creating a wallet. An existing

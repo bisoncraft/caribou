@@ -11,7 +11,6 @@ declare global {
     openUrl: (url: string) => void
     open: (url?: string | URL, target?: string, features?: string) => WindowProxy | null
     sendOSNotification (title: string, body?: string): void
-    clearLocale (): void
     recordMissingTranslations (enable?: boolean): void
     dumpMissingTranslations (): void
   }

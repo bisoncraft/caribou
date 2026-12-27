@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest'
-import { goldEnglishStrings } from './testUtils'
-import { loadLocale } from './intl'
+import { goldEnglishStrings, loadTestLocale } from './testUtils'
+import { emittableSlugs } from './goldTestUtils'
 import {
   GRAMS_PER_TROY_OUNCE,
   SOLID_SWITCH_GRAMS,
@@ -35,7 +35,6 @@ import {
   leafCaption,
   leafTally,
   leafView,
-  observationCatalog,
   observationLine,
   observationPages,
   observationSetKey,
@@ -47,23 +46,17 @@ import {
   solidCaption,
   solidHeadline,
   solidKindFor,
-  solidKinds,
   solidView,
   underPercent,
   unitName,
   usdPerUnit,
-  weightUnit,
-  weightUnits
+  weightUnit
 } from './gold'
 
 const english = goldEnglishStrings()
 
-vi.mock('./http', () => ({
-  postJSON: vi.fn(async () => english)
-}))
-
 beforeAll(async () => {
-  await loadLocale('en-US', 'gold-test', true)
+  await loadTestLocale(english)
 })
 
 const OZ = GRAMS_PER_TROY_OUNCE
@@ -74,39 +67,6 @@ const PAXG_FACTOR = 1e9
 const ozt = weightUnit('ozt')
 const gram = weightUnit('g')
 const kg = weightUnit('kg')
-
-// emittableSlugs lists every gold_ slug gold.ts and goldTrade.ts can pass to
-// t, tvar or tplural, in each plural form English uses.
-function emittableSlugs (): string[] {
-  const s = [
-    'gold_weight',
-    'gold_leaf_under', 'gold_leaf_once', 'gold_leaf_then_some', 'gold_leaf_tally', 'gold_leaf_fine',
-    'gold_goal_rings_10',
-    'gold_solid_first', 'gold_solid_ring_10', 'gold_solid_ring_20', 'gold_solid_coin_12', 'gold_solid_leftover', 'gold_solid_exact',
-    'gold_obs_thread', 'gold_obs_thread_note', 'gold_obs_atoms', 'gold_obs_atoms_note', 'gold_obs_leaf',
-    'gold_trade_under_minute', 'gold_trade_minutes_one', 'gold_trade_minutes_other', 'gold_trade_hours_one', 'gold_trade_hours_other'
-  ]
-  for (const u of ['cm2', 'm2', 'km2', 'in2', 'ft2', 'acre_one', 'acre_other']) s.push(`gold_area_${u}`)
-  for (const u of ['cm', 'm', 'km']) s.push(`gold_length_${u}`)
-  for (const u of weightUnits) {
-    for (const k of ['one', 'other', 'symbol', 'remark']) s.push(`gold_unit_${u.id}_${k}`)
-  }
-  // A rung's several-times line is shown from 1.5 times over, where English
-  // uses only the other form.
-  for (const r of rungs) {
-    for (const k of ['short', 'name', 'goal', 'once', 'several_other']) s.push(`gold_rung_${r.id}_${k}`)
-  }
-  for (const k of solidKinds) {
-    for (const f of ['short', 'label_one', 'label_other', 'goal_one', 'goal_other', 'of', 'fine']) s.push(`gold_kind_${k.id}_${f}`)
-  }
-  // A times entry reads its displayed count of exactly 1 from _single, so
-  // English reaches no _one form for it.
-  for (const o of observationCatalog) {
-    for (const f of o.times ? ['single', 'other', 'note'] : ['one', 'other', 'note']) s.push(`gold_obs_${o.id}_${f}`)
-    if (o.lo < 1) s.push(`gold_obs_${o.id}_of`)
-  }
-  return s
-}
 
 describe('gold locale strings', () => {
   it('has an English string for every slug gold.ts and goldTrade.ts can emit, and no others', () => {
@@ -443,14 +403,14 @@ describe('observation windows', () => {
 
   it('keeps the number for a count Portuguese puts in the plural category one', async () => {
     // pt-BR selects 'one' for 1.5, which is not a count of one.
-    await loadLocale('pt-BR', 'gold-test', true)
+    await loadTestLocale(english, 'pt-BR')
     try {
       const oscars = observations(1.5 * 3850, 'leaf').find(o => o.id === 'oscar')!
       expect(observationLine(oscars, 'metric')).toMatchObject({ num: '1.5', label: 'times the weight of an Oscar' })
       const oscar = observations(3900, 'leaf').find(o => o.id === 'oscar')!
       expect(observationLine(oscar, 'metric')).toMatchObject({ num: '', label: 'The weight of an Oscar statuette' })
     } finally {
-      await loadLocale('en-US', 'gold-test', true)
+      await loadTestLocale(english)
     }
   })
 

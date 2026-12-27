@@ -2,16 +2,15 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import app from '@caribou/shared/application'
 import State from '@caribou/shared/state'
-import { loadLocale } from '@caribou/shared/intl'
 import { SupportedAsset } from '@caribou/shared/registry'
-import { goldEnglishStrings, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
 import { postJSON } from '@caribou/shared/http'
 import Gold from './Gold'
 
-const english = goldEnglishStrings()
+const english = englishStrings()
 
 vi.mock('@caribou/shared/http', () => ({
-  postJSON: vi.fn(async (path: string) => path === '/api/locale' ? english : { ok: true, txs: [], moreAvailable: false }),
+  postJSON: vi.fn(async () => ({ ok: true, txs: [], moreAvailable: false })),
   getJSON: vi.fn(async () => ({ ok: true, swaps: [] }))
 }))
 
@@ -58,7 +57,7 @@ async function setup ({ xautAtoms = 0, paxgAtoms = 0, ethAtoms = 1e8, priced = t
 }
 
 beforeAll(async () => {
-  await loadLocale('en-US', 'gold-view-test', true)
+  await loadTestLocale(english)
   // jsdom has no canvas; GoldLeaf renders hidden without a context.
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
 })
@@ -235,7 +234,6 @@ describe('Gold view', async () => {
     const history = vi.mocked(postJSON)
     const calls = () => history.mock.calls.filter(c => c[0] === '/api/txhistoryticker').length
     history.mockImplementation(async (path: string, body?: any) => {
-      if (path === '/api/locale') return english
       if (path === '/api/txhistoryticker') return new Promise(resolve => { pending.push({ ticker: body.ticker, resolve }) })
       return { ok: true }
     })
@@ -253,7 +251,7 @@ describe('Gold view', async () => {
       })
       expect(calls()).toBe(before)
     } finally {
-      history.mockImplementation(async (path: string) => path === '/api/locale' ? english : { ok: true, txs: [], moreAvailable: false })
+      history.mockImplementation(async () => ({ ok: true, txs: [], moreAvailable: false }))
     }
   })
 })

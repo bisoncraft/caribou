@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import app from './application'
 import Doc from './doc'
-import { makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
+import { englishStrings, loadTestLocale, makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
+import { resetLocale } from './intl'
 import { IntentsAsset, IntentsSwap, StateKnownDepositTx, StateProcessing, StateSuccess } from './intents'
 import { SupportedAsset, WalletTransaction } from './registry'
 import {
@@ -42,6 +43,10 @@ function makeSwap (overrides: Partial<IntentsSwap> = {}): IntentsSwap {
     ...overrides
   }
 }
+
+beforeAll(async () => {
+  await loadTestLocale(englishStrings())
+})
 
 beforeEach(() => {
   resetApp()
@@ -109,10 +114,43 @@ describe('formatting helpers', () => {
     expect(slippagePct(100)).toBe('1%')
   })
 
-  it('classifies bridge custody per chain with a generic fallback', () => {
-    expect(bridgeTrust('btc')).toBe('bridge custody by a distributed MPC signing network (Omni)')
-    expect(bridgeTrust('POL')).toBe('bridge custody by a distributed MPC signing network (HOT)')
-    expect(bridgeTrust('XYZ')).toBe('bridge custody by a third-party bridge operator')
+  it('classifies bridge custody per chain, case-insensitively, with a generic fallback', () => {
+    const omni = 'bridge custody by a distributed MPC signing network (Omni)'
+    const hot = 'bridge custody by a distributed MPC signing network (HOT)'
+    const federation = 'bridge custody by a validator federation operated for the service'
+    const native = 'settles natively on the NEAR network, with no bridge leg'
+    const generic = 'bridge custody by a third-party bridge operator'
+    const want: Record<string, string> = {
+      BTC: omni,
+      ETH: omni,
+      SOL: omni,
+      BNB: omni,
+      POL: hot,
+      LTC: federation,
+      DOGE: federation,
+      XRP: federation,
+      ZEC: federation,
+      BCH: federation,
+      DASH: federation,
+      NEAR: native
+    }
+    for (const [chain, text] of Object.entries(want)) {
+      expect(bridgeTrust(chain), chain).toBe(text)
+      expect(bridgeTrust(chain.toLowerCase()), chain.toLowerCase()).toBe(text)
+      expect(bridgeTrust(chain[0] + chain.slice(1).toLowerCase())).toBe(text)
+    }
+    for (const chain of ['XYZ', '', 'MATIC', 'TRX', 'BTC ']) expect(bridgeTrust(chain), chain).toBe(generic)
+  })
+
+  it('translates the bridge custody text when called', async () => {
+    await loadTestLocale({ bridge_custody_omni: 'custódia Omni', bridge_custody_default: 'custódia de terceiros' }, 'pt-BR')
+    try {
+      expect(bridgeTrust('btc')).toBe('custódia Omni')
+      expect(bridgeTrust('XYZ')).toBe('custódia de terceiros')
+    } finally {
+      resetLocale()
+      await loadTestLocale(englishStrings())
+    }
   })
 
   it('builds a stand-in unit info for an asset unknown to the build', () => {

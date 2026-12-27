@@ -47,7 +47,7 @@ export function salePartLabel (part: BalanceFraction): string {
 }
 
 // leastTip explains the guaranteed amount on the check screens.
-export const leastTip = (): string => t("The least this swap can deliver. If it can't deliver at least this, the payment comes back to this wallet.")
+export const leastTip = (): string => t('trade_min_output_tip')
 
 // goldActivateLabels words the activation of the purchase token. A token on
 // a network without a wallet sets up the network as well, and says so.
@@ -58,8 +58,8 @@ export function goldActivateLabels (): ActivateLabels {
   const network = net?.name ?? 'Ethereum'
   return {
     note: net?.wallet
-      ? tvar('{{ token }} needs to be added to this wallet before it can be bought.', { token })
-      : tvar('{{ token }} needs to be added to this wallet before it can be bought. This also sets up {{ network }}, which {{ token }} runs on.', { token, network }),
+      ? tvar('trade_token_needed', { token })
+      : tvar('trade_token_needed_network', { token, network }),
     cancel: t('Cancel'),
     confirm: tvar('Add {{ token }}', { token })
   }
@@ -176,15 +176,15 @@ export function storeRungReached (grams: number): void {
 // a fresh quote is unlikely to fix.
 export function statusLine (f: Form, payTicker: string, unsizedAgain = false): { text: string, alert: boolean } | null {
   switch (f.formStatus) {
-    case 'select': return { text: t('Gold trading is not available in this wallet right now.'), alert: true }
+    case 'select': return { text: t('trade_unavailable'), alert: true }
     case 'amount': return { text: t('Enter an amount'), alert: false }
-    case 'balance': return { text: tvar('Not enough {{ ticker }} to cover this and the network fee.', { ticker: payTicker }), alert: true }
+    case 'balance': return { text: tvar('trade_short_for_fee', { ticker: payTicker }), alert: true }
     case 'gas': return { text: gasText(f), alert: true }
     case 'retry': return { text: refusalText(f.previewErr), alert: true }
     case 'quoting': return { text: t('Getting a price…'), alert: false }
     case 'unsized':
       return unsizedAgain
-        ? { text: t("The swap service can't price this amount right now. Try a different amount."), alert: true }
+        ? { text: t('trade_amount_unpriced'), alert: true }
         : { text: t('Working out a price for this amount…'), alert: false }
     case 'fee': return { text: f.depositFeeErr || t('Working out the network fee…'), alert: Boolean(f.depositFeeErr) }
     case 'ready': return null
@@ -266,20 +266,20 @@ function progressModel (swap: IntentsSwap, labels: [string, string, string], not
 export function swapOutcome (swap: IntentsSwap, ticker: string | null): { text: string, attention: boolean } {
   if (swap.state === StateRefunded) {
     const text = ticker === null
-      ? t("The swap couldn't finish, so the gold came back to this wallet.")
-      : tvar("The swap couldn't finish, so the {{ ticker }} came back to this wallet.", { ticker })
+      ? t('trade_sell_returned')
+      : tvar('trade_buy_returned', { ticker })
     return { text, attention: false }
   }
   if (swap.state === StateDepositFailed) {
     const text = ticker === null
-      ? t('The network turned the payment down, so the gold never left this wallet. Only the network fee was spent.')
-      : tvar('The network turned the payment down, so the {{ ticker }} never left this wallet. Only the network fee was spent.', { ticker })
+      ? t('trade_sell_rejected')
+      : tvar('trade_buy_rejected', { ticker })
     return { text, attention: false }
   }
-  if (tradeStage(swap) === 'expired' && !swap.depositTxID) return { text: t('The quote expired before the deposit was sent. No funds moved.'), attention: false }
+  if (tradeStage(swap) === 'expired' && !swap.depositTxID) return { text: t('swap_quote_expired'), attention: false }
   const text = ticker === null
-    ? t("This swap needs attention. The swap service didn't finish it or send the gold back. Its details show the deposit address and transaction to check.")
-    : tvar("This swap needs attention. The swap service didn't finish it or send the {{ ticker }} back. Its details show the deposit address and transaction to check.", { ticker })
+    ? t('trade_sell_attention')
+    : tvar('trade_buy_attention', { ticker })
   return { text, attention: true }
 }
 
@@ -305,7 +305,7 @@ export function buyProgress (swap: IntentsSwap): ProgressModel {
       t('Swapping it for gold'),
       t('Gold arrives in this wallet')
     ],
-    tvar("You can close this. The gold still arrives. If the swap can't finish, the swap service sends the {{ ticker }} back.", { ticker: payTicker }),
+    tvar('trade_buy_safe_to_close', { ticker: payTicker }),
     payTicker)
 }
 
@@ -318,7 +318,7 @@ export function sellProgress (swap: IntentsSwap, tok: GoldToken, unit: WeightUni
       tvar('Swapping it for {{ ticker }}', { ticker: getTicker }),
       tvar('{{ ticker }} arrives in this wallet', { ticker: getTicker })
     ],
-    tvar("You can close this. The {{ ticker }} still arrives. If the swap can't finish, the swap service sends the gold back.", { ticker: getTicker }),
+    tvar('trade_sell_safe_to_close', { ticker: getTicker }),
     null)
 }
 
@@ -563,7 +563,7 @@ export function useBuySeries (tok: GoldToken) {
     time: p ? aboutTime(p.timeEstimate) : DASH,
     networkFee: networkFeeText(f),
     serviceFee: f.feeBps,
-    share: share > FEE_SHARE_SHOWN && f.formStatus === 'ready' ? tvar('Fees and pricing take about {{ pct }} of this purchase.', { pct: formatPercent(share * 100) }) : '',
+    share: share > FEE_SHARE_SHOWN && f.formStatus === 'ready' ? tvar('trade_buy_fee_share', { pct: formatPercent(share * 100) }) : '',
     payTicker,
     confirm: dollarsMode ? tvar('Pay {{ usd }} for gold', { usd: dollars(amount) }) : tvar('Buy {{ weight }} of gold', { weight: fixedWeight }),
     slide: dollarsMode ? tvar('Slide to pay {{ usd }}', { usd: dollars(amount) }) : tvar('Slide to buy {{ weight }}', { weight: fixedWeight }),
@@ -628,7 +628,7 @@ export function trustVariant (assetID: number): AssetVariant | null {
 export function sellActivateLabels (a: IntentsAsset): ActivateLabels {
   const name = app.tickerMap?.[activationTicker(a)]?.name ?? assetName(a)
   return {
-    note: tvar("{{ name }} needs to be added to this wallet first. You'll come right back.", { name }),
+    note: tvar('trade_add_asset_first', { name }),
     cancel: t('Cancel'),
     confirm: tvar('Add {{ name }}', { name })
   }
@@ -783,7 +783,7 @@ export function useSellSeries (tok: GoldToken, resume?: SellResume) {
     : rate > 0
       ? tvar('You can sell {{ weight }} · {{ usd }}', { weight: weightText(sellable, unit, tok), usd: formatUsd(sellable / tok.content.gramsPerToken * rate, 'floor') })
       : tvar('You can sell {{ weight }}', { weight: weightText(sellable, unit, tok) })
-  const paxgNote = paxg > 0 ? tvar("The other {{ weight }} is PAX Gold, which can't be sold here yet.", { weight: formatWeight(paxg, unit, 'floor') }) : ''
+  const paxgNote = paxg > 0 ? tvar('trade_paxg_remainder', { weight: formatWeight(paxg, unit, 'floor') }) : ''
   const notReadyNote = notReady ? t("The rest isn't ready to sell yet.") : ''
   const overLine = over ? t("That's more than you have to sell.") : ''
   const afterLine = atoms > 0 && !over
@@ -826,7 +826,7 @@ export function useSellSeries (tok: GoldToken, resume?: SellResume) {
       : networkFeeText(f),
     serviceFee: f.feeBps,
     after: formatHeldWeight(afterGrams, unit, holding.stepGrams),
-    share: share > FEE_SHARE_SHOWN && f.formStatus === 'ready' ? tvar('Fees and pricing take about {{ pct }} of this sale.', { pct: formatPercent(share * 100) }) : '',
+    share: share > FEE_SHARE_SHOWN && f.formStatus === 'ready' ? tvar('trade_sell_fee_share', { pct: formatPercent(share * 100) }) : '',
     confirm: tvar('Sell {{ weight }} of gold', { weight }),
     slide: tvar('Slide to sell {{ weight }}', { weight }),
     figure: p ? `${f.sellAtoms}:${p.minAtomsOut}` : ''

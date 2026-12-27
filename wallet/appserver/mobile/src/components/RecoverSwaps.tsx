@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import t, { tvar } from '@caribou/shared/intl'
+import t, { tplural } from '@caribou/shared/intl'
 import { postJSON } from '@caribou/shared/http'
 import { Sheet, Spinner } from './ui'
 
@@ -30,7 +30,7 @@ export default function RecoverSwapsSheet ({ onClose }: { onClose: () => void })
       <Sheet title={t('Recover swaps')} onClose={onClose} foot={<button type='button' className='btn' onClick={onClose}>{t('Close')}</button>}>
         <p className='center fs15 pt8'>
           {found > 0
-            ? tvar('Recovered {{ n }} swap record(s).', { n: String(found) })
+            ? tplural('recover_swaps_found', found, { n: String(found) })
             : t('No additional swap records were found.')}
         </p>
       </Sheet>
@@ -51,12 +51,12 @@ export default function RecoverSwapsSheet ({ onClose }: { onClose: () => void })
       }
     >
       <div className='prose'>
-        <p>{t('If swap history was lost, for example after restoring the wallet from a seed, Caribou can try to rebuild it.')}</p>
+        <p>{t('recover_intro')}</p>
         <ul>
-          <li>{t('Recovery sends the recipient addresses of recent outgoing transactions (up to 25 per wallet, across all connected wallets) to the swap service, 1click.chaindefuser.com, asking whether each was a swap deposit address.')}</li>
-          <li>{t('Most of these addresses are ordinary payment recipients, not swap deposits, and the service can associate them with one another and with the request origin.')}</li>
-          <li>{t("Requests honor the wallet's Tor proxy, if one is configured, which limits network-level association.")}</li>
-          <li>{t('The service is rate-limited, so this can take a while.')}</li>
+          <li>{t('recover_disclosure')}</li>
+          <li>{t('recover_privacy_note')}</li>
+          <li>{t('recover_tor_note')}</li>
+          <li>{t('recover_rate_limit_note')}</li>
         </ul>
       </div>
     </Sheet>
