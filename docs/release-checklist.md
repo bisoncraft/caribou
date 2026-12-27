@@ -172,9 +172,9 @@ form.
       labels. For a `tplural()` key the entries are the suffixed keys:
       English supplies `_other`, and `_one` where the wording differs at 1.
       A language translates the same two forms, chosen by English rules.
-      Where those two cannot be right for the language (Polish and Arabic,
-      and Portuguese at 0 and for fractions; see "Adding a string" in
-      `docs/desktop-ui-dev.md`), its plural rows are deferred: they stay
+      Where those two cannot be right for the language (Polish and Arabic;
+      see "Adding a string" in `docs/desktop-ui-dev.md`), its plural rows
+      are deferred: they stay
       untranslated and those strings show English until per-language plural
       forms are supported. The rows whose `id` ends in `_one` or `_other`
       are the plural rows. Two texts shown only for counts above one,
@@ -193,7 +193,8 @@ form.
       carries the new `Version`. Once the `translation` fields are filled in,
       `go run ./wallet/cmd/translationsreport -format worksheets/<lang>.json`
       checks every row and prints the entries. It rejects a row with an
-      empty translation and then prints nothing, so deferred rows are
+      empty translation, or a `js` row with an empty `english`, and then
+      prints nothing, so deferred rows are
       removed from the copy of the worksheet passed to `-format`; their
       entries stay absent from the language's file, and the next worksheet
       lists them again. The printed entries go in place as follows:
@@ -201,12 +202,19 @@ form.
     `wallet/appserver/locales/<lang>.json`. Add a comma after the file's
     last member, paste the block before the closing brace, then run
     `go test ./wallet/appserver/locales -update` to restore the sorted
-    order. `TestOtherLanguages` in
-    `wallet/appserver/locales/locales_test.go` holds every translated pair
-    as a literal and fails until that literal and its pair count are
-    updated with the new entries. A new translation of a short key (one
-    whose English entry has text) also needs that key's English text in
-    `translatedShortKeys` in the same file.
+    order. For the rows with a short key (one whose English entry has
+    text), `-format` also prints the English each was translated from.
+    Those members go in `wallet/appserver/locales/<lang>.source.json` the
+    same way, creating the file if the language has none.
+    `TestOtherLanguages` in `wallet/appserver/locales/locales_test.go`
+    fails until each short key the language translates is recorded there
+    with its current English text. A language listed in `baselinePairs` in
+    that test holds only the entries converted from the old Go maps, and a
+    new entry in one of those fails until the literal and its pair count
+    are updated with it. The tests do not require a language to be
+    complete: rerunning `go run ./wallet/cmd/translationsreport` afterwards
+    confirms it, when the language's worksheet lists only its deferred
+    rows.
   - `notifications` entries go in `wallet/core/locale_ntfn.go`. An entry
     printed as a topic and field name followed by an `intl.Translation`
     value, such as `TopicSendError template` after a `Version` bump, is not

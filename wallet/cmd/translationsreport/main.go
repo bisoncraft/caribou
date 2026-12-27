@@ -120,7 +120,11 @@ func formatReport(reportFile string, w io.Writer) error {
 	}
 
 	entryErrs := printCoreLines(w, sortedEntries["notifications"])
-	if err := printJSLines(w, worksheetLanguage(reportFile), sortedEntries["js"]); err != nil {
+	lang := worksheetLanguage(reportFile)
+	if err := printJSLines(w, lang, sortedEntries["js"]); err != nil {
+		return err
+	}
+	if err := printSourceLines(w, lang, sortedEntries["js"]); err != nil {
 		return err
 	}
 
@@ -138,12 +142,13 @@ func formatReport(reportFile string, w io.Writer) error {
 
 // readWorksheet decodes a worksheet and checks every row: it must be an
 // object with a non-empty id that is unique within its context, a context of
-// js or notifications, and a non-empty translation. The problems returned name
-// each bad row. The worksheet must be valid UTF-8, and no id or translation
-// may contain U+FFFD, which encoding/json substitutes for an unpaired
-// surrogate escape. Rows are decoded with encoding/json: a member repeated in
-// a row keeps its last value, and a row with a member of the wrong type is
-// reported with that error alone.
+// js or notifications, and a non-empty translation. A js row must also keep
+// its english, which printSourceLines records for a short key. The problems
+// returned name each bad row. The worksheet must be valid UTF-8, and no id or
+// translation may contain U+FFFD, which encoding/json substitutes for an
+// unpaired surrogate escape. Rows are decoded with encoding/json: a member
+// repeated in a row keeps its last value, and a row with a member of the
+// wrong type is reported with that error alone.
 func readWorksheet(b []byte) (entries []*WorksheetEntry, problems []string) {
 	if err := locales.CheckUTF8(b); err != nil {
 		return nil, []string{err.Error()}
@@ -186,6 +191,9 @@ func readWorksheet(b []byte) (entries []*WorksheetEntry, problems []string) {
 			problems = append(problems, at+": missing context")
 		case !slices.Contains(worksheetContexts, e.Context):
 			problems = append(problems, fmt.Sprintf("%s: unknown context %q", at, e.Context))
+		}
+		if e.Context == "js" && e.English == "" {
+			problems = append(problems, at+": empty english")
 		}
 		if e.Translation == "" {
 			problems = append(problems, at+": empty translation")
@@ -273,6 +281,37 @@ func printJSLines(w io.Writer, lang string, es []*WorksheetEntry) error {
 	if len(members) > 0 {
 		fmt.Fprintln(w, strings.Join(members, ",\n"))
 	}
+	return nil
+}
+
+// printSourceLines prints, for each UI row with a short key, the English text
+// it was translated from, as JSON members in the form printJSLines uses. They
+// go in the language's source file, which the locales tests compare with the
+// current English to find translations made from older text. A row's English
+// is the text when the worksheet was written. A sentence key's English is the
+// key itself and needs no record, and nothing is printed when no row has a
+// short key. readWorksheet has rejected a js row with no english.
+func printSourceLines(w io.Writer, lang string, es []*WorksheetEntry) error {
+	var members []string
+	for _, e := range es {
+		if e.English == e.ID {
+			continue
+		}
+		k, err := jsonString(e.ID)
+		if err != nil {
+			return err
+		}
+		v, err := jsonString(e.English)
+		if err != nil {
+			return err
+		}
+		members = append(members, fmt.Sprintf("  %s: %s", k, v))
+	}
+	if len(members) == 0 {
+		return nil
+	}
+	fmt.Fprintf(w, "\nEnglish sources of the short keys. Add these to wallet/appserver/locales/%s.source.json\n------------\n", lang)
+	fmt.Fprintln(w, strings.Join(members, ",\n"))
 	return nil
 }
 

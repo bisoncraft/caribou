@@ -65,48 +65,48 @@ var originLocale = map[Topic]*translation{
 
 var ptBR = map[Topic]*translation{
 	TopicWalletConnectionWarning: {
-		subject:  intl.Translation{T: "Aviso de Conexão com a Carteira"},
-		template: intl.Translation{T: "Registro incompleto detectado para %s, mas falhou ao conectar com carteira decred"},
+		subject:  intl.Translation{T: "Aviso de conexão da carteira"},
+		template: intl.Translation{T: "Registro incompleto detectado para %s, mas não foi possível conectar à carteira Decred."},
 	},
 	TopicWalletUnlockError: {
-		subject:  intl.Translation{T: "Erro ao Destravar Carteira"},
-		template: intl.Translation{T: "Conectado com carteira para completar o registro em %s, mas falha ao destrancar: %v"},
+		subject:  intl.Translation{T: "Erro ao desbloquear a carteira"},
+		template: intl.Translation{T: "Conectado à carteira para concluir o registro em %s, mas não foi possível desbloqueá-la: %v"},
 	},
 	TopicSendError: {
 		subject:  intl.Translation{T: "Erro ao enviar"},
-		template: intl.Translation{Version: 1, T: "Erro encontrado ao enviar %s: %v"},
+		template: intl.Translation{Version: 1, T: "Erro ao enviar %s: %v"},
 	},
 	TopicSendSuccess: {
 		subject:  intl.Translation{T: "Envio realizado"},
-		template: intl.Translation{Version: 1, T: "Envio de %s %s para %s concluído com sucesso. Tx ID = %s"},
+		template: intl.Translation{Version: 1, T: "O envio de %s %s para %s foi concluído. ID da transação = %s"},
 	},
 	TopicWalletConfigurationUpdated: {
-		template: intl.Translation{T: "configuração para carteira %s foi atualizada. Endereço de depósito = %s"},
-		subject:  intl.Translation{T: "Configurações da Carteira Atualizada"},
+		template: intl.Translation{T: "A configuração da carteira %s foi atualizada. Endereço de depósito = %s"},
+		subject:  intl.Translation{T: "Configuração da carteira atualizada"},
 	},
 	TopicWalletPasswordUpdated: {
-		template: intl.Translation{T: "Senha para carteira %s foi atualizada."},
-		subject:  intl.Translation{T: "Senha da Carteira Atualizada"},
+		template: intl.Translation{T: "A senha da carteira %s foi atualizada."},
+		subject:  intl.Translation{T: "Senha da carteira atualizada"},
 	},
 	TopicSeedNeedsSaving: {
-		subject:  intl.Translation{T: "Não se esqueça de guardar a seed do app"},
-		template: intl.Translation{T: "Uma nova seed para a aplicação foi criada. Faça um backup agora na página de configurações."},
+		subject:  intl.Translation{T: "Não se esqueça do backup da frase de recuperação"},
+		template: intl.Translation{T: "Uma nova frase de recuperação do aplicativo foi criada. Faça um backup agora em Configurações."},
 	},
 	TopicWalletCommsWarning: {
 		subject:  intl.Translation{T: "Problema de conexão da carteira"},
-		template: intl.Translation{T: "Não foi possível comunicar com a carteira %v! Motivo: %v"},
+		template: intl.Translation{T: "Não foi possível se comunicar com a carteira %v! Motivo: %v"},
 	},
 	TopicWalletPeersWarning: {
 		subject:  intl.Translation{T: "Problema de rede da carteira"},
 		template: intl.Translation{T: "A carteira %v não tem pares na rede!"},
 	},
 	TopicWalletPeersRestored: {
-		subject:  intl.Translation{T: "Conectividade da carteira restaurada"},
+		subject:  intl.Translation{T: "Conectividade da carteira restabelecida"},
 		template: intl.Translation{T: "A carteira %v restabeleceu a conectividade."},
 	},
 	TopicWalletTypeDeprecated: {
 		subject:  intl.Translation{T: "Carteira desabilitada"},
-		template: intl.Translation{T: "O tipo da sua carteira %s não é mais suportado. Crie uma nova carteira."},
+		template: intl.Translation{T: "O tipo da carteira %s não tem mais suporte. Crie uma nova carteira."},
 	},
 }
 
