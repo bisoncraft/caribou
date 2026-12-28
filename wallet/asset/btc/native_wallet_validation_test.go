@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -185,7 +186,7 @@ func TestScanNewTransactionsOfflineWallet(t *testing.T) {
 	w.txdb = master.NetworkTxDB(BipID)
 	notes := make(chan asset.WalletNotification, 1)
 	w.emit = asset.NewWalletEmitter(notes, BipID, tLogger)
-	w.scanNewTransactions(tCtx, 1)
+	w.scanNewTransactions(tCtx, 1, 0)
 	if w.receiveTxLastQuery.Load() != 1 {
 		t.Fatalf("last query = %d", w.receiveTxLastQuery.Load())
 	}
@@ -197,14 +198,14 @@ func TestNativeWalletLoopsCancel(t *testing.T) {
 	w := NewNativeWallet(btcElectrumChainConfig(&chaincfg.MainNetParams), &asset.WalletConfig{PeersChange: func(uint32, error) {}}, tLogger)
 	w.pendingTxLoop(ctx)
 	w.peerLoop(ctx)
-	w.syncTxHistory(ctx, 1)
+	w.syncTxHistory(ctx)
 }
 
 func TestBlockLoopCancel(t *testing.T) {
 	w := newOfflineNativeWallet(t)
 	ctx, cancel := context.WithCancel(tCtx)
 	cancel()
-	w.blockLoop(ctx)
+	w.blockLoop(ctx, new(sync.WaitGroup))
 }
 
 func TestOfflineConnectedHelpers(t *testing.T) {
@@ -217,9 +218,6 @@ func TestOfflineConnectedHelpers(t *testing.T) {
 	}
 	if peers, err := w.Peers(); err != nil || len(peers) != 0 {
 		t.Fatalf("Peers = %v, %v", peers, err)
-	}
-	if hash, height := w.bestBlock(); height != 0 || *hash != (chainhash.Hash{}) {
-		t.Fatalf("best block = %v, %d", hash, height)
 	}
 }
 
@@ -337,17 +335,44 @@ func TestRecordBtcjsonTx(t *testing.T) {
 		t.Fatalf("duplicate record = %+v, %v", again, err)
 	}
 
-	const pendingTxID = "1111111111111111111111111111111111111111111111111111111111111111"
-	nearTip := int32(19)
-	w.recordBtcjsonTx(tCtx, &btcjson.ListTransactionsResult{
-		TxID: pendingTxID, Amount: 0.07, BlockHeight: &nearTip,
-	}, 20, true)
-	pending, err := w.txdb.GetTx(pendingTxID)
-	if err != nil {
-		t.Fatal(err)
+	// Rows mined at or below the pass's tip (20) are final on first sight,
+	// with their block and block time. A row above the tip, and an unmined
+	// row, are pending.
+	const tip = 20
+	heightPtr := func(h int32) *int32 { return &h }
+	for _, tt := range []struct {
+		txid    string
+		height  *int32
+		final   bool
+		comment string
+	}{
+		{"1111111111111111111111111111111111111111111111111111111111111111", heightPtr(tip - 1), true, "one below the tip"},
+		{"3333333333333333333333333333333333333333333333333333333333333333", heightPtr(tip), true, "at the tip"},
+		{"4444444444444444444444444444444444444444444444444444444444444444", heightPtr(tip + 1), false, "above the tip"},
+		{"5555555555555555555555555555555555555555555555555555555555555555", nil, false, "unmined"},
+	} {
+		w.recordBtcjsonTx(tCtx, &btcjson.ListTransactionsResult{
+			TxID: tt.txid, Amount: 0.07, BlockHeight: tt.height, BlockTime: 300,
+		}, tip, true)
+		got, err := w.txdb.GetTx(tt.txid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := chainhash.NewHashFromStr(tt.txid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, pending := w.pendingTxs[*h]
+		if tt.final {
+			if !got.Confirmed || got.BlockNumber != uint64(*tt.height) || got.Timestamp != 300 || got.Confirms != nil || pending {
+				t.Fatalf("row %s: want final at %d with block time, got %+v (pending %t)", tt.comment, *tt.height, got, pending)
+			}
+		} else if got.Confirmed || got.BlockNumber != 0 || got.Confirms == nil || !pending {
+			t.Fatalf("row %s: want pending, got %+v (pending %t)", tt.comment, got, pending)
+		}
 	}
-	if pending.Confirmed || pending.BlockNumber != 0 || pending.Confirms == nil || len(w.PendingTransactions(tCtx)) != 1 {
-		t.Fatalf("near-tip transaction was not pending: %+v", pending)
+	if n := len(w.PendingTransactions(tCtx)); n != 2 {
+		t.Fatalf("%d pending transactions, want 2", n)
 	}
 
 	const receiveTxID = "2222222222222222222222222222222222222222222222222222222222222222"
@@ -435,9 +460,6 @@ func TestNativeWalletConstructionAndConnectFailure(t *testing.T) {
 	w := openElectrumWallet(cfg, &chaincfg.MainNetParams, tLogger)
 	if w.Info() != WalletInfo {
 		t.Fatal("wrong wallet info")
-	}
-	if hash, height := w.bestBlock(); height != 0 || *hash != (chainhash.Hash{}) {
-		t.Fatalf("best block = %v, %d", hash, height)
 	}
 	if _, err := w.Connect(tCtx); err == nil {
 		t.Fatal("expected missing wallet error")

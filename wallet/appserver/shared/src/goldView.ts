@@ -7,8 +7,8 @@ import { useEffect, useRef, useState } from 'react'
 import t, { tvar } from './intl'
 import app from './application'
 import State from './state'
-import { CoreNote, WalletNote } from './registry'
-import { FeedEntry, TxSource, classFeed, loadClassFeed, mergeSwaps, upsertSwap } from './activity'
+import { CoreNote } from './registry'
+import { FeedEntry, TxSource, classFeed, loadClassFeed, mergeSwaps, refetchesTxList, upsertSwap } from './activity'
 import { IntentsSwap, StateSuccess, fetchSwaps, stateLabel, swapIsActive } from './intents'
 import { txAmountSign, txShowsAmount, txStatus, txTitle } from './tx'
 import {
@@ -444,8 +444,7 @@ export function useGoldFeed (unit: WeightUnit): GoldFeedRow[] {
         if (s) setSwaps(prev => upsertSwap(prev, s))
         return
       }
-      if (n.type !== 'walletnote') return
-      if ((n as WalletNote).payload?.route !== 'transaction') return
+      if (!refetchesTxList(n)) return
       window.clearTimeout(debounce)
       debounce = window.setTimeout(() => { load(swapsRef.current) }, 300)
     })

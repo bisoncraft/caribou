@@ -2,14 +2,14 @@ import { useEffect, useRef, useState } from 'react'
 import t, { tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import { useForceUpdate } from '@caribou/shared/hooks'
-import { CoreNote, WalletNote } from '@caribou/shared/registry'
+import { CoreNote } from '@caribou/shared/registry'
 import Spinner from './Spinner'
 import TxRow from './TxRow'
 import SwapRow from './SwapRow'
 import { IntentsSwap, swapIsActive, fetchSwaps } from '@caribou/shared/intents'
 import {
   ActivityFilter, TxSource, activityFilters, sections, bucketBySection, fetchSources, loadMoreSources,
-  anyMore as sourcesHaveMore, mergeFeed, mergeSwaps, upsertSwap
+  anyMore as sourcesHaveMore, mergeFeed, mergeSwaps, refetchesTxList, upsertSwap
 } from '@caribou/shared/activity'
 
 const PAGE_SIZE = 20
@@ -80,9 +80,7 @@ export default function Activity () {
         if (s) setSwaps(prev => upsertSwap(prev, s))
         return
       }
-      if (n.type !== 'walletnote') return
-      const payload = (n as WalletNote).payload
-      if (payload?.route !== 'transaction') return
+      if (!refetchesTxList(n)) return
       window.clearTimeout(debounce)
       debounce = window.setTimeout(fetchInitial, 300)
     })

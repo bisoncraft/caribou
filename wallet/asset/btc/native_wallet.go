@@ -267,8 +267,10 @@ type NativeWallet struct {
 	pendingMtx sync.RWMutex
 	pendingTxs map[chainhash.Hash]txdb.WalletTransaction
 
-	// receiveTxLastQuery is the block height at which we last scanned for
-	// incoming transactions; 0 means never.
+	// receiveTxLastQuery is the block height at which the last history scan
+	// of this connection completed; 0 means none has. Connect and Rescan zero
+	// it, so the first scan after either is a full one, and SyncStatus reports
+	// synced only once a scan has stored it.
 	receiveTxLastQuery atomic.Uint64
 	// scanFloor is a pending downward override for the next history scan's
 	// floor; 0 means none. Both backends normally deliver relevant
@@ -291,6 +293,82 @@ type NativeWallet struct {
 	// from syncTxHistory and from pendingTxLoop; without it the two could
 	// process the same pending tx concurrently and emit duplicate notes.
 	updatingPending atomic.Bool
+
+	// chainStateFn, when set, replaces readChainState. Tests set it to drive
+	// the history gate without a chain backend.
+	chainStateFn func() (chainState, bool)
+
+	// lifeMtx serializes the parts of the wallet's lifecycle that open,
+	// restart or unload the live wallet: Connect from opening the wallet
+	// until its workers are running, Rescan's restart, and the connection's
+	// teardown from the unload on. It guards conn and the replacement of
+	// btcw and loader. Where both are held, lifeMtx is taken before histMtx.
+	lifeMtx sync.Mutex
+	// conn is the current connection, set by Connect and cleared by its
+	// teardown. Rescan restarts the wallet only for the connection it
+	// entered on.
+	conn *walletConn
+
+	// histMtx guards histClosed, histGen and histAnnounce, registers
+	// admitted history passes in histPasses, and serializes a scan's final
+	// generation check with its cursor store, its history note and its
+	// completed sequence against Rescan's reset. Rescan closes admission
+	// (histClosed) and bumps histGen, so a pass admitted before the reset can
+	// neither store a cursor nor count as completed, and passes are not
+	// admitted until the restarted wallet is running again. histPasses gains
+	// a member only under histMtx while admission is open, so Rescan can wait
+	// for it once admission is closed. Where both are held, histMtx is taken
+	// after lifeMtx.
+	histMtx    sync.Mutex
+	histClosed bool
+	histGen    uint64
+	histPasses sync.WaitGroup
+	// histAnnounce is set when a current-generation scan completes and
+	// cleared when Rescan commits to its restart; Connect leaves it alone.
+	// While it is clear, scans record rows without a note for each: the
+	// first scan since the wallet was constructed and the first after a
+	// Rescan import history the user already has, while a reconnect's scan
+	// announces the rows new to the transaction database.
+	histAnnounce bool
+	// scanStarts numbers history scans in the order they begin, before each
+	// claims the scan floor and takes its snapshot. histRequested is the
+	// lowest start number that a scan must have to pay what is owed, raised
+	// by markOwed to one past the scans begun so far; histCompleted is the
+	// highest start number of a current-generation scan that completed. A
+	// pass is owed while histCompleted < histRequested. All three only rise.
+	scanStarts    atomic.Uint64
+	histRequested atomic.Uint64
+	histCompleted atomic.Uint64
+	// histWake wakes the history watcher when a pass becomes owed, a scan
+	// completes, or Rescan reopens admission.
+	histWake chan struct{}
+}
+
+// walletConn identifies one connection of the wallet.
+type walletConn struct {
+	ctx context.Context
+}
+
+// chainState is what the history gate and SyncStatus read from the wallet
+// and its chain backend.
+type chainState struct {
+	// localTip and targetTip are the backend's header tip and the height
+	// it is syncing toward; backendSynced is whether it reports itself
+	// current.
+	localTip, targetTip int32
+	backendSynced       bool
+	// rescanDone is the wallet's ChainSynced latch: set when this
+	// connection's startup rescan, which follows recovery, has finished.
+	rescanDone bool
+	// syncedTo is the height of the wallet's Manager.SyncedTo block.
+	syncedTo int32
+}
+
+// synced reports whether the wallet has processed the chain up to the
+// backend's tip, after this connection's recovery and rescan. A history scan
+// taken then holds everything the session's sync recorded.
+func (s chainState) synced() bool {
+	return s.backendSynced && s.rescanDone && s.syncedTo > 0 && s.syncedTo >= s.localTip
 }
 
 var _ asset.Wallet = (*NativeWallet)(nil)
@@ -369,22 +447,112 @@ var _ asset.Rescanner = (*NativeWallet)(nil)
 // history and reset the synced-to height, then restart and re-synchronize so the
 // next sync recovers from the birthday. rescanMtx serializes this against itself.
 func (w *NativeWallet) Rescan(_ context.Context, _ uint64) error {
+	// The request belongs to the connection current when it is made, not to
+	// one that replaces it while the request waits for an earlier Rescan.
+	w.lifeMtx.Lock()
+	conn, btcw := w.conn, w.btcw
+	w.lifeMtx.Unlock()
+
 	w.rescanMtx.Lock()
 	defer w.rescanMtx.Unlock()
 
-	if w.btcw == nil {
+	if conn == nil || btcw == nil {
 		return errors.New("native: cannot rescan, wallet not connected")
 	}
-	if !w.btcw.CanRescan() {
+	if !btcw.CanRescan() {
 		// The electrum backend can't restart its network in place, and electrum
 		// rediscovers funds by re-querying address history on every sync anyway,
 		// so an explicit rescan isn't offered.
 		return errors.New("this wallet's backend does not support rescanning")
 	}
 
+	return w.withHistoryReset(conn, w.restartForRescan)
+}
+
+// withHistoryReset runs restart with history passes shut out, for the
+// connection conn. Under histMtx it closes admission, bumps the generation
+// and zeroes the cursor and the scan floor, so no pass admitted before can
+// store a cursor, send the history note or count as completed. It then waits
+// for admitted passes to finish, without holding histMtx, so none reads the
+// wallet while restart drops its history, and keeps admission closed through
+// restart. Row writes and live notes that an overtaken pass made before the
+// wait are kept; they describe transactions the wallet held at the time.
+//
+// The reset happens only if conn is the current connection and its context
+// is live, checked under lifeMtx with the reset, so a request from an ended
+// connection leaves the history state of the next one alone. restart runs
+// under lifeMtx after the same check is repeated: a connection that ended
+// during the wait may already be unloading the wallet, or a new one may have
+// replaced it. Either check that fails returns an error, and history is not
+// dropped. When restart runs, history notes go silent (histAnnounce) before
+// it starts, so the full pass that follows does not announce rediscovered
+// history even if restart fails part-way.
+//
+// Once closed, admission reopens whatever the outcome, and the reopening owes
+// a pass under the same lock, so no scan of the new generation begins before
+// the mark. The watcher runs that pass as a full scan once the wallet is
+// synced.
+//
+// pendingTxLoop is not shut out. It stores no cursor, sends no history note
+// and completes no scan, but a reconciliation can read a transaction's
+// details from the wallet before the reset and store the updated row after
+// restart, and one during restart can compute confirmations from a SyncedTo
+// that recovery has moved back. Such a row records what the chain showed at
+// the read, or holds a pending row pending; later reconciliation against the
+// restarted wallet's tip corrects it. A transaction that restart has not yet
+// rediscovered has no details and is skipped without a write.
+func (w *NativeWallet) withHistoryReset(conn *walletConn, restart func() error) error {
+	w.lifeMtx.Lock()
+	if !w.connCurrent(conn) {
+		w.lifeMtx.Unlock()
+		return errRescanAbandoned
+	}
+	w.histMtx.Lock()
+	w.histClosed = true
+	w.histGen++
+	w.receiveTxLastQuery.Store(0)
+	w.scanFloor.Store(0)
+	w.histMtx.Unlock()
+	w.lifeMtx.Unlock()
+	defer func() {
+		w.histMtx.Lock()
+		w.histClosed = false
+		w.markOwed()
+		w.histMtx.Unlock()
+	}()
+	w.histPasses.Wait()
+
+	w.lifeMtx.Lock()
+	defer w.lifeMtx.Unlock()
+	if !w.connCurrent(conn) {
+		return errRescanAbandoned
+	}
+	w.histMtx.Lock()
+	w.histAnnounce = false
+	w.histMtx.Unlock()
+	return restart()
+}
+
+// errRescanAbandoned is returned by a Rescan whose connection ended or was
+// replaced before the restart.
+var errRescanAbandoned = errors.New("native: rescan abandoned, the wallet disconnected")
+
+// connCurrent reports whether conn is the current connection and still live.
+// It is called with lifeMtx held.
+func (w *NativeWallet) connCurrent(conn *walletConn) bool {
+	return conn != nil && w.conn == conn && conn.ctx.Err() == nil
+}
+
+// restartForRescan stops the wallet, drops its transaction history, and
+// restarts it so it recovers from the seed birthday. The ChainSynced latch is
+// cleared once the old notification handlers have stopped, so the history
+// gate stays shut until the restarted wallet's own rescan finishes: neutrino
+// recovery moves SyncedTo back up to the tip before that rescan completes.
+func (w *NativeWallet) restartForRescan() error {
 	w.log.Info("Stopping wallet for full rescan...")
 	w.btcw.Stop() // also stops the chain client (neutrino: client only)
 	w.btcw.WaitForShutdown()
+	w.btcw.SetChainSynced(false)
 
 	if err := w.forceRescan(); err != nil {
 		// Press on and restart so the wallet isn't left stopped.
@@ -396,7 +564,6 @@ func (w *NativeWallet) Rescan(_ context.Context, _ uint64) error {
 	if err := w.btcw.Synchronize(); err != nil {
 		return fmt.Errorf("native: restarting chain backend for rescan: %w", err)
 	}
-	w.receiveTxLastQuery.Store(0)
 	return nil
 }
 
@@ -456,6 +623,7 @@ func NewNativeWallet(cc ChainConfig, cfg *asset.WalletConfig, log util.Logger) *
 		watchDepths:    watchDepths,
 		txdb:           cfg.NetworkTxDB,
 		pendingTxs:     make(map[chainhash.Hash]txdb.WalletTransaction),
+		histWake:       make(chan struct{}, 1),
 	}
 }
 
@@ -513,6 +681,11 @@ func (w *NativeWallet) Locked() bool {
 func (w *NativeWallet) Connect(ctx context.Context) (*sync.WaitGroup, error) {
 	w.ctx.Store(ctx)
 
+	// The wallet is opened and replaced under lifeMtx, so a Rescan from an
+	// earlier connection cannot restart it underneath (see withHistoryReset).
+	w.lifeMtx.Lock()
+	defer w.lifeMtx.Unlock()
+
 	// recoveryWindow drives on-open address recovery, and the two backends use
 	// it differently. Recovery only runs when the window is > 0 (syncWithChain).
 	// For neutrino it gates the block-walk that scans compact filters for the
@@ -557,6 +730,10 @@ func (w *NativeWallet) Connect(ctx context.Context) (*sync.WaitGroup, error) {
 	defer errCloser.Done(w.log)
 	errCloser.Add(w.loader.UnloadWallet)
 
+	// Each connection starts its history from a full scan, before the chain
+	// sync can record anything for it.
+	w.resetHistoryForConnect()
+
 	// Synchronize builds the chain backend (if not built), starts it, and wires
 	// it as the wallet's chain client. The wallet owns the backend lifecycle.
 	w.log.Info("Synchronizing wallet with the chain backend...")
@@ -588,29 +765,43 @@ func (w *NativeWallet) Connect(ctx context.Context) (*sync.WaitGroup, error) {
 
 	errCloser.Success()
 
+	conn := &walletConn{ctx: ctx}
+	w.conn = conn
+	loader := w.loader
+
 	var wg sync.WaitGroup
 
-	// Tie wallet and backend teardown to the Connect context. Unload the wallet
-	// first (it stops btcwallet and closes its db), then fully shut down the
-	// backend — mirroring the previous SPV wallet's Stop.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		<-ctx.Done()
-		if err := w.loader.UnloadWallet(); err != nil {
-			w.log.Errorf("native: error unloading wallet on shutdown: %v", err)
-		}
-		w.btcw.Shutdown()
-		w.btcw.WaitForShutdown()
-	}()
+	// hist holds every goroutine that reads the wallet's database for history
+	// or pending-transaction work. All of them are added before the teardown
+	// goroutine below can wait on hist; blockLoop adds the passes it spawns
+	// while it is itself a member, so hist never gains a member after its
+	// count has reached zero.
+	hist := new(sync.WaitGroup)
 
 	// Block-notification goroutine — watches the wallet's NtfnServer and
 	// triggers tx-history syncs on each new block.
-	wg.Add(1)
+	hist.Add(1)
 	go func() {
-		defer wg.Done()
-		w.blockLoop(ctx)
+		defer hist.Done()
+		w.blockLoop(ctx, hist)
 	}()
+
+	// Pending-tx reconciliation goroutine.
+	hist.Add(1)
+	go func() {
+		defer hist.Done()
+		w.pendingTxLoop(ctx)
+	}()
+
+	// History watcher: runs the passes that are owed, starting with this
+	// connection's first, full one once the chain sync completes.
+	if w.txdb != nil {
+		hist.Add(1)
+		go func() {
+			defer hist.Done()
+			w.historyWatcher(ctx)
+		}()
+	}
 
 	// Peer monitoring goroutine.
 	wg.Add(1)
@@ -619,46 +810,52 @@ func (w *NativeWallet) Connect(ctx context.Context) (*sync.WaitGroup, error) {
 		w.peerLoop(ctx)
 	}()
 
-	// Pending-tx reconciliation goroutine.
+	// Tie wallet and backend teardown to the Connect context. The history
+	// workers are joined first, so none reads the database after it closes.
+	// Then unload the wallet (it stops btcwallet and closes its db), then fully
+	// shut down the backend — mirroring the previous SPV wallet's Stop.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		w.pendingTxLoop(ctx)
-	}()
-
-	// Initial tx-history sync.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		// Wait briefly so the chain client has a chance to connect before we
-		// check ChainSynced.
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(2 * time.Second):
-		}
-		_, tip := w.bestBlock()
-		w.syncTxHistory(ctx, uint64(tip))
+		w.shutdownAfter(conn, hist, func() {
+			if err := loader.UnloadWallet(); err != nil {
+				w.log.Errorf("native: error unloading wallet on shutdown: %v", err)
+			}
+			btcw.Shutdown()
+			btcw.WaitForShutdown()
+		})
 	}()
 
 	return &wg, nil
 }
 
-// bestBlock returns the hash and height of the best synced block according to
-// the chain client, or zero/genesis values if not yet synced.
-func (w *NativeWallet) bestBlock() (*chainhash.Hash, int32) {
-	if w.btcw == nil {
-		return &chainhash.Hash{}, 0
+// shutdownAfter waits for conn's context to end and for every member of hist
+// to return, then ends the connection and runs unload under lifeMtx, so a
+// Rescan's restart never overlaps the unload.
+func (w *NativeWallet) shutdownAfter(conn *walletConn, hist *sync.WaitGroup, unload func()) {
+	<-conn.ctx.Done()
+	hist.Wait()
+	w.lifeMtx.Lock()
+	defer w.lifeMtx.Unlock()
+	if w.conn == conn {
+		w.conn = nil
 	}
-	cc := w.btcw.ChainClient()
-	if cc == nil {
-		return &chainhash.Hash{}, 0
-	}
-	h, height, err := cc.GetBestBlock()
-	if err != nil {
-		return &chainhash.Hash{}, 0
-	}
-	return h, height
+	unload()
+}
+
+// resetHistoryForConnect zeroes the history cursor and the scan floor and
+// owes a pass, so the first pass of a connection is a full scan. That scan
+// announces rows new to the transaction database unless no scan has completed
+// since the wallet was constructed or last rescanned (histAnnounce). The
+// previous connection's history workers have all returned by now: Disconnect
+// waits for the WaitGroup Connect returned, which waits for them (see
+// shutdownAfter). Connect calls it under lifeMtx.
+func (w *NativeWallet) resetHistoryForConnect() {
+	w.histMtx.Lock()
+	defer w.histMtx.Unlock()
+	w.receiveTxLastQuery.Store(0)
+	w.scanFloor.Store(0)
+	w.markOwed()
 }
 
 // Balance returns the wallet's available, immature, and locked balances.
@@ -940,35 +1137,69 @@ func (w *NativeWallet) EstimateSendTxFee(address string, value, feeRate uint64, 
 	return uint64(authoredTx.TotalInput) - out, isValidAddress, nil
 }
 
-// SyncStatus returns the current chain-sync state.
+// SyncStatus returns the wallet's sync state. Synced means the chain is
+// processed up to the backend's tip after this connection's recovery and
+// rescan (chainState.synced), and the connection's first history scan has
+// completed, so the transaction history holds what that sync recorded. A
+// wallet with no transaction database runs no history scan and is synced with
+// the chain.
 func (w *NativeWallet) SyncStatus() (*asset.SyncStatus, error) {
-	if w.btcw == nil {
-		return &asset.SyncStatus{}, nil
-	}
-
 	// localTip is our synced header tip; targetTip is the height the backend is
 	// syncing toward (the electrum server's reported best, the neutrino sync
 	// target). targetTip is always >= localTip, so progress climbs from near-0%
 	// to 100% as headers download rather than pinning at ~100%.
-	localTip, targetTip, backendSynced := w.btcw.SyncHeight()
-	if localTip < 0 {
+	st, ok := w.readChainState()
+	if !ok || st.localTip < 0 {
 		return &asset.SyncStatus{}, nil
 	}
 
-	targetHeight := targetTip
+	targetHeight := st.targetTip
 	if targetHeight <= 0 {
-		targetHeight = localTip
+		targetHeight = st.localTip
 	}
 
-	walletBlock := w.btcw.Manager.SyncedTo()
-	synced := backendSynced && walletBlock.Height > 0 &&
-		walletBlock.Height >= localTip
-
+	historySynced := w.txdb == nil || w.receiveTxLastQuery.Load() != 0
 	return &asset.SyncStatus{
-		Synced:       synced,
+		Synced:       st.synced() && historySynced,
 		TargetHeight: uint64(targetHeight),
-		Blocks:       uint64(walletBlock.Height),
+		Blocks:       uint64(st.syncedTo),
 	}, nil
+}
+
+// readChainState reads the chain state the history gate and SyncStatus use.
+// ok is false while the wallet is not open.
+func (w *NativeWallet) readChainState() (st chainState, ok bool) {
+	if w.chainStateFn != nil {
+		return w.chainStateFn()
+	}
+	if w.btcw == nil {
+		return chainState{}, false
+	}
+	localTip, targetTip, backendSynced := w.btcw.SyncHeight()
+	return chainState{
+		localTip:      localTip,
+		targetTip:     targetTip,
+		backendSynced: backendSynced,
+		rescanDone:    w.btcw.ChainSynced(),
+		syncedTo:      w.btcw.Manager.SyncedTo().Height,
+	}, true
+}
+
+// readGateState reads the chain state for the history gate. Until the
+// wallet's ChainSynced latch is set the gate is shut whatever the heights, so
+// it checks the latch first and skips the backend's height and peer queries
+// while it is clear, as it is through a long first sync.
+func (w *NativeWallet) readGateState() (st chainState, ok bool) {
+	if w.chainStateFn == nil && w.btcw != nil && !w.btcw.ChainSynced() {
+		return chainState{}, true
+	}
+	return w.readChainState()
+}
+
+// chainSynced reports whether the history gate is open: see chainState.synced.
+func (w *NativeWallet) chainSynced() bool {
+	st, ok := w.readGateState()
+	return ok && st.synced()
 }
 
 // TxHistory returns paginated transaction history from the local txdb.
@@ -1092,9 +1323,20 @@ func (w *NativeWallet) storePendingTx(txHash *chainhash.Hash, wt *txdb.WalletTra
 // inputs while still unconfirmed). Without these, a balance change the wallet
 // already sees never propagates to the UI, even on a manual refresh — core only
 // re-reads its cached balance, which these notifications are what update.
-func (w *NativeWallet) blockLoop(ctx context.Context) {
+//
+// hist is the connection's group of history workers, of which blockLoop is a
+// member; each pass it spawns joins it, so the wallet is not unloaded under a
+// running pass.
+func (w *NativeWallet) blockLoop(ctx context.Context, hist *sync.WaitGroup) {
 	cl := w.btcw.NtfnServer.TransactionNotifications()
 	defer cl.Done()
+	spawn := func(f func()) {
+		hist.Add(1)
+		go func() {
+			defer hist.Done()
+			f()
+		}()
+	}
 	for {
 		select {
 		case note := <-cl.C:
@@ -1126,11 +1368,11 @@ func (w *NativeWallet) blockLoop(ctx context.Context) {
 				if w.cfg.OnTip != nil {
 					w.cfg.OnTip(last.Height)
 				}
-				go w.syncTxHistory(ctx, uint64(last.Height))
+				spawn(func() { w.syncTxHistory(ctx) })
 			case len(note.UnminedTransactions) > 0:
 				// A new unconfirmed tx: an incoming receive still in the
 				// mempool, or an outgoing send. Surface it and push the balance.
-				go w.handleUnminedTxChange(ctx)
+				spawn(func() { w.handleUnminedTxChange(ctx) })
 			}
 		case <-ctx.Done():
 			return
@@ -1182,7 +1424,7 @@ func (w *NativeWallet) PushBalance() {
 // This MUST run off blockLoop (see the comment there): it does blocking db work
 // and the NtfnServer channel that drives blockLoop is unbuffered.
 func (w *NativeWallet) handleUnminedTxChange(ctx context.Context) {
-	w.syncTxHistory(ctx, uint64(w.btcw.Manager.SyncedTo().Height))
+	w.syncTxHistory(ctx)
 	if bal, err := w.Balance(); err != nil {
 		w.log.Errorf("native: balance after unmined tx change: %v", err)
 	} else {
@@ -1261,27 +1503,221 @@ func (w *NativeWallet) peerLoop(ctx context.Context) {
 // together, such as several in one electrum status diff, each trigger a
 // request within milliseconds, and a pass that took its ListSinceBlock
 // snapshot before the later ones were stored would otherwise leave them
-// unrecorded until the next block. A rerun scans to the synced height its own
-// sync check reports, since the requests it serves may carry newer tips than
-// this call's. Each scan covers the scan floor it claims, and the next scan
-// reaches any height armed after that claim, whatever its value, provided it
-// runs and its read succeeds (see takeScanFloor). Callers share the wallet's
-// connection context, under which a rerun runs.
-func (w *NativeWallet) syncTxHistory(ctx context.Context, tip uint64) {
+// unrecorded until the next block. Each scan covers the scan floor it claims,
+// and the next scan reaches any height armed after that claim, whatever its
+// value, provided it runs and its read succeeds (see takeScanFloor). Callers
+// share the wallet's connection context, under which a rerun runs.
+//
+// Each pass, rerun or not, is admitted (see histMtx), then checks the chain
+// gate and takes the wallet's synced height from that check as its tip, so a
+// pass never stores a mined row at or below the wallet's height as pending
+// for want of a current tip. A pass the gate refuses, and a scan that does not
+// complete, owe a pass to the history watcher (markOwed).
+//
+// It returns the outcome of the last pass it ran, or passNotRun when it ran
+// none because a running pass took the request as a rerun.
+func (w *NativeWallet) syncTxHistory(ctx context.Context) passOutcome {
 	if w.txdb == nil || w.btcw == nil {
-		return
+		return passNotRun
 	}
-	w.txHistorySync.do(ctx, func(rerun bool) {
-		ss, err := w.SyncStatus()
-		if err != nil || ss == nil || !ss.Synced {
+	out := passNotRun
+	w.txHistorySync.do(ctx, func(bool) {
+		out = w.historyPass(ctx)
+	})
+	return out
+}
+
+// passOutcome is what became of a history pass.
+type passOutcome int
+
+const (
+	// passNotRun: no scan ran. The request was queued behind a running
+	// pass, admission was closed, or the chain gate refused it.
+	passNotRun passOutcome = iota
+	// passCompleted: the scan completed and stored its cursor.
+	passCompleted
+	// passReadFailed: the scan's read of the wallet's transactions failed.
+	passReadFailed
+	// passStopped: the scan stopped early, cancelled or overtaken by Rescan.
+	passStopped
+)
+
+// historyPass runs one admitted pass of syncTxHistory.
+func (w *NativeWallet) historyPass(ctx context.Context) passOutcome {
+	gen, admitted := w.admitPass()
+	if !admitted {
+		// Rescan has admission closed; reopening it owes a pass.
+		return passNotRun
+	}
+	defer w.histPasses.Done()
+	st, ok := w.readGateState()
+	if !ok || !st.synced() {
+		w.markOwed()
+		return passNotRun
+	}
+	tip := uint64(st.syncedTo)
+	out := w.scanNewTransactions(ctx, tip, gen)
+	if w.passCurrent(gen) {
+		w.updatePendingTransactions(ctx, tip)
+	}
+	return out
+}
+
+// admitPass registers a history pass in histPasses and returns the generation
+// it runs under, or reports false while Rescan has admission closed. The
+// admission test, the generation read and the registration happen under one
+// lock, so Rescan's wait covers every pass admitted before it closed
+// admission.
+func (w *NativeWallet) admitPass() (gen uint64, admitted bool) {
+	w.histMtx.Lock()
+	defer w.histMtx.Unlock()
+	if w.histClosed {
+		return 0, false
+	}
+	w.histPasses.Add(1)
+	return w.histGen, true
+}
+
+// passCurrent reports whether a pass admitted under gen may still write:
+// admission is open and no Rescan has reset the history since.
+func (w *NativeWallet) passCurrent(gen uint64) bool {
+	w.histMtx.Lock()
+	defer w.histMtx.Unlock()
+	return !w.histClosed && w.histGen == gen
+}
+
+// markOwed records that a history scan beginning after this call is owed, and
+// wakes an idle watcher. The requested sequence only rises, so a mark made
+// while an earlier one is unpaid is kept, not merged into it.
+func (w *NativeWallet) markOwed() {
+	want := w.scanStarts.Load() + 1
+	for {
+		cur := w.histRequested.Load()
+		if cur >= want || w.histRequested.CompareAndSwap(cur, want) {
+			break
+		}
+	}
+	w.wakeWatcher()
+}
+
+// wakeWatcher wakes the history watcher without blocking.
+func (w *NativeWallet) wakeWatcher() {
+	select {
+	case w.histWake <- struct{}{}:
+	default:
+	}
+}
+
+// historyMark is the progress the history watcher compares to decide whether
+// a wait has been overtaken: the completed scan sequence and the generation.
+type historyMark struct {
+	completed, gen uint64
+}
+
+func (w *NativeWallet) historyMark() historyMark {
+	w.histMtx.Lock()
+	defer w.histMtx.Unlock()
+	return historyMark{w.histCompleted.Load(), w.histGen}
+}
+
+// historyOwed reports whether a history scan is owed: no current-generation
+// scan that began after the latest mark has completed.
+func (w *NativeWallet) historyOwed() bool {
+	return w.histCompleted.Load() < w.histRequested.Load()
+}
+
+// historyPollInterval is how often the history watcher retries while a pass
+// is owed but none could run: the gate is shut, admission is closed, or a
+// running pass took the request as a rerun. It is also the first retry delay
+// after a failed read. historyRetryMax caps the retry delay, which doubles with
+// each failed read in a row. Variables so tests can shorten them.
+var (
+	historyPollInterval = 500 * time.Millisecond
+	historyRetryMax     = 30 * time.Second
+)
+
+// historyWatcher runs the history passes that are owed: the first, full pass
+// of a connection or after a Rescan, once the chain gate opens; a pass the
+// gate refused, such as a block's request that arrived between the header and
+// the block's processing; and a scan that failed. A refusal records the debt
+// itself, so a gate that is shut for less than the poll interval still gets
+// its pass. While nothing is owed the watcher sleeps until it is woken.
+//
+// While something is owed and no pass of its own can run, it retries every
+// poll interval. Only a pass of its own whose read failed lengthens the
+// delay, which doubles to historyRetryMax and returns to the poll interval
+// once a scan completes. A wait ends early only when another scan completes
+// or a Rescan starts a new generation; other wake-ups, such as a burst of
+// refused requests or the debt a failing pass marks, leave the deadline in
+// place.
+func (w *NativeWallet) historyWatcher(ctx context.Context) {
+	backoff := historyPollInterval
+	var retryAt time.Time
+	var mark historyMark
+	for {
+		if !w.historyOwed() {
+			backoff, retryAt = historyPollInterval, time.Time{}
+			select {
+			case <-w.histWake:
+			case <-ctx.Done():
+				return
+			}
+			continue
+		}
+		if !retryAt.IsZero() {
+			alive, overtaken := w.waitRetry(ctx, retryAt, mark)
+			if !alive {
+				return
+			}
+			retryAt = time.Time{}
+			if overtaken {
+				backoff = historyPollInterval
+			}
+			continue
+		}
+		// Progress since the last attempt resets the delay, even when the
+		// wait that followed it ended on its timer before seeing it.
+		if m := w.historyMark(); m != mark {
+			backoff, mark = historyPollInterval, m
+		}
+		if !w.chainSynced() {
+			retryAt = time.Now().Add(historyPollInterval)
+			continue
+		}
+		out := w.syncTxHistory(ctx)
+		if ctx.Err() != nil {
 			return
 		}
-		if rerun {
-			tip = ss.Blocks
+		switch {
+		case !w.historyOwed():
+			backoff = historyPollInterval
+		case out == passReadFailed:
+			retryAt = time.Now().Add(backoff)
+			backoff = min(2*backoff, historyRetryMax)
+		default:
+			retryAt = time.Now().Add(historyPollInterval)
 		}
-		w.scanNewTransactions(ctx, tip)
-		w.updatePendingTransactions(ctx, tip)
-	})
+	}
+}
+
+// waitRetry waits until the deadline. It returns early with overtaken true
+// when a wake-up finds the history moved on from mark, and reports alive
+// false if ctx ends.
+func (w *NativeWallet) waitRetry(ctx context.Context, until time.Time, mark historyMark) (alive, overtaken bool) {
+	t := time.NewTimer(time.Until(until))
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			return true, false
+		case <-ctx.Done():
+			return false, false
+		case <-w.histWake:
+			if w.historyMark() != mark {
+				return true, true
+			}
+		}
+	}
 }
 
 // rerunGuard runs one pass of a job at a time without losing a request made
@@ -1380,9 +1816,24 @@ func (w *NativeWallet) takeScanFloor(lastQuery uint64) (from, floor uint64) {
 
 // scanNewTransactions queries the wallet for transactions since the last scan
 // and records any unknown ones in the txdb.
-func (w *NativeWallet) scanNewTransactions(ctx context.Context, tip uint64) {
+//
+// gen is the generation the pass was admitted under. The scan stores its
+// cursor, sends the history note and publishes its start number as completed
+// only if gen is still current and ctx is live, all under histMtx, so a scan
+// overtaken by Rescan leaves no cursor, completion or history note behind;
+// rows it stored and notes it sent before Rescan's reset remain. A scan that
+// does not complete puts its claimed floor back and then owes a pass, so the
+// retry scans the floor.
+//
+// Rows are recorded without a note each while histAnnounce is clear (see the
+// field). The first scan of each connection sends the history note.
+func (w *NativeWallet) scanNewTransactions(ctx context.Context, tip, gen uint64) passOutcome {
 	const blockQueryBuffer = 3
 
+	// The start number comes before the floor claim and the snapshot, so a
+	// debt marked before this scan began is paid only by a scan whose
+	// snapshot follows the mark.
+	seq := w.scanStarts.Add(1)
 	lastQuery, floor := w.takeScanFloor(w.receiveTxLastQuery.Load())
 	// Every return before the cursor advance leaves the cursor where it was,
 	// so the claimed floor goes back for the next scan. Dropping it would
@@ -1391,6 +1842,7 @@ func (w *NativeWallet) scanNewTransactions(ctx context.Context, tip uint64) {
 	defer func() {
 		if !scanned {
 			w.armScanFloor(floor)
+			w.markOwed()
 		}
 	}()
 	var fromHeight int32
@@ -1402,29 +1854,41 @@ func (w *NativeWallet) scanNewTransactions(ctx context.Context, tip uint64) {
 	txs, err := w.btcw.ListSinceBlock(fromHeight, -1, syncHeight)
 	if err != nil {
 		w.log.Errorf("native: ListSinceBlock(%d): %v", fromHeight, err)
-		return
+		return passReadFailed
 	}
 
-	isInitial := lastQuery == 0
+	w.histMtx.Lock()
+	silent := !w.histAnnounce
+	w.histMtx.Unlock()
 
 	for i := range txs {
 		if ctx.Err() != nil {
-			return
+			return passStopped
 		}
-		w.recordBtcjsonTx(ctx, &txs[i], tip, isInitial)
+		w.recordBtcjsonTx(ctx, &txs[i], tip, silent)
 	}
 
+	w.histMtx.Lock()
+	defer w.histMtx.Unlock()
+	if w.histClosed || w.histGen != gen || ctx.Err() != nil {
+		return passStopped
+	}
 	scanned = true
 	w.receiveTxLastQuery.Store(tip)
-
-	if isInitial {
+	w.histAnnounce = true
+	if seq > w.histCompleted.Load() {
+		w.histCompleted.Store(seq)
+	}
+	if lastQuery == 0 {
 		w.emit.TransactionHistorySyncedNote()
 	}
+	w.wakeWatcher()
+	return passCompleted
 }
 
 // recordBtcjsonTx processes one btcjson.ListTransactionsResult and stores it in
-// the txdb if not already present.
-func (w *NativeWallet) recordBtcjsonTx(_ context.Context, tx *btcjson.ListTransactionsResult, tip uint64, isInitial bool) {
+// the txdb if not already present. When silent, it sends no transaction note.
+func (w *NativeWallet) recordBtcjsonTx(_ context.Context, tx *btcjson.ListTransactionsResult, tip uint64, silent bool) {
 	txHash, err := chainhash.NewHashFromStr(tx.TxID)
 	if err != nil {
 		w.log.Errorf("native: invalid txid %q: %v", tx.TxID, err)
@@ -1451,7 +1915,7 @@ func (w *NativeWallet) recordBtcjsonTx(_ context.Context, tx *btcjson.ListTransa
 				w.pendingTxs[*txHash] = p
 			}
 			w.pendingMtx.Unlock()
-			if !isInitial {
+			if !silent {
 				w.emit.TransactionNote(existing, false)
 			}
 		}
@@ -1486,13 +1950,16 @@ func (w *NativeWallet) recordBtcjsonTx(_ context.Context, tx *btcjson.ListTransa
 		ts = uint64(time.Now().Unix())
 	}
 
-	const blockQueryBuffer = 3
-	// Within blockQueryBuffer of the tip: treat as not-yet-final (it will be
-	// confirmed on a later pass). The tip < blockQueryBuffer guard avoids a
-	// uint64 underflow of tip-blockQueryBuffer on a very short chain
-	// (regtest/simnet or early sync), where every positive height is within the
-	// buffer anyway.
-	if blockNumber > 0 && (tip < blockQueryBuffer || blockNumber >= tip-blockQueryBuffer) {
+	// A row mined at or below the pass's tip with confTxFinality
+	// confirmations is stored final, with its block and block time, so it is
+	// written once and the pending reconciliation that follows the scan has
+	// nothing to change or announce. Storing it pending instead would make
+	// that reconciliation re-store it and emit a TransactionNote for every
+	// mined row, which defeats the silent first pass. A row above the tip (a
+	// block that connected after the pass read its tip) or short of finality
+	// stays pending, as does an unmined one, and the reconciliation settles
+	// it.
+	if blockNumber > 0 && (blockNumber > tip || tip-blockNumber+1 < confTxFinality) {
 		blockNumber = 0
 	}
 
@@ -1522,7 +1989,7 @@ func (w *NativeWallet) recordBtcjsonTx(_ context.Context, tx *btcjson.ListTransa
 		w.pendingTxs[*txHash] = *wt
 		w.pendingMtx.Unlock()
 	}
-	if !isInitial {
+	if !silent {
 		w.emit.TransactionNote(wt, false)
 	}
 }
