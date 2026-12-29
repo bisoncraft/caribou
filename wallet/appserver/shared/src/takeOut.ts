@@ -838,6 +838,8 @@ const takeOutSpec: TransferSpec<TakeOutInputs, WithdrawPreview, unknown> = {
   dest: pv => pv.destAssetID,
   problem: r => r ?? NO_FIT,
   quantity: pv => pv.gross,
+  // "All" is the whole supplied balance, which interest raises.
+  grows: inp => inp.amount === '',
   refusal: accountRefusal
 }
 
@@ -1085,6 +1087,11 @@ export function useTakeOut (opts: UseTakeOutOptions) {
     slideKey: slide,
     refreshed: x.refreshed,
     takeOut: () => { if (canTakeOut) x.execute() },
+    // hold is told when a phone slide is pressed and let go: a preview that
+    // arrives during the drag waits for the release, which confirms the
+    // figures on screen. A take-out of "All" is asked again as interest
+    // grows it, and a drag isn't dropped for that.
+    hold: x.hold,
     back: () => { if (!x.frozen) { setFixed(null); setStep('amount'); x.setNote('') } },
     now: x.now,
     // On its way

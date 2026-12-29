@@ -183,6 +183,24 @@ export function mergeShown (shown: LendingOp[], incoming: LendingOp[]): { shown:
 // SLIDE_OFF is the slide key while the slide isn't allowed.
 export const SLIDE_OFF = 'off'
 
+// GROWTH_BOUND is the largest rise that counts as a balance growing on its
+// own since the password was last cleared, as a share of the amount then:
+// one part in ten thousand. Interest at any realistic rate adds about one
+// part in a hundred million over a PREVIEW_REFRESH_MS, so the bound covers
+// hours of it, while money arriving in between (a supply landing, here or
+// from another device) goes past it and is a change.
+const GROWTH_BOUND = BigInt(10_000)
+
+// grewLittle reports whether next, a base-unit amount, is at or above prev
+// and above base by no more than base / GROWTH_BOUND: it never fell since
+// the last preview, and all it rose since base is within the bound.
+export function grewLittle (base: string, prev: string, next: string): boolean {
+  if (![base, prev, next].every(a => /^\d+$/.test(a))) return false
+  const b = BigInt(base)
+  const n = BigInt(next)
+  return n >= BigInt(prev) && n >= b && n - b <= b / GROWTH_BOUND
+}
+
 // slideKey names what a phone slide confirms: the approval's exact terms
 // (base units, not rounded text, since two bounds can round to the same
 // line), what the check step shows and decides on, and the transfers it
@@ -353,6 +371,12 @@ export interface TransferSpec<I, P extends TransferPreview, E> {
   // was asked for (a lowered take-out, a whole balance swept): a refresh
   // for the same inputs that moves another quantity clears the password.
   quantity?: (pv: P) => string
+  // grows reports whether inputs ask for a quantity that rises on its own
+  // between previews, as "All" of a balance that earns interest does: a
+  // refresh that moves a little more than the last one, and in all a little
+  // more than when the password was last cleared (grewLittle), is then no
+  // change. One that moves less, or much more, is.
+  grows?: (inp: I) => boolean
   // refusal words a refusal of an execute call that had an answer.
   refusal: (code: number, details?: RefusalDetails) => string
 }
@@ -403,7 +427,16 @@ export function useTransfer<I, P extends TransferPreview, E> (spec: TransferSpec
   // changed is set when a refreshed preview for the same inputs moves
   // another amount than the one the typed password confirmed.
   const [changed, setChanged] = useState(false)
-  const lastFit = useRef<{ key: string, quantity: string } | null>(null)
+  // lastFit is the inputs and quantity of the last preview, and base the
+  // quantity when the password was last cleared, or of the first preview
+  // of these inputs: an "All" that grows is measured from it (grows).
+  const lastFit = useRef<{ key: string, quantity: string, base: string } | null>(null)
+  // clearPW clears the password, and the quantity a rise is measured from
+  // becomes that of the preview shown.
+  const clearPW = useCallback(() => {
+    setPW('')
+    if (lastFit.current) lastFit.current.base = lastFit.current.quantity
+  }, [])
   // waiting is set while a lost call is being settled.
   const [waiting, setWaiting] = useState(() => {
     if (adopted) adopted.lost = true
@@ -444,16 +477,32 @@ export function useTransfer<I, P extends TransferPreview, E> (spec: TransferSpec
     }
   }, [])
 
+  // holding is set while a phone slide is pressed (hold). An answer that
+  // arrives then is parked, the latest one only, and shown at the release,
+  // unless a later request started since or a transfer is open by then: the
+  // release confirms the figures on screen for the whole drag.
+  const holding = useRef(false)
+  const parked = useRef<{ g: number, inp: I, r: any, askedAt: number } | null>(null)
+
   // fetchPreview asks for a preview of inputs. An answer to an earlier
   // request, or one that arrives once the button was pressed or while a
   // transfer is open, is dropped, and so is one for other inputs than
   // asked.
   const fetchPreview = useCallback(async (inp: I) => {
-    const s = specRef.current
     const g = ++previewGen.current
     const askedAt = Date.now()
-    const r = await postWithin(s.previewPath, s.request(inp), PREVIEW_TIMEOUT_MS)
+    const r = await postWithin(specRef.current.previewPath, specRef.current.request(inp), PREVIEW_TIMEOUT_MS)
     if (g !== previewGen.current || !mounted.current || open) return
+    if (holding.current) {
+      parked.current = { g, inp, r, askedAt }
+      return
+    }
+    showPreview(inp, r, askedAt)
+  }, [])
+
+  // showPreview shows the answer r to a preview request for inp.
+  const showPreview = useCallback((inp: I, r: any, askedAt: number) => {
+    const s = specRef.current
     const pv = r?.ok ? r.preview as P | undefined : undefined
     if (!pv?.previewID) {
       setPreviewErr(s.problem(r))
@@ -469,11 +518,16 @@ export function useTransfer<I, P extends TransferPreview, E> (spec: TransferSpec
     const q = s.quantity?.(pv)
     const k = s.key(inp)
     if (q !== undefined) {
-      if (lastFit.current?.key === k && lastFit.current.quantity !== q) {
+      const last = lastFit.current
+      if (last?.key !== k) {
+        lastFit.current = { key: k, quantity: q, base: q }
+      } else if (last.quantity !== q && !(s.grows?.(inp) && grewLittle(last.base, last.quantity, q))) {
         setPW('')
         setChanged(true)
+        lastFit.current = { key: k, quantity: q, base: q }
+      } else {
+        last.quantity = q
       }
-      lastFit.current = { key: k, quantity: q }
     }
     setPreviewErr(null)
     setPreview(pv)
@@ -484,7 +538,7 @@ export function useTransfer<I, P extends TransferPreview, E> (spec: TransferSpec
     setShown(m.shown)
     if (m.added.length && hadPreview.current) {
       setHighlight(h => [...h, ...m.added])
-      setPW('')
+      clearPW()
     }
     hadPreview.current = true
   }, [])
@@ -507,7 +561,7 @@ export function useTransfer<I, P extends TransferPreview, E> (spec: TransferSpec
     setChanged(false)
     setRefreshed(false)
     if (frozen) return
-    setPW('')
+    clearPW()
     setPreview(null)
     setPreviewFor('')
     setPreviewAt(0)
@@ -524,7 +578,7 @@ export function useTransfer<I, P extends TransferPreview, E> (spec: TransferSpec
       if (!stopped) to = setTimeout(next, PREVIEW_REFRESH_MS)
     }
     next()
-    return () => { stopped = true; clearTimeout(to); previewGen.current++ }
+    return () => { stopped = true; clearTimeout(to); previewGen.current++; parked.current = null }
   }, [o.checking, way, frozen, inputsKey, again])
 
   // A clock for the preview's age and the stages' wording, read again when
@@ -556,7 +610,7 @@ export function useTransfer<I, P extends TransferPreview, E> (spec: TransferSpec
       case 'refused':
         open = null
         setWaiting(false)
-        setPW('')
+        clearPW()
         setNote(pnd.lost ? settledText() : specRef.current.refusal(a.code, a.details))
         setPreview(null)
         setPreviewFor('')
@@ -578,7 +632,7 @@ export function useTransfer<I, P extends TransferPreview, E> (spec: TransferSpec
         // Nothing is open: the error shows, and new figures come.
         open = null
         setWaiting(false)
-        if (a.code === WRONG_PASSWORD) setPW('')
+        if (a.code === WRONG_PASSWORD) clearPW()
         setNote(apiErrorText(a), a.code === WRONG_PASSWORD ? 'password' : 'other')
         setFrozen(false)
     }
@@ -693,16 +747,29 @@ export function useTransfer<I, P extends TransferPreview, E> (spec: TransferSpec
     waiting,
     pw,
     // Typing a password again answers a changed amount, and a password the
-    // server didn't take.
+    // server didn't take. Emptying the field is a clear like any other
+    // (clearPW): a rise is measured from there.
     setPW: (v: string) => {
+      if (!v) {
+        clearPW()
+        return
+      }
       setPW(v)
-      if (!v) return
       setChanged(false)
       if (noteKind.current === 'password') setNote('')
     },
     now,
     way,
     op,
+    // hold is told when a phone slide is pressed and let go: while it is
+    // pressed, a preview that arrives waits for the release (holding).
+    hold: (on: boolean) => {
+      holding.current = on
+      if (on) return
+      const p = parked.current
+      parked.current = null
+      if (p && p.g === previewGen.current && mounted.current && !open) showPreview(p.inp, p.r, p.askedAt)
+    },
     // execute sends the shown preview, when there is one.
     // Only the current visit's preview is sent: current needs previewFor,
     // which every change of inputs drops, to match the inputs shown.

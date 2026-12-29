@@ -446,7 +446,7 @@ function TakeCheck ({ m }: { m: TakeModel }) {
       noted={Boolean(m.note || m.problem)}
       quiet={!p || !f || m.frozen || Boolean(m.problem)}
       requirePW={m.requirePW} pw={m.pw} setPW={m.setPW} sending={m.sending} fresh={m.fresh} refreshed={m.refreshed}
-      slide={m.slideLabel} slideKey={m.slideKey} canGo={m.canTakeOut} go={m.takeOut} />
+      slide={m.slideLabel} slideKey={m.slideKey} canGo={m.canTakeOut} go={m.takeOut} hold={m.hold} />
   )
   return (
     <Flow title={t('Take out')} step={2} onBack={m.frozen ? undefined : m.back} busy={m.sending && !m.waiting} foot={foot} commit={commit}>

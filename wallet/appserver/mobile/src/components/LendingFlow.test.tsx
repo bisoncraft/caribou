@@ -88,6 +88,9 @@ const WITHDRAWAL = {
   preparing: false
 }
 
+// LOWERED is WITHDRAWAL renewed for less, as the pool lets out.
+const LOWERED = { ...WITHDRAWAL, previewID: 'w2', gross: '400000000', amount: '399990000', lowered: true }
+
 const SWEEP = {
   tokenID: USDC_TOKEN,
   symbol: 'USDC',
@@ -214,8 +217,8 @@ function hold () {
   const th = slider()
   fireEvent.pointerDown(th, { clientX: 0, pointerId: 1 })
   fireEvent.pointerMove(th, { clientX: 0.9 * TRAVEL, pointerId: 1 })
-  return async () => {
-    await act(async () => { fireEvent.pointerUp(th, { clientX: 0.9 * TRAVEL, pointerId: 1 }) })
+  return async (at = 0.9) => {
+    await act(async () => { fireEvent.pointerUp(th, { clientX: at * TRAVEL, pointerId: 1 }) })
     await flush()
   }
 }
@@ -544,17 +547,188 @@ describe('taking out on the phone', () => {
 
   it('clears the password with a note when the amount moved changes', async () => {
     app.appSettings.sendRequiresPassword = true
-    posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: WITHDRAWAL }, { ok: true, preview: { ...WITHDRAWAL, previewID: 'w2', gross: '400000000', amount: '399990000', lowered: true } }]
+    posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: WITHDRAWAL }, { ok: true, preview: LOWERED }]
     await mount({ kind: 'takeOut', ticker: 'USDC' })
     fireEvent.change(screen.getByLabelText('How much?'), { target: { value: '500' } })
     await click('Continue')
     fireEvent.change(screen.getByLabelText('App password'), { target: { value: 'secret' } })
-    const release = hold()
     await flush(10_000)
     expect((screen.getByLabelText('App password') as HTMLInputElement).value).toBe('')
     expect(screen.getByText('The amount changed. Check it, then type your password again.')).toBeInTheDocument()
-    await release()
-    expect(executes('/api/rhea/withdraw/execute')).toEqual([])
+    expect(off()).toBe(true)
+  })
+
+  // "All" is the whole supplied balance, which interest raises a few base
+  // units between previews, and the quote's deliveries with it.
+  const allOf = (n: number, previewID: string) => ({
+    ...WITHDRAWAL,
+    previewID,
+    gross: String(1000000000 + n),
+    amount: String(999990000 + n),
+    atomsOut: 999e6 + n,
+    minAtomsOut: 996e6 + n,
+    amountInUSD: '999.99'
+  })
+
+  // toCheck opens the check step, for "All" or for 500 USDC, with the
+  // password typed.
+  async function toCheck (all: boolean) {
+    app.appSettings.sendRequiresPassword = true
+    await mount({ kind: 'takeOut', ticker: 'USDC', all })
+    if (!all) fireEvent.change(screen.getByLabelText('How much?'), { target: { value: '500' } })
+    await click('Continue')
+    fireEvent.change(screen.getByLabelText('App password'), { target: { value: 'secret' } })
+  }
+  const pw = () => (screen.getByLabelText('App password') as HTMLInputElement).value
+  const CHANGED = 'The amount changed. Check it, then type your password again.'
+
+  it('keeps the password while "All" grows, and a drag begun after it sends the newest figures', async () => {
+    posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: allOf(0, 'w1') }, { ok: true, preview: allOf(16, 'w2') }]
+    await toCheck(true)
+    await flush(10_000)
+    expect(executes('/api/rhea/withdraw/preview')).toHaveLength(2)
+    expect(pw()).toBe('secret')
+    expect(screen.queryByText(CHANGED)).toBeNull()
+    await slide()
+    expect(executes('/api/rhea/withdraw/execute')).toEqual([{ previewID: 'w2', pass: 'secret' }])
+  })
+
+  describe('a drag', () => {
+    it('sends the figures it began on, whatever arrives during it', async () => {
+      posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: WITHDRAWAL }, { ok: true, preview: LOWERED }]
+      await toCheck(false)
+      const release = hold()
+      await flush(10_000)
+      expect(executes('/api/rhea/withdraw/preview')).toHaveLength(2)
+      expect(text()).toContain('You take out500 USDC')
+      expect(pw()).toBe('secret')
+      await release()
+      expect(executes('/api/rhea/withdraw/execute')).toEqual([{ previewID: 'w1', pass: 'secret' }])
+    })
+
+    it('that is let go short shows what arrived during it, and the password goes', async () => {
+      posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: WITHDRAWAL }, { ok: true, preview: LOWERED }]
+      await toCheck(false)
+      const release = hold()
+      await flush(10_000)
+      expect(screen.queryByText(CHANGED)).toBeNull()
+      await release(0.5)
+      expect(text()).toContain('You take out400 USDC')
+      expect(pw()).toBe('')
+      expect(screen.getByText(CHANGED)).toBeInTheDocument()
+      expect(Number(slider().getAttribute('aria-valuenow'))).toBe(0)
+      expect(executes('/api/rhea/withdraw/execute')).toEqual([])
+    })
+
+    it.each([
+      ['cancelled', 'pointerCancel'],
+      ['whose capture is lost', 'lostPointerCapture']
+    ] as const)('%s shows what arrived during it, sends nothing, and the figures keep coming', async (_name, end) => {
+      posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: WITHDRAWAL }, { ok: true, preview: LOWERED },
+        { ok: true, preview: { ...WITHDRAWAL, previewID: 'w3', gross: '300000000', amount: '299990000', lowered: true } }]
+      await toCheck(false)
+      hold()
+      await flush(10_000)
+      expect(text()).toContain('You take out500 USDC')
+      await act(async () => { fireEvent[end](slider(), { pointerId: 1 }) })
+      expect(text()).toContain('You take out400 USDC')
+      expect(pw()).toBe('')
+      expect(screen.getByText(CHANGED)).toBeInTheDocument()
+      expect(Number(slider().getAttribute('aria-valuenow'))).toBe(0)
+      await flush(10_000)
+      expect(executes('/api/rhea/withdraw/preview')).toHaveLength(3)
+      expect(text()).toContain('You take out300 USDC')
+      expect(executes('/api/rhea/withdraw/execute')).toEqual([])
+    })
+
+    it('holds back an answer to a request already out when it began', async () => {
+      let answer: (v: unknown) => void = () => {}
+      posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: WITHDRAWAL }, async () => await new Promise(resolve => { answer = resolve })]
+      await toCheck(false)
+      await flush(10_000)
+      expect(executes('/api/rhea/withdraw/preview')).toHaveLength(2)
+      const release = hold()
+      await act(async () => { answer({ ok: true, preview: LOWERED }) })
+      await flush()
+      expect(text()).toContain('You take out500 USDC')
+      await release()
+      expect(executes('/api/rhea/withdraw/execute')).toEqual([{ previewID: 'w1', pass: 'secret' }])
+    })
+
+    // w2 delivers more than w1, and w3 the same as w1 again.
+    it('begun on a grown "All" sends it, though the next figures fall back', async () => {
+      posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: allOf(0, 'w1') }, { ok: true, preview: allOf(16, 'w2') }, { ok: true, preview: allOf(0, 'w3') }]
+      await toCheck(true)
+      await flush(10_000)
+      const release = hold()
+      await flush(10_000)
+      expect(executes('/api/rhea/withdraw/preview')).toHaveLength(3)
+      await release()
+      expect(executes('/api/rhea/withdraw/execute')).toEqual([{ previewID: 'w2', pass: 'secret' }])
+    })
+
+    it('that is let go short after "All" falls back shows the fall, and the password goes', async () => {
+      posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: allOf(0, 'w1') }, { ok: true, preview: allOf(16, 'w2') }, { ok: true, preview: allOf(0, 'w3') }]
+      await toCheck(true)
+      await flush(10_000)
+      const release = hold()
+      await flush(10_000)
+      await release(0.5)
+      expect(pw()).toBe('')
+      expect(screen.getByText(CHANGED)).toBeInTheDocument()
+      await slide()
+      expect(executes('/api/rhea/withdraw/execute')).toEqual([])
+    })
+
+    // The warning that unlent money may cover a shortfall comes from the
+    // lending account, not from the preview.
+    it.each([
+      ['with the same figures', false],
+      ['with new figures arriving too', true]
+    ])('is dropped when the money not earning changes under it, %s', async (_name, renewed) => {
+      applyLending([makeMarket('USDC', 1000, 0, 1000)])
+      posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: allOf(0, 'w1') }, { ok: true, preview: allOf(16, 'w2') }]
+      await toCheck(true)
+      expect(screen.queryByText(/If the pool releases less/)).toBeNull()
+      const release = hold()
+      if (renewed) await flush(10_000)
+      await act(async () => { applyLending([makeMarket('USDC', 1000, 200, 1200)]) })
+      expect(screen.getByText(/If the pool releases less/)).toBeInTheDocument()
+      await release()
+      expect(executes('/api/rhea/withdraw/execute')).toEqual([])
+      expect(screen.getByText('The figures were updated. Check them and slide again.')).toBeInTheDocument()
+    })
+
+    it('sends what it began on when figures arriving during it keep more earning and price the coin lower', async () => {
+      posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: WITHDRAWAL },
+        { ok: true, preview: { ...WITHDRAWAL, previewID: 'w2', remaining: '1000000000', amountOutUSD: '375.00', atomsOut: 375e6, minAtomsOut: 372e6 } }]
+      await toCheck(false)
+      expect(text()).toContain('Keeps earning about$500.00')
+      const release = hold()
+      await flush(10_000)
+      expect(executes('/api/rhea/withdraw/preview')).toHaveLength(2)
+      expect(text()).toContain('Keeps earning about$500.00')
+      await release()
+      expect(executes('/api/rhea/withdraw/execute')).toEqual([{ previewID: 'w1', pass: 'secret' }])
+    })
+
+    it('held past the time figures stay good sends nothing and asks for new ones', async () => {
+      posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: WITHDRAWAL }, { ok: true, preview: { ...WITHDRAWAL, previewID: 'w2' } }]
+      await toCheck(false)
+      const release = hold()
+      await flush(31_000)
+      await release()
+      expect(executes('/api/rhea/withdraw/execute')).toEqual([])
+      expect(screen.getByText('The figures were updated. Check them and slide again.')).toBeInTheDocument()
+    })
+
+    it('whose figures the server finds too old says so, and nothing was sent', async () => {
+      posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: WITHDRAWAL }]
+      posts['/api/rhea/withdraw/execute'] = [{ ok: false, refused: true, code: 40, msg: 'this preview is more than 1m0s old; preview again' }]
+      await toCheck(false)
+      await slide()
+      expect(screen.getByText('Something changed since these figures were checked, so nothing was sent. Check the new figures, then confirm again.')).toBeInTheDocument()
+    })
   })
 
   it('drops a password note when another password is typed, and a later change of amount says so alone', async () => {
@@ -686,8 +860,7 @@ describe('taking out on the phone', () => {
 
   it('shows the dropped-drag line once a password note is answered', async () => {
     app.appSettings.sendRequiresPassword = true
-    let fee = '10000'
-    posts['/api/rhea/withdraw/preview'] = [async () => ({ ok: true, preview: { ...WITHDRAWAL, fee } })]
+    posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: WITHDRAWAL }]
     posts['/api/rhea/withdraw/execute'] = [{ ok: false, code: 43, msg: 'wrong password' }]
     await mount({ kind: 'takeOut', ticker: 'USDC' })
     fireEvent.change(screen.getByLabelText('How much?'), { target: { value: '500' } })
@@ -697,25 +870,27 @@ describe('taking out on the phone', () => {
     await flush()
     fireEvent.change(screen.getByLabelText('App password'), { target: { value: 'secret' } })
     hold()
-    fee = '10001'
-    await flush(10_000)
+    // The money not earning is gone, and with it the line that it may cover
+    // a shortfall.
+    await act(async () => { applyLending([makeMarket('USDC', 1000, 0, 1000)]) })
     expect(screen.getByText('The figures were updated. Check them and slide again.')).toBeInTheDocument()
   })
 
-  it('says the amount changed without a password, and the thumb goes back', async () => {
-    posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: WITHDRAWAL }, { ok: true, preview: { ...WITHDRAWAL, previewID: 'w2', gross: '400000000', amount: '399990000', lowered: true } }]
+  it('says the amount changed without a password, once a drag is let go short', async () => {
+    posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: WITHDRAWAL }, { ok: true, preview: LOWERED }]
     await mount({ kind: 'takeOut', ticker: 'USDC' })
     fireEvent.change(screen.getByLabelText('How much?'), { target: { value: '500' } })
     await click('Continue')
     const release = hold()
     await flush(10_000)
+    expect(screen.queryByText('The amount changed. Check it before you confirm.')).toBeNull()
+    await release(0.5)
     expect(screen.getByText('The amount changed. Check it before you confirm.')).toBeInTheDocument()
     expect(Number(slider().getAttribute('aria-valuenow'))).toBe(0)
-    await release()
     expect(executes('/api/rhea/withdraw/execute')).toEqual([])
   })
 
-  it('drops a drag when the approved fee changes by one base unit, though its line reads the same', async () => {
+  it('sends the approved fee a drag began on, though one a base unit higher arrived during it', async () => {
     // A fee of 0.010000 and of 0.010001 USDC both show as $0.01.
     posts['/api/rhea/withdraw/preview'] = [{ ok: true, preview: WITHDRAWAL }, { ok: true, preview: { ...WITHDRAWAL, previewID: 'w2', fee: '10001' } }]
     await mount({ kind: 'takeOut', ticker: 'USDC' })
@@ -723,8 +898,9 @@ describe('taking out on the phone', () => {
     await click('Continue')
     const release = hold()
     await flush(10_000)
+    expect(executes('/api/rhea/withdraw/preview')).toHaveLength(2)
     await release()
-    expect(executes('/api/rhea/withdraw/execute')).toEqual([])
+    expect(executes('/api/rhea/withdraw/execute')).toEqual([{ previewID: 'w1', pass: '' }])
   })
 
   it('asks for the missing NEAR with the account, each with a copy button', async () => {

@@ -830,7 +830,7 @@ func (e *rheaEngine) assumeGap(acct *db.RheaAccount, nonce uint64, block *nearrp
 	if a.MCA != acct.MCA {
 		return acct, fmt.Errorf("account record now names %s", a.MCA)
 	}
-	if a.GapSince == nil || *a.GapSince != *gap || a.VerifiedBelow >= nonce {
+	if a.GapSince == nil || !sameGap(a.GapSince, gap) || a.VerifiedBelow >= nonce {
 		return a, nil
 	}
 	a.AssumedBelow, a.AssumedHeight = nonce, block.Height
@@ -848,6 +848,13 @@ func (e *rheaEngine) assumeGap(acct *db.RheaAccount, nonce uint64, block *nearrp
 	delete(e.walkDelays, a.MCA)
 	e.walkMtx.Unlock()
 	return a, nil
+}
+
+// sameGap reports whether two records name one gap. Its time is compared as
+// an instant: two decodes of a time stored with an offset other than the
+// local one each make a zone of their own.
+func sameGap(a, b *db.RheaGap) bool {
+	return a.Nonce == b.Nonce && a.Height == b.Height && a.Time.Equal(b.Time)
 }
 
 // noteGap records, after the walk, the gap the account then waits on: the
@@ -887,7 +894,8 @@ func (e *rheaEngine) noteGap(acct *db.RheaAccount, nonce uint64, block *nearrpc.
 		if a.GapSince != nil && a.GapSince.Nonce == nonce {
 			return a, nil
 		}
-		a.GapSince = &db.RheaGap{Nonce: nonce, Height: block.Height, Time: block.Timestamp}
+		// In UTC, so that every decode of the record names one zone.
+		a.GapSince = &db.RheaGap{Nonce: nonce, Height: block.Height, Time: block.Timestamp.UTC()}
 		e.log.Infof("Nonce gap on %s: nonces %d to %d not verified at block %d; assumed if the nonce holds still until %s (chain time)",
 			a.MCA, a.VerifiedBelow, nonce-1, block.Height, block.Timestamp.Add(rheaGapWait).UTC().Format(time.RFC3339))
 	}

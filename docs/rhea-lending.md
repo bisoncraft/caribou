@@ -1134,7 +1134,11 @@ A gap is seen when a refresh reads the MCA's nonce at a final block above
 the checkpoint, the walk has not verified the nonces in between, and no
 local operation on the MCA is `SIGNED`, `SUBMITTED` or `SUBMIT_UNKNOWN`
 (condition 1). The account record keeps it as `GapSince`: the nonce, and
-the height and chain time of that refresh's final block. A restore sees
+the height and chain time of that refresh's final block, stored in UTC.
+Before the assumption is stored, the record is read again under the
+account lock and must still hold the same gap: the same nonce and height,
+and the same instant, compared as an instant, since a record stored with
+another offset decodes to a zone of its own each time. A restore sees
 one at first sight. A later refresh that reads a different nonce moves
 `GapSince` to its own block, which restarts the wait; one whose walk
 verifies the gap clears it. While a local operation may still be
@@ -1483,7 +1487,9 @@ them `unknown`, never zero.
   what sweeps out take; each is shown no lower than zero. A withdrawal
   counts with its signed maximum and fee from signing until its
   movements are recorded, and one that ended with its movements unknown,
-  as a dismissed one can, until a reading requested after it ended. Once
+  as a dismissed one can, until a reading requested after it ended. One
+  that ended with no `endedAt`, stored by a build that kept none, counts
+  as ended before any reading. Once
   an operation's movements are recorded, only those above the reading are
   taken off: its pool releases from `lent`, and from `unlent` its
   transfers out of the account less the releases' proceeds paid into it.

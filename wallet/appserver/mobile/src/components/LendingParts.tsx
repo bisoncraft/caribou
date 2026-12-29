@@ -278,6 +278,9 @@ interface CommitProps {
   slideKey: string
   canGo: boolean
   go: () => void
+  // hold is told when the slide is pressed and let go (SlideToConfirm
+  // onHold).
+  hold?: (on: boolean) => void
 }
 
 // Commit is the end of a check step's column: what stands in the way, the
@@ -291,7 +294,7 @@ interface CommitProps {
 // release. quiet leaves both out for a step with something else to say. A
 // change of inputs leaves the check step, or for money that isn't earning
 // changes the mode, by which Commit is keyed; either starts it afresh.
-export function Commit ({ status, noted, tickFirst, requirePW, pw, setPW, sending, fresh, refreshed, quiet, slide, slideKey, canGo, go }: CommitProps) {
+export function Commit ({ status, noted, tickFirst, requirePW, pw, setPW, sending, fresh, refreshed, quiet, slide, slideKey, canGo, go, hold }: CommitProps) {
   const [dropped, setDropped] = useState(false)
   const statusRef = useRef<HTMLDivElement>(null)
   const slideRef = useRef<HTMLDivElement>(null)
@@ -325,7 +328,7 @@ export function Commit ({ status, noted, tickFirst, requirePW, pw, setPW, sendin
       {tickFirst && <p role='status' className='fs13 grey'>{tickFirstText()}</p>}
       <div ref={slideRef}>
         <SlideToConfirm label={slide} busyLabel={t('Sending...')} onCommit={() => { setDropped(false); go() }} disabled={!canGo} busy={sending}
-          resetKey={slideKey} onDrop={() => setDropped(true)} />
+          resetKey={slideKey} onDrop={() => setDropped(true)} onHold={hold} />
       </div>
     </>
   )

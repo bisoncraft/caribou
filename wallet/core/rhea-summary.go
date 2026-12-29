@@ -628,7 +628,8 @@ func movementsKnown(op *RheaOp) bool {
 // (GrossInternal) from the lent balance, a sweep out's signed amount from
 // the account's own balance. It counts while it is open, and after it ended
 // with its movements unknown, as a dismissed one can, until a reading whose
-// block was requested after it ended.
+// block was requested after it ended. One that ended with no recorded end,
+// stored by a build that kept none, counts as ended before any reading.
 func lendingSideSubtractions(ops []*RheaOp, mca, token string, pt *db.RheaReadingPoint) (lent, plain *big.Int) {
 	lent, plain = new(big.Int), new(big.Int)
 	for _, op := range ops {
@@ -645,8 +646,11 @@ func lendingSideSubtractions(ops []*RheaOp, mca, token string, pt *db.RheaReadin
 			continue
 		}
 		if !opOpen(op) {
+			// Every store stamps an operation that is no longer open with
+			// EndedAt (storeOp), so one that has none ended before this
+			// build kept the stamp, and before any reading it takes.
 			ended := opEndedAt(op)
-			if ended != nil && !pt.FetchStart.IsZero() && pt.FetchStart.After(*ended) {
+			if ended == nil || !pt.FetchStart.IsZero() && pt.FetchStart.After(*ended) {
 				continue
 			}
 		}

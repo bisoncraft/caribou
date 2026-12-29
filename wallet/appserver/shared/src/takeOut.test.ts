@@ -728,6 +728,161 @@ describe('the Take out dialog', () => {
     expect(result.current.canTakeOut).toBe(true)
   })
 
+  // "All" is the whole supplied balance, which interest raises a few base
+  // units between previews, and the quote's deliveries with it.
+  const allOf = (n: number, previewID: string, delivered = n) => withdrawal({
+    gross: String(1000000000 + n),
+    amount: String(999990000 + n),
+    atomsOut: 999e6 + delivered,
+    minAtomsOut: 996e6 + delivered,
+    amountInUSD: '999.99',
+    previewID
+  })
+  // checkAll opens the check step for "All" against previews, and types
+  // the password.
+  const checkAll = async (previews: unknown[]) => {
+    app.appSettings.sendRequiresPassword = true
+    server({ withdraw: previews })
+    const r = renderHook(() => useTakeOut({ ticker: 'USDC' }))
+    await flush()
+    act(() => r.result.current.takeAll())
+    act(() => r.result.current.toCheck())
+    await flush()
+    act(() => r.result.current.setPW('secret'))
+    return r.result
+  }
+  const refresh = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(PREVIEW_REFRESH_MS) }) }
+  const CHANGED = 'The amount changed. Check it, then type your password again.'
+
+  it('keeps the password while "All" grows, follows the new figures, and clears it when it falls', async () => {
+    const result = await checkAll([allOf(0, 'w1'), allOf(16, 'w2'), allOf(40, 'w3'), allOf(24, 'w4')])
+    for (const [gross, previewID] of [['1000000016', 'w2'], ['1000000040', 'w3']]) {
+      await refresh()
+      expect(result.current.preview?.gross).toBe(gross)
+      expect(result.current.preview?.previewID).toBe(previewID)
+      expect(result.current.pw).toBe('secret')
+      expect(result.current.note).toBe('')
+      expect(result.current.canTakeOut).toBe(true)
+    }
+    // A fall is a change, though it is still above the first.
+    await refresh()
+    expect(result.current.preview?.gross).toBe('1000000024')
+    expect(result.current.pw).toBe('')
+    expect(result.current.note).toBe(CHANGED)
+    expect(calls('/api/rhea/withdraw/preview').map(c => (c[1] as { amount: string }).amount)).toEqual(['', '', '', ''])
+  })
+
+  // A rise of more than one part in ten thousand is no interest: a supply
+  // that landed in between, here or on another device.
+  it.each([
+    ['keeps the password through a rise of "All" of exactly the bound', [100000], true],
+    ['clears the password when "All" rises by more than the bound', [100001], false],
+    // Each step is within the bound; all of it isn't.
+    ['clears the password when "All" rises past the bound in steps', [90000, 180000], false]
+  ])('%s', async (_name, rises, held) => {
+    const result = await checkAll([allOf(0, 'w1'), ...rises.map((n, i) => allOf(n, `w${i + 2}`))])
+    for (let i = 0; i < rises.length - 1; i++) {
+      await refresh()
+      expect(result.current.pw).toBe('secret')
+    }
+    await refresh()
+    expect(result.current.preview?.previewID).toBe(`w${rises.length + 1}`)
+    expect(result.current.pw).toBe(held ? 'secret' : '')
+    expect(result.current.note).toBe(held ? '' : CHANGED)
+  })
+
+  it('measures a rise of "All" from where the password was last cleared', async () => {
+    // 90,000 then a jump clears at 1,000,190,000; from there 90,000 more
+    // is within the bound again.
+    const result = await checkAll([allOf(0, 'w1'), allOf(90000, 'w2'), allOf(190000, 'w3'), allOf(280000, 'w4')])
+    await refresh()
+    await refresh()
+    expect(result.current.pw).toBe('')
+    act(() => result.current.setPW('secret'))
+    await refresh()
+    expect(result.current.preview?.previewID).toBe('w4')
+    expect(result.current.pw).toBe('secret')
+    expect(result.current.note).toBe('')
+  })
+
+  it('measures a rise of "All" from where the password was emptied by hand', async () => {
+    const result = await checkAll([allOf(0, 'w1'), allOf(90000, 'w2'), allOf(180000, 'w3')])
+    await refresh()
+    expect(result.current.pw).toBe('secret')
+    act(() => result.current.setPW(''))
+    act(() => result.current.setPW('secret'))
+    await refresh()
+    expect(result.current.preview?.previewID).toBe('w3')
+    expect(result.current.pw).toBe('secret')
+    expect(result.current.note).toBe('')
+  })
+
+  it('clears the password when "All" comes back down to where it was', async () => {
+    const result = await checkAll([allOf(0, 'w1'), allOf(16, 'w2'), allOf(0, 'w3')])
+    await refresh()
+    expect(result.current.pw).toBe('secret')
+    await refresh()
+    expect(result.current.preview?.previewID).toBe('w3')
+    expect(result.current.pw).toBe('')
+    expect(result.current.note).toBe(CHANGED)
+  })
+
+  it('clears the password when a typed amount grows', async () => {
+    app.appSettings.sendRequiresPassword = true
+    server({ withdraw: [withdrawal({ gross: '200000000', amount: '199990000', amountInUSD: '199.99', lowered: true }), withdrawal({ gross: '200000016', amount: '199990016', amountInUSD: '199.99', lowered: true, previewID: 'w2' })] })
+    const { result } = renderHook(() => useTakeOut({ ticker: 'USDC' }))
+    await flush()
+    act(() => result.current.setAmount('500'))
+    act(() => result.current.toCheck())
+    await flush()
+    act(() => result.current.setPW('secret'))
+    await refresh()
+    expect(result.current.pw).toBe('')
+    expect(result.current.note).toBe('The amount changed. Check it, then type your password again.')
+  })
+
+  describe('while a phone slide is pressed', () => {
+    it('keeps the figures it began on, and shows the new ones at the release', async () => {
+      const result = await checkAll([allOf(0, 'w1'), allOf(100001, 'w2')])
+      const key = result.current.slideKey
+      act(() => result.current.hold(true))
+      await refresh()
+      expect(calls('/api/rhea/withdraw/preview')).toHaveLength(2)
+      expect(result.current.preview?.previewID).toBe('w1')
+      expect(result.current.pw).toBe('secret')
+      expect(result.current.slideKey).toBe(key)
+      act(() => result.current.hold(false))
+      expect(result.current.preview?.previewID).toBe('w2')
+      expect(result.current.pw).toBe('')
+      expect(result.current.note).toBe(CHANGED)
+      expect(result.current.slideKey).not.toBe(key)
+    })
+
+    it('holds back an answer to a request already out when the drag began', async () => {
+      let answer: (v: unknown) => void = () => {}
+      const late = new Promise(resolve => { answer = resolve })
+      const result = await checkAll([allOf(0, 'w1'), late])
+      await refresh()
+      expect(calls('/api/rhea/withdraw/preview')).toHaveLength(2)
+      act(() => result.current.hold(true))
+      await act(async () => { answer({ ok: true, preview: allOf(100001, 'w2') }) })
+      await flush()
+      expect(result.current.preview?.previewID).toBe('w1')
+      act(() => result.current.hold(false))
+      expect(result.current.preview?.previewID).toBe('w2')
+    })
+
+    it('sends the figures it began on at a release that commits, and drops what arrived', async () => {
+      const result = await checkAll([allOf(0, 'w1'), allOf(100001, 'w2')])
+      act(() => result.current.hold(true))
+      await refresh()
+      act(() => { result.current.takeOut(); result.current.hold(false) })
+      await flush()
+      expect(calls('/api/rhea/withdraw/execute').map(c => c[1])[0]).toEqual({ previewID: 'w1', pass: 'secret' })
+      expect(result.current.preview?.previewID).toBe('w1')
+    })
+  })
+
   it('without a password, asks for a check of a changed amount and clears it on a press or new inputs', async () => {
     const lowered = withdrawal({ gross: '200000000', amount: '199990000', amountInUSD: '199.99', lowered: true })
     server({ withdraw: [lowered, withdrawal(), withdrawal({ gross: '400000000', amount: '399990000', amountInUSD: '399.99', previewID: 'w3' }), withdrawal({ gross: '200000000', amount: '199990000', amountInUSD: '199.99', lowered: true, previewID: 'w4' })] })

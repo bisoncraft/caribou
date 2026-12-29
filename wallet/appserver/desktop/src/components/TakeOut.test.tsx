@@ -5,7 +5,7 @@ import { RHEA_PRIVACY_URL, RHEA_TERMS_URL } from '@caribou/shared/earnPage'
 import app from '@caribou/shared/application'
 import { lending } from '@caribou/shared/lending'
 import { SupportedAsset } from '@caribou/shared/registry'
-import { forgetOpen, openTransfer } from '@caribou/shared/transfer'
+import { PREVIEW_REFRESH_MS, forgetOpen, openTransfer } from '@caribou/shared/transfer'
 import { numberLocales } from '@caribou/shared/amount'
 import { atomsText } from '@caribou/shared/takeOut'
 import { applyLending, englishStrings, loadTestLocale, makeAsset, makeMarket, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from '@caribou/shared/testUtils'
@@ -280,6 +280,56 @@ function queue (q: Record<string, unknown[]>) {
 
 const tick = async (ms = 0) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }) }
 const goButton = () => screen.getAllByRole('button').find(b => /^(Take out|Send) .*\$/.test(b.textContent ?? ''))
+
+describe('taking out All', () => {
+  // "All" is the whole supplied balance, which interest raises a few base
+  // units between previews, and the quote's deliveries with it.
+  const allOf = (n: number, previewID: string) => ({
+    ...WITHDRAWAL,
+    previewID,
+    gross: String(1000000000 + n),
+    amount: String(999990000 + n),
+    atomsOut: 999e6 + n,
+    minAtomsOut: 996e6 + n,
+    amountInUSD: '999.99'
+  })
+  const pw = () => screen.getByLabelText('App password') as HTMLInputElement
+
+  it('keeps the password typed while All grows, and clears it when All falls', async () => {
+    app.appSettings.sendRequiresPassword = true
+    queue({ '/api/rhea/withdraw/preview': [{ ok: true, preview: allOf(0, 'w1') }, { ok: true, preview: allOf(16, 'w2') }, { ok: true, preview: allOf(8, 'w3') }] })
+    await show('takeout', { ticker: 'USDC' })
+    fireEvent.click(screen.getByRole('button', { name: 'All' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Continue' })) })
+    await tick()
+    fireEvent.change(pw(), { target: { value: 'sec' } })
+    await tick(PREVIEW_REFRESH_MS)
+    expect(vi.mocked(postJSON).mock.calls.filter(c => c[0] === '/api/rhea/withdraw/preview')).toHaveLength(2)
+    expect(pw().value).toBe('sec')
+    expect(screen.queryByText('The amount changed. Check it, then type your password again.')).toBeNull()
+    // Typing goes on where it was.
+    fireEvent.change(pw(), { target: { value: 'secret' } })
+    expect(pw().value).toBe('secret')
+    await tick(PREVIEW_REFRESH_MS)
+    expect(pw().value).toBe('')
+    expect(screen.getByText('The amount changed. Check it, then type your password again.')).toBeInTheDocument()
+  })
+
+  it('clears the password when All rises past one part in ten thousand in steps that each stay within it', async () => {
+    app.appSettings.sendRequiresPassword = true
+    queue({ '/api/rhea/withdraw/preview': [{ ok: true, preview: allOf(0, 'w1') }, { ok: true, preview: allOf(90000, 'w2') }, { ok: true, preview: allOf(180000, 'w3') }] })
+    await show('takeout', { ticker: 'USDC' })
+    fireEvent.click(screen.getByRole('button', { name: 'All' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Continue' })) })
+    await tick()
+    fireEvent.change(pw(), { target: { value: 'secret' } })
+    await tick(PREVIEW_REFRESH_MS)
+    expect(pw().value).toBe('secret')
+    await tick(PREVIEW_REFRESH_MS)
+    expect(pw().value).toBe('')
+    expect(screen.getByText('The amount changed. Check it, then type your password again.')).toBeInTheDocument()
+  })
+})
 
 describe('what the last attempt came to', () => {
   // After a refused release, the next previews come in turn: pending, a

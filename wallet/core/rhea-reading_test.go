@@ -1230,3 +1230,64 @@ func TestRheaSummaryReleaseDebitHeight(t *testing.T) {
 		t.Fatalf("old record, nothing settled: value %+v, incomplete %v", ms.Value, s.Incomplete)
 	}
 }
+
+// TestRheaSummaryEndedBeforeEndedAt covers a withdrawal recorded by a build
+// that kept neither its pool flows nor when it ended: it ended before any
+// reading this build takes, so none is lowered by it.
+func TestRheaSummaryEndedBeforeEndedAt(t *testing.T) {
+	r := newRheaTestRig(t)
+	r.eng.tickerRates = func() map[string]float64 {
+		rates := make(map[string]float64)
+		for _, m := range rhea.Mainnet.Markets {
+			rates[m.FiatTicker] = 1
+		}
+		return rates
+	}
+	am, token := rhea.Mainnet.AccountManager, rhea.Mainnet.Markets[0].TokenID
+	id := r.ids[0]
+	if err := r.db.StoreRheaAccount(&db.RheaAccount{AccountManager: am, Identity: string(id.Identity),
+		DerivationVersion: uint32(id.Version), MCA: "mca"}); err != nil {
+		t.Fatal(err)
+	}
+	const e18 = "000000000000000000"
+	pt := readingAt(50, "100"+e18, "100", "1", "1")
+	pt.Time, pt.ReadAt, pt.FetchStart = r.now, r.now, r.now
+	if err := r.db.StoreRheaReading(&db.RheaReading{AccountManager: am, MCA: "mca", Token: token, Last: pt, LastSettled: pt,
+		Periods: []*db.RheaPeriod{{ID: "p", StartHeight: 50, StartTime: r.now, StartBalance: pt.Balance, StartShares: pt.Shares,
+			Reason: db.RheaPeriodFound}}}); err != nil {
+		t.Fatal(err)
+	}
+	lent := func() string {
+		t.Helper()
+		snap, err := r.db.RheaSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ms := range r.eng.summary(snap, nil).Markets {
+			if ms.TokenID == token {
+				return ms.Lent.Amount
+			}
+		}
+		t.Fatalf("no %s market", token)
+		return ""
+	}
+	// A $40 withdrawal that ended before this build: no pool flows and no
+	// EndedAt.
+	op := &RheaOp{ID: "w", Kind: db.RheaOpWithdraw, Identity: string(id.Identity), MCA: "mca", TokenID: token,
+		State: db.RheaStateWithdrawn, GrossInternal: "40" + e18, Relayer: &db.RheaRelayerLeg{Nonce: 1}, CreatedAt: r.now.Add(-time.Hour)}
+	if err := r.db.StoreRheaOp(op); err != nil {
+		t.Fatal(err)
+	}
+	if got := lent(); got != "100000000" {
+		t.Fatalf("lent %s with an old ended withdrawal, want 100000000", got)
+	}
+	// One that ended after the reading's fetch began is still taken off.
+	after := r.now.Add(time.Second)
+	op.EndedAt = &after
+	if err := r.db.StoreRheaOp(op); err != nil {
+		t.Fatal(err)
+	}
+	if got := lent(); got != "60000000" {
+		t.Fatalf("lent %s with a withdrawal ended after the reading, want 60000000", got)
+	}
+}

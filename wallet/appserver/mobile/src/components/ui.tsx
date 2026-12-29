@@ -324,6 +324,10 @@ interface SlideToConfirmProps {
   // onDrop is called when a change of resetKey drops a drag in progress,
   // so the screen can say why the thumb went back.
   onDrop?: () => void
+  // onHold is told true when a drag begins and false when it ends: let go,
+  // cancelled, dropped, or the control gone. A release that commits calls
+  // onCommit first.
+  onHold?: (held: boolean) => void
 }
 
 // releaseCommits decides whether a drag released at x, of travel t, commits:
@@ -344,7 +348,7 @@ export function releaseCommits (dragKey: string | undefined, resetKey: string | 
 // assistive technology and keyboards: arrow keys step it, and reaching the end
 // commits. It returns to the start whenever it is not busy and not held (for
 // example after a failed attempt).
-export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, resetKey, onDrop }: SlideToConfirmProps) {
+export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, resetKey, onDrop, onHold }: SlideToConfirmProps) {
   const trackRef = useRef<HTMLDivElement | null>(null)
   const [x, setX] = useState(0)
   const [dragging, setDragging] = useState(false)
@@ -372,6 +376,8 @@ export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, re
   const keyRef = useRef(resetKey)
   const onDropRef = useRef(onDrop)
   onDropRef.current = onDrop
+  const onHoldRef = useRef(onHold)
+  onHoldRef.current = onHold
   useEffect(() => {
     if (keyRef.current === resetKey) return
     keyRef.current = resetKey
@@ -381,11 +387,18 @@ export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, re
     dragRef.current = null
     setDragging(false)
     move(0)
-    if (held) onDropRef.current?.()
+    if (held) {
+      onDropRef.current?.()
+      onHoldRef.current?.(false)
+    }
   }, [resetKey])
   useEffect(() => {
     mountedRef.current = true
-    return () => { mountedRef.current = false; clearTimeout(nudgeRef.current) }
+    return () => {
+      mountedRef.current = false
+      clearTimeout(nudgeRef.current)
+      if (dragRef.current) onHoldRef.current?.(false)
+    }
   }, [])
 
   const commit = () => {
@@ -401,6 +414,7 @@ export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, re
     e.currentTarget.setPointerCapture(e.pointerId)
     dragRef.current = { startX: e.clientX, from: xRef.current, moved: false, key: resetKey, pointerId: e.pointerId }
     setDragging(true)
+    onHoldRef.current?.(true)
   }
 
   const onPointerMove = (e: ReactPointerEvent<HTMLSpanElement>) => {
@@ -434,6 +448,7 @@ export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, re
       move(0)
       if (dropped) onDropRef.current?.()
     }
+    onHoldRef.current?.(false)
   }
 
   // The drag's own pointer cancelled, or its capture lost while it is
@@ -445,6 +460,7 @@ export function SlideToConfirm ({ label, busyLabel, onCommit, disabled, busy, re
     dragRef.current = null
     setDragging(false)
     move(0)
+    onHoldRef.current?.(false)
   }
   const onPointerCancel = endDrag
   const onLostPointerCapture = endDrag

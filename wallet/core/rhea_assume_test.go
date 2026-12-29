@@ -4,12 +4,14 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/bisoncraft/caribou/wallet/asset/near/nearrpc"
 	"github.com/bisoncraft/caribou/wallet/db"
 	"github.com/bisoncraft/caribou/wallet/rhea"
 )
@@ -156,6 +158,74 @@ func TestRheaGapAssumption(t *testing.T) {
 		r.refreshQuiet()
 		if a := storedAccount(t, r); a.AssumedBelow != 2 || a.VerifiedBelow != 2 || a.GapSince != nil {
 			t.Fatalf("assumption after the moved wait: %+v", a)
+		}
+	})
+
+	t.Run("a gap recorded in another time zone", func(t *testing.T) {
+		// A zone whose offset is not a whole hour and not the local one at
+		// that time: each decode of a time with that offset makes a zone of
+		// its own.
+		zone := time.FixedZone("+0530", 5*3600+1800)
+		if _, off := opens.In(time.Local).Zone(); off == 5*3600+1800 {
+			zone = time.FixedZone("+0545", 5*3600+2700)
+		}
+		// The gap is recorded at a block whose time has that offset. It is
+		// stored in UTC.
+		r := assumeRig(t, 1)
+		r.setNonce(2)
+		moved := opens.Add(-time.Minute)
+		r.advance(1000, moved.In(zone), false)
+		r.refreshQuiet()
+		g := storedAccount(t, r).GapSince
+		if g == nil || g.Nonce != 2 || !g.Time.Equal(moved) || g.Time.Location() != time.UTC {
+			t.Fatalf("gap stored: %+v", g)
+		}
+		r.advance(10, moved.Add(rheaGapWait), false)
+		r.refreshQuiet()
+		if a := storedAccount(t, r); a.AssumedBelow != 2 || a.GapSince != nil {
+			t.Fatalf("assumption after a gap recorded in UTC: %+v", a)
+		}
+
+		// A record stored by an earlier build keeps the offset. The account
+		// a refresh reads and the one assumeGap reads again under its lock
+		// are two decodes of that record, each with a zone of its own, and
+		// they still name one gap.
+		r = assumeRig(t, 1)
+		enc, err := json.Marshal(storedAccount(t, r).GapSince.Time.In(zone))
+		if err != nil {
+			t.Fatal(err)
+		}
+		decode := func() time.Time {
+			var tm time.Time
+			if err := json.Unmarshal(enc, &tm); err != nil {
+				t.Fatal(err)
+			}
+			return tm
+		}
+		if decode().Location() == decode().Location() {
+			t.Fatal("two decodes share a zone")
+		}
+		a := storedAccount(t, r)
+		stored := *a.GapSince
+		stored.Time = decode()
+		a.GapSince = &stored
+		if err := r.db.StoreRheaAccount(a); err != nil {
+			t.Fatal(err)
+		}
+		read := storedAccount(t, r)
+		refreshed := *read.GapSince
+		refreshed.Time = decode()
+		read.GapSince = &refreshed
+		block := &nearrpc.BlockHeader{Height: read.FirstSeenHeight + 1000, Timestamp: opens.Add(time.Second)}
+		got, err := r.eng.assumeGap(read, 1, block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.AssumedBelow != 1 || got.VerifiedBelow != 1 || got.GapSince != nil {
+			t.Fatalf("assumption after a gap stored with an offset: %+v", got)
+		}
+		if a := storedAccount(t, r); a.AssumedBelow != 1 || a.AssumedHeight != block.Height || a.GapSince != nil {
+			t.Fatalf("stored assumption: %+v", a)
 		}
 	})
 
