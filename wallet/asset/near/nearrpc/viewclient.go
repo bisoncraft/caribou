@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -113,10 +114,28 @@ type CallResult struct {
 // A contract panic or a missing account is returned as an error, never as
 // an empty result, and so is a result for a block other than the one named.
 func (c *ViewClient) CallFunction(ctx context.Context, contractID, method string, args []byte, blockHash string) (*CallResult, error) {
+	return callFunction(ctx, c.rpc, contractID, method, args, blockHash)
+}
+
+// ArchivalCallFunction runs a view method at the named block on the
+// archival endpoints only, for state older than the regular endpoints
+// keep. Regular endpoints answer such a block with HTTP 422, which does not
+// read as UNKNOWN_BLOCK, so there is no fallback from them.
+func (c *ViewClient) ArchivalCallFunction(ctx context.Context, contractID, method string, args []byte, blockHash string) (*CallResult, error) {
+	if c.archival == nil {
+		return nil, errors.New("no archival endpoint is configured")
+	}
+	if blockHash == "" {
+		return nil, errors.New("an archival read needs a named block")
+	}
+	return callFunction(ctx, c.archival, contractID, method, args, blockHash)
+}
+
+func callFunction(ctx context.Context, rpc *Client, contractID, method string, args []byte, blockHash string) (*CallResult, error) {
 	if len(args) == 0 {
 		args = []byte("{}")
 	}
-	raw, err := c.rpc.Call(ctx, "query", blockParams(map[string]any{
+	raw, err := rpc.Call(ctx, "query", blockParams(map[string]any{
 		"request_type": "call_function",
 		"account_id":   contractID,
 		"method_name":  method,
@@ -324,6 +343,27 @@ func (c *ViewClient) BlockByHash(ctx context.Context, blockHash string) (*BlockH
 	}
 	if h.Hash != blockHash {
 		return nil, fmt.Errorf("requested block %s, endpoint returned %s", blockHash, h.Hash)
+	}
+	return h, nil
+}
+
+// ArchivalBlockByHeight returns the header of the block at height from the
+// archival endpoints only (see ArchivalCallFunction). A height with no
+// block is an error.
+func (c *ViewClient) ArchivalBlockByHeight(ctx context.Context, height uint64) (*BlockHeader, error) {
+	if c.archival == nil {
+		return nil, errors.New("no archival endpoint is configured")
+	}
+	raw, err := c.archival.Call(ctx, "block", map[string]any{"block_id": height})
+	if err != nil {
+		return nil, err
+	}
+	h, err := decodeBlock(raw)
+	if err != nil {
+		return nil, err
+	}
+	if h.Height != height {
+		return nil, fmt.Errorf("requested block %d, endpoint returned %d", height, h.Height)
 	}
 	return h, nil
 }

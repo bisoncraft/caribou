@@ -15,6 +15,8 @@ import {
 } from '@caribou/shared/intents'
 import { swapTime } from '@caribou/shared/activity'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
+import { LendingOp } from '@caribou/shared/lending'
+import { lendingTitle, opView } from '@caribou/shared/lendingFeed'
 import { useNav } from '../nav'
 import { canOpenExternal, copyText } from '../bridge'
 import { ExternalLink, Icon, Sheet, Spinner } from './ui'
@@ -61,7 +63,7 @@ export function TxRow ({ item, onOpen, showNetwork }: TxRowProps) {
       <span className='txi'><span className={txIcon(tx.type)} aria-hidden='true' /></span>
       <div className='grow'>
         <div className='tt'>
-          {txTitle(tx, variant.ticker)}
+          {lendingTitle(item.lendingOp) ?? txTitle(tx, variant.ticker)}
           {swapRelation && (
             <button
               type='button'
@@ -180,6 +182,37 @@ export function SwapRow ({ swap }: { swap: IntentsSwap }) {
         <div className='num'>{amounts}</div>
       </div>
       {active && <div className='bar accent flat'><span style={{ width: `${pct}%` }} /></div>}
+    </div>
+  )
+}
+
+// OpRow is a lending operation's row: putting money to work or taking it
+// out, its network and date, the amount and, for a withdrawal, the interest
+// in it. A note on where the records show money was sent wraps under the
+// title while the amount stays put. Tapping it opens the operation's
+// details (OpDetail.tsx).
+export function OpRow ({ op }: { op: LendingOp }) {
+  const nav = useNav()
+  const v = opView(op)
+  const active = v.outcome === 'active'
+  return (
+    <div className='txr' role='button' tabIndex={0} onClick={() => nav.push({ kind: 'opDetail', opID: op.id })}>
+      <div className='swapr-main'>
+        <CoinLogo ticker={v.ticker} alt='' className='coin' />
+        <div className='grow'>
+          <div className='tt'>{v.title}</div>
+          <div className='ts swapr-status'>
+            {active && <Spinner small />}
+            <span>{v.sub}</span>
+          </div>
+          {v.interest && <div className='ts pos'>{v.interest}</div>}
+          {v.note && <div className='ts'>{v.note}</div>}
+        </div>
+        <div className='num'>
+          <div className={`ta mono ${v.incoming ? 'pos' : ''}`}>{v.amount || '—'}</div>
+          {v.usd && <div className='ts mono'>{v.usd}</div>}
+        </div>
+      </div>
     </div>
   )
 }

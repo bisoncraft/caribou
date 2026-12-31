@@ -1,6 +1,7 @@
 import { UnitInfo } from './registry'
+import { numberLocales } from './amount'
 
-const languages = navigator.languages.filter((locale: string) => locale !== 'c')
+const languages = numberLocales
 
 const RateEncodingFactor = 1e8 // same as value defined in ./orderutil
 

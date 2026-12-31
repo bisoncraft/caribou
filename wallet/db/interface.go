@@ -141,4 +141,29 @@ type DB interface {
 	// derivation version, and identity. It is ErrRheaAccountNotFound if
 	// none is stored.
 	RheaAccount(am string, version uint32, identity string) (*RheaAccount, error)
+	// StoreRheaReading stores the reading record of a lending position,
+	// replacing any existing one.
+	StoreRheaReading(r *RheaReading) error
+	// RheaReadings returns every stored lending reading record.
+	RheaReadings() ([]*RheaReading, error)
+	// SetRheaLookup stores the restore lookup flag; nil removes it.
+	SetRheaLookup(l *RheaLookup) error
+	// RheaLookup returns the restore lookup flag, or nil when none is
+	// stored.
+	RheaLookup() (*RheaLookup, error)
+	// RheaSnapshot returns every lending operation, account record and
+	// reading record, the lookup flag, and the revision, read under the lock
+	// every lending store holds.
+	RheaSnapshot() (*RheaSnapshot, error)
+	// StoreRheaPoolDays stores daily pool rows of a market token from
+	// RHEA's data service, one per UTC day, replacing a stored row of the
+	// same day. Rows are display data: storing them does not advance the
+	// lending revision.
+	StoreRheaPoolDays(token string, days []*RheaPoolDay) error
+	// RheaPoolDays returns the stored daily pool rows of a market token,
+	// oldest first.
+	RheaPoolDays(token string) ([]*RheaPoolDay, error)
+	// RheaRevision returns the lending revision, which every store of a
+	// lending operation, period, reading or lookup flag advances.
+	RheaRevision() (uint64, error)
 }

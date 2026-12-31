@@ -242,6 +242,16 @@ type AssetConfig struct {
 	SuppliedLimit *big.Int
 }
 
+// displayRate decodes a display-only rate: a JSON string, or empty for
+// anything else.
+func displayRate(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return ""
+	}
+	return s
+}
+
 // Asset is a Burrow market. Balances are in internal units.
 type Asset struct {
 	TokenID           string
@@ -251,22 +261,26 @@ type Asset struct {
 	MarginPendingDebt *big.Int
 	Reserved          *big.Int
 	ProtFee           *big.Int
-	// SupplyAPR is the base supply APR as a decimal fraction string,
-	// excluding farm rewards. Display only.
+	// SupplyAPR and BorrowAPR are the base supply and borrow APRs as
+	// decimal fraction strings, excluding farm rewards. Display only: each
+	// is decoded on its own, and one that isn't a JSON string is left
+	// empty without failing the asset.
 	SupplyAPR string
+	BorrowAPR string
 	Config    AssetConfig
 }
 
 func (a *Asset) UnmarshalJSON(b []byte) error {
 	var v struct {
-		TokenID           string  `json:"token_id"`
-		Supplied          Pool    `json:"supplied"`
-		Borrowed          Pool    `json:"borrowed"`
-		MarginDebt        Pool    `json:"margin_debt"`
-		MarginPendingDebt *string `json:"margin_pending_debt"`
-		Reserved          *string `json:"reserved"`
-		ProtFee           *string `json:"prot_fee"`
-		SupplyAPR         string  `json:"supply_apr"`
+		TokenID           string          `json:"token_id"`
+		Supplied          Pool            `json:"supplied"`
+		Borrowed          Pool            `json:"borrowed"`
+		MarginDebt        Pool            `json:"margin_debt"`
+		MarginPendingDebt *string         `json:"margin_pending_debt"`
+		Reserved          *string         `json:"reserved"`
+		ProtFee           *string         `json:"prot_fee"`
+		SupplyAPR         json.RawMessage `json:"supply_apr"`
+		BorrowAPR         json.RawMessage `json:"borrow_apr"`
 		Config            *struct {
 			ExtraDecimals *uint8  `json:"extra_decimals"`
 			CanDeposit    *bool   `json:"can_deposit"`
@@ -289,7 +303,8 @@ func (a *Asset) UnmarshalJSON(b []byte) error {
 		TokenID:   v.TokenID,
 		Supplied:  v.Supplied,
 		Borrowed:  v.Borrowed,
-		SupplyAPR: v.SupplyAPR,
+		SupplyAPR: displayRate(v.SupplyAPR),
+		BorrowAPR: displayRate(v.BorrowAPR),
 		Config: AssetConfig{
 			ExtraDecimals: *c.ExtraDecimals,
 			CanDeposit:    *c.CanDeposit,
@@ -370,6 +385,32 @@ func (r *Reader) Asset(ctx context.Context, tokenID, blockHash string) (*Asset, 
 		return nil, At{}, fmt.Errorf("get_asset returned %q for %q", a.TokenID, tokenID)
 	}
 	return a, at, nil
+}
+
+// Burrow contract modes (get_config's contract_mode). Only ContractRunning
+// accepts new deposits.
+const (
+	ContractRunning     = "Running"
+	ContractMaintenance = "Maintenance"
+)
+
+// ContractMode reads the Burrow contract's mode from get_config. The mode
+// governs the whole contract, independently of each market's deposit and
+// withdraw flags: from 2026-04-29 the flags were on again while the contract
+// was still in Maintenance. A missing or empty mode is an error, never read
+// as Running.
+func (r *Reader) ContractMode(ctx context.Context, blockHash string) (string, At, error) {
+	var v struct {
+		ContractMode *string `json:"contract_mode"`
+	}
+	at, err := r.decodeView(ctx, r.dep.Burrow, "get_config", nil, blockHash, &v)
+	if err != nil {
+		return "", At{}, err
+	}
+	if v.ContractMode == nil || *v.ContractMode == "" {
+		return "", At{}, errors.New("get_config lacks contract_mode")
+	}
+	return *v.ContractMode, at, nil
 }
 
 // AssetBalance is an account's balance of one asset, in internal units.
@@ -471,6 +512,17 @@ func sumToken(bals []*AssetBalance, tokenID string) *big.Int {
 // SuppliedBalance is the plain supplied balance of a token.
 func (p *Positions) SuppliedBalance(tokenID string) *big.Int {
 	return sumToken(p.Supplied, tokenID)
+}
+
+// SuppliedShares is the plain supplied share count of a token.
+func (p *Positions) SuppliedShares(tokenID string) *big.Int {
+	v := new(big.Int)
+	for _, b := range p.Supplied {
+		if b.TokenID == tokenID && b.Shares != nil {
+			v.Add(v, b.Shares)
+		}
+	}
+	return v
 }
 
 // CollateralBalance is the token's collateral across all positions.

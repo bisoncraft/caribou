@@ -31,12 +31,16 @@ const noSubmit = (e: FormEvent) => e.preventDefault()
 interface SendProps {
   // Optional preselected ticker (e.g. when launched from a portfolio row's
   // Send icon). When set, the asset picker is skipped and we land on the
-  // network picker (step 2), which is never skipped — it's a deliberate
-  // gut-check on which chain the funds leave.
+  // network picker (step 2), which is not skipped for a ticker alone — it's a
+  // deliberate gut-check on which chain the funds leave.
   ticker?: string
+  // assetID optionally names the network as well, when the launch already
+  // showed which chain the funds leave (a Cash row is one network balance),
+  // and skips the network picker when that network is active.
+  assetID?: number
 }
 
-export default function Send ({ ticker }: SendProps) {
+export default function Send ({ ticker, assetID }: SendProps) {
   const close = () => app.setForm({ form: '', data: {} })
 
   const {
@@ -45,8 +49,16 @@ export default function Send ({ ticker }: SendProps) {
     addrValid, addrReason, recipientNote, txFee, feeKnown, feeErr, estimating, pw, setPW, sending, err, setErr, netErr, setNetErr,
     requirePW, cFactor, isWithdrawer, available, feeUI, value,
     nativeFee, totalDebit, overBalance, canSubmit, supportsDestTag,
-    runValidation, amountChanged, destTagChanged, pickAsset, pickVariant, setMax, submit
+    runValidation, amountChanged, destTagChanged, pickAsset, pickVariant, selectVariant, setMax, submit
   } = useSendForm({ ticker, onSent: close })
+
+  // An exact network from the caller preselects it.
+  useEffect(() => {
+    if (ta && assetID !== undefined && !variant) {
+      const v = ta.variantLookup[assetID]
+      if (v && isVariantActive(v)) selectVariant(v)
+    }
+  }, [])
 
   useModalBusy(sending)
   // Step-1 asset search filter.
@@ -103,7 +115,7 @@ export default function Send ({ ticker }: SendProps) {
 
   // ---- Step 1: asset picker. The search field filters by name or ticker. ----
   if (!ta) {
-    const funded = (app.tickerList ?? []).filter(item => item.avail > 0)
+    const funded = (app.tickerList ?? []).filter(item => item.spendable > 0)
     const q = query.trim().toLowerCase()
     const list = q === ''
       ? funded
@@ -149,8 +161,8 @@ export default function Send ({ ticker }: SendProps) {
                   </div>
                 </div>
                 <div className="text-right">
-                  <div className="fs14 demi">{rate > 0 ? Doc.formatUSD(item.avail * rate) : '—'}</div>
-                  <div className="mono fs14 grey">{Doc.formatConventionalValue(item.avail, item.precision)}</div>
+                  <div className="fs14 demi">{rate > 0 ? Doc.formatUSD(item.spendable * rate) : '—'}</div>
+                  <div className="mono fs14 grey">{Doc.formatConventionalValue(item.spendable, item.precision)}</div>
                 </div>
               </div>
             )

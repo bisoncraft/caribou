@@ -1,0 +1,136 @@
+// Cash screen and the Portfolio Cash card.
+
+// The hero's amounts in coins, when no price is available.
+.cash-coins {
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+// A note under the hero or a list, aligned with the section labels.
+.cash-note {
+  margin: 12px 4px 0;
+}
+
+.cash-about {
+  margin: 0 4px;
+}
+
+// The round icon of the Portfolio card and the Add cash choices.
+.cash-disc {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--tile);
+  font-size: 18px;
+}
+
+// The panel splitting the cash into money ready to use and money earning,
+// and the prompt shown while nothing is lent.
+.cash-panel {
+  margin-left: 0;
+  margin-right: 0;
+  padding: 20px;
+  border-radius: 16px;
+  background: var(--surface);
+}
+
+.cash-split {
+  display: flex;
+  gap: 2px;
+  height: 28px;
+  margin-bottom: 14px;
+  font-size: 12px;
+  font-weight: 600;
+
+  & > div {
+    display: flex;
+    align-items: center;
+    // Never narrower than its percentage, so a small share stays readable.
+    min-width: max-content;
+    padding: 0 10px;
+    border-radius: 4px;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .ready {
+    background: var(--tile);
+  }
+
+  .earning {
+    background: var(--accent-green);
+    color: var(--surface);
+  }
+}
+
+.cash-parts {
+  display: flex;
+  gap: 16px;
+
+  & > div {
+    flex: 1;
+    min-width: 0;
+  }
+}
+
+.cash-key {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cash-swatch {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background: var(--tile);
+
+  &.earning {
+    background: var(--accent-green);
+  }
+}
+
+.cash-part {
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.cash-idle {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-color);
+}
+
+// The idle card's monthly figure: the amount large, "a month" after it.
+.cash-month {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 4px 0;
+
+  > :first-child {
+    font-size: 42px;
+    font-weight: 600;
+    line-height: 1.1;
+  }
+}
+
+// The round mark of the Portfolio Earn card.
+.earn-disc {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--accent-green);
+  color: var(--surface);
+  font-size: 18px;
+}

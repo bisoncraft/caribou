@@ -32,6 +32,24 @@ func (s *AppServer) apiRheaMarkets(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// apiRheaRates is the handler for the '/rhea/rates' API request. It returns
+// the dollar markets' current rates and their history, for display. Cash
+// and Earn request it when they open; nothing else does.
+func (s *AppServer) apiRheaRates(w http.ResponseWriter, r *http.Request) {
+	rates, err := s.core.RheaRates(r.Context())
+	if err != nil {
+		s.writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, struct {
+		OK    bool            `json:"ok"`
+		Rates *core.RheaRates `json:"rates"`
+	}{
+		OK:    true,
+		Rates: rates,
+	})
+}
+
 // apiRheaAccount is the handler for the '/rhea/account' API request. It
 // returns the logged-in identities' lending account, positions, and
 // admission gate, read at one final block.
@@ -47,6 +65,24 @@ func (s *AppServer) apiRheaAccount(w http.ResponseWriter, r *http.Request) {
 	}{
 		OK:      true,
 		Account: account,
+	})
+}
+
+// apiRheaPortfolio is the handler for the '/rhea/portfolio' API request. It
+// returns every wallet's balance paired with the lending summary, read from
+// local records without a network request (see core.RheaPortfolio).
+func (s *AppServer) apiRheaPortfolio(w http.ResponseWriter, _ *http.Request) {
+	pf, err := s.core.RheaPortfolio()
+	if err != nil {
+		s.writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, struct {
+		OK        bool                `json:"ok"`
+		Portfolio *core.RheaPortfolio `json:"portfolio"`
+	}{
+		OK:        true,
+		Portfolio: pf,
 	})
 }
 
@@ -157,63 +193,102 @@ func (s *AppServer) apiRheaSupplyPreview(w http.ResponseWriter, r *http.Request)
 }
 
 // apiRheaSupplyExecute is the handler for the '/rhea/supply/execute' API
-// request. It echoes the bounds of the preview the user accepted: the
-// minimum delivery, whether the supply creates the account, and the
-// creation fee.
+// request. It executes the supply a preview approved: the request carries
+// only the preview's previewID and the password (see rheaExecute).
 func (s *AppServer) apiRheaSupplyExecute(w http.ResponseWriter, r *http.Request) {
+	s.rheaExecute(w, r, "supply", s.core.RheaSupplyExecute)
+}
+
+// rheaExecute serves a lending execute request, {previewID, pass}. Core
+// reads the password last: an operation already stored under previewID, an
+// answer already given and the refusal of an unknown or ended approval come
+// back without it, so a repeated request whose answer was lost gets its
+// final answer whatever the password. A refusal (core.RheaRefusal) is
+// marked "refused" in the answer: the approval is used up and started
+// nothing. Any other error means that this call stored and sent nothing,
+// and leaves the approval as it was. An incorrect password carries
+// core.RheaWrongPasswordCode. The password follows the send setting, and
+// may come from the request or the cached session password.
+func (s *AppServer) rheaExecute(w http.ResponseWriter, r *http.Request, what string, execute func(previewID string, password core.RheaPassword) (*core.RheaOp, error)) {
 	form := new(struct {
-		SourceAssetID  *uint32          `json:"sourceAssetID"`
-		TokenID        string           `json:"tokenID"`
-		Value          uint64           `json:"value"`
-		MinDelivered   string           `json:"minDelivered"`
-		Creating       bool             `json:"creating"`
-		MaxCreationFee string           `json:"maxCreationFee"`
-		Pass           encode.PassBytes `json:"pass"`
+		PreviewID string           `json:"previewID"`
+		Pass      encode.PassBytes `json:"pass"`
+		// Settle asks only for the final answer of a call whose answer was
+		// lost (core.RheaSettle): it never starts anything and needs no
+		// password.
+		Settle bool `json:"settle"`
 	})
 	defer form.Pass.Clear()
 	if !readPost(w, r, form) {
 		return
 	}
-	if form.SourceAssetID == nil || form.TokenID == "" {
-		s.writeAPIError(w, errors.New("missing source asset or market"))
+	if form.PreviewID == "" {
+		s.writeAPIError(w, errors.New("missing preview ID"))
 		return
 	}
-	if form.MinDelivered == "" {
-		s.writeAPIError(w, errors.New("missing previewed minimum delivery"))
-		return
+	if form.Settle {
+		execute = func(previewID string, _ core.RheaPassword) (*core.RheaOp, error) {
+			return s.core.RheaSettle(previewID)
+		}
 	}
-	if form.Creating && form.MaxCreationFee == "" {
-		s.writeAPIError(w, errors.New("missing previewed creation fee"))
-		return
+	writeOp := func(op *core.RheaOp) {
+		writeJSON(w, struct {
+			OK bool         `json:"ok"`
+			Op *core.RheaOp `json:"op"`
+		}{
+			OK: true,
+			Op: op,
+		})
 	}
-	requirePW, err := s.core.SendRequiresPassword()
+	op, err := s.core.RheaOpByPreview(form.PreviewID)
 	if err != nil {
-		s.writeAPIError(w, fmt.Errorf("error reading send-requires-password setting: %w", err))
+		s.writeAPIError(w, fmt.Errorf("%s error: %w", what, err))
 		return
 	}
-	if requirePW && len(form.Pass) == 0 {
-		s.writeAPIError(w, fmt.Errorf("password required to supply"))
+	if op != nil {
+		writeOp(op)
 		return
 	}
-	pass, err := s.resolvePass(form.Pass, r)
-	if err != nil {
-		s.writeAPIError(w, fmt.Errorf("password error: %w", err))
-		return
+	// The password is read last, once core has admitted the call, so a
+	// repeated call gets its stored operation, its answer or the refusal of
+	// an ended approval without one.
+	var pass []byte
+	defer func() { zero(pass) }()
+	password := func() ([]byte, error) {
+		requirePW, err := s.core.SendRequiresPassword()
+		if err != nil {
+			return nil, fmt.Errorf("error reading send-requires-password setting: %w", err)
+		}
+		if requirePW && len(form.Pass) == 0 {
+			return nil, fmt.Errorf("password required to %s", what)
+		}
+		if pass, err = s.resolvePass(form.Pass, r); err != nil {
+			if errors.Is(err, errBadCredentials) {
+				err = core.NewRheaError(core.RheaWrongPasswordCode, "incorrect password")
+			}
+			return nil, fmt.Errorf("password error: %w", err)
+		}
+		return pass, nil
 	}
-	defer zero(pass)
 
-	op, err := s.core.RheaSupplyExecute(pass, *form.SourceAssetID, form.TokenID, form.Value, form.MinDelivered, form.Creating, form.MaxCreationFee)
+	op, err = execute(form.PreviewID, password)
 	if err != nil {
-		s.writeAPIError(w, fmt.Errorf("supply error: %w", err))
+		err = fmt.Errorf("%s error: %w", what, err)
+		if !core.RheaRefusal(err) {
+			s.writeAPIError(w, err)
+			return
+		}
+		log.Info(err.Error())
+		writeJSON(w, struct {
+			*standardResponse
+			Refused bool `json:"refused"`
+		}{
+			standardResponse: apiErrorResponse(err),
+			Refused:          true,
+		})
 		return
 	}
-	writeJSON(w, struct {
-		OK bool         `json:"ok"`
-		Op *core.RheaOp `json:"op"`
-	}{
-		OK: true,
-		Op: op,
-	})
+	writeOp(op)
 }
 
 // apiRheaWithdrawPreview is the handler for the '/rhea/withdraw/preview' API
@@ -224,6 +299,9 @@ func (s *AppServer) apiRheaWithdrawPreview(w http.ResponseWriter, r *http.Reques
 		TokenID     string  `json:"tokenID"`
 		DestAssetID *uint32 `json:"destAssetID"`
 		Amount      string  `json:"amount"`
+		// IncludesFee makes Amount the most that leaves the lent balance,
+		// the relayer fee included.
+		IncludesFee bool `json:"includesFee"`
 	})
 	if !readPost(w, r, form) {
 		return
@@ -232,7 +310,11 @@ func (s *AppServer) apiRheaWithdrawPreview(w http.ResponseWriter, r *http.Reques
 		s.writeAPIError(w, errors.New("missing market or destination asset"))
 		return
 	}
-	preview, err := s.core.RheaWithdrawPreview(r.Context(), form.TokenID, *form.DestAssetID, form.Amount)
+	preview := s.core.RheaWithdrawPreview
+	if form.IncludesFee {
+		preview = s.core.RheaWithdrawGrossPreview
+	}
+	pv, err := preview(r.Context(), form.TokenID, *form.DestAssetID, form.Amount)
 	if err != nil {
 		s.writeAPIError(w, err)
 		return
@@ -242,62 +324,42 @@ func (s *AppServer) apiRheaWithdrawPreview(w http.ResponseWriter, r *http.Reques
 		Preview *core.RheaWithdrawPreview `json:"preview"`
 	}{
 		OK:      true,
-		Preview: preview,
+		Preview: pv,
 	})
 }
 
 // apiRheaWithdrawExecute is the handler for the '/rhea/withdraw/execute' API
-// request. It echoes the bounds of the preview the user accepted. Signing
-// for the lending account always needs the app password, which may come
-// from the request or the cached session password.
+// request. It executes the withdrawal a preview approved (see rheaExecute).
 func (s *AppServer) apiRheaWithdrawExecute(w http.ResponseWriter, r *http.Request) {
+	s.rheaExecute(w, r, "withdraw", s.core.RheaWithdrawExecute)
+}
+
+// apiRheaWithdrawResult is the handler for the '/rhea/withdraw/result' API
+// request. It reports what a withdrawal took from the lending account: what
+// the pool released, the fee, any part drawn from unlent money, and the lent
+// balance left.
+func (s *AppServer) apiRheaWithdrawResult(w http.ResponseWriter, r *http.Request) {
 	form := new(struct {
-		TokenID     string           `json:"tokenID"`
-		DestAssetID *uint32          `json:"destAssetID"`
-		Amount      string           `json:"amount"`
-		MinAtomsOut uint64           `json:"minAtomsOut"`
-		MaxFee      string           `json:"maxFee"`
-		Pass        encode.PassBytes `json:"pass"`
+		ID string `json:"id"`
 	})
-	defer form.Pass.Clear()
 	if !readPost(w, r, form) {
 		return
 	}
-	if form.DestAssetID == nil || form.TokenID == "" {
-		s.writeAPIError(w, errors.New("missing market or destination asset"))
+	if form.ID == "" {
+		s.writeAPIError(w, errors.New("missing operation ID"))
 		return
 	}
-	if form.MinAtomsOut == 0 || form.MaxFee == "" {
-		s.writeAPIError(w, errors.New("missing previewed minimum output or fee"))
-		return
-	}
-	requirePW, err := s.core.SendRequiresPassword()
+	res, err := s.core.RheaWithdrawResult(form.ID)
 	if err != nil {
-		s.writeAPIError(w, fmt.Errorf("error reading send-requires-password setting: %w", err))
-		return
-	}
-	if requirePW && len(form.Pass) == 0 {
-		s.writeAPIError(w, fmt.Errorf("password required to withdraw"))
-		return
-	}
-	pass, err := s.resolvePass(form.Pass, r)
-	if err != nil {
-		s.writeAPIError(w, fmt.Errorf("password error: %w", err))
-		return
-	}
-	defer zero(pass)
-
-	op, err := s.core.RheaWithdrawExecute(pass, form.TokenID, *form.DestAssetID, form.Amount, form.MinAtomsOut, form.MaxFee)
-	if err != nil {
-		s.writeAPIError(w, fmt.Errorf("withdraw error: %w", err))
+		s.writeAPIError(w, err)
 		return
 	}
 	writeJSON(w, struct {
-		OK bool         `json:"ok"`
-		Op *core.RheaOp `json:"op"`
+		OK     bool                     `json:"ok"`
+		Result *core.RheaWithdrawResult `json:"result"`
 	}{
-		OK: true,
-		Op: op,
+		OK:     true,
+		Result: res,
 	})
 }
 
@@ -333,57 +395,7 @@ func (s *AppServer) apiRheaSweepPreview(w http.ResponseWriter, r *http.Request) 
 }
 
 // apiRheaSweepExecute is the handler for the '/rhea/sweep/execute' API
-// request. It echoes the bounds of the preview the user accepted: the fee
-// always, and the minimum output for a sweep to a wallet. Signing for the
-// lending account always needs the app password, which may come from the
-// request or the cached session password.
+// request. It executes the sweep a preview approved (see rheaExecute).
 func (s *AppServer) apiRheaSweepExecute(w http.ResponseWriter, r *http.Request) {
-	form := new(struct {
-		TokenID     string           `json:"tokenID"`
-		DestAssetID *uint32          `json:"destAssetID"`
-		Amount      string           `json:"amount"`
-		MinAtomsOut uint64           `json:"minAtomsOut"`
-		MaxFee      string           `json:"maxFee"`
-		Pass        encode.PassBytes `json:"pass"`
-	})
-	defer form.Pass.Clear()
-	if !readPost(w, r, form) {
-		return
-	}
-	if form.TokenID == "" {
-		s.writeAPIError(w, errors.New("missing market"))
-		return
-	}
-	if form.MaxFee == "" || (form.DestAssetID != nil && form.MinAtomsOut == 0) {
-		s.writeAPIError(w, errors.New("missing previewed minimum output or fee"))
-		return
-	}
-	requirePW, err := s.core.SendRequiresPassword()
-	if err != nil {
-		s.writeAPIError(w, fmt.Errorf("error reading send-requires-password setting: %w", err))
-		return
-	}
-	if requirePW && len(form.Pass) == 0 {
-		s.writeAPIError(w, fmt.Errorf("password required to sweep"))
-		return
-	}
-	pass, err := s.resolvePass(form.Pass, r)
-	if err != nil {
-		s.writeAPIError(w, fmt.Errorf("password error: %w", err))
-		return
-	}
-	defer zero(pass)
-
-	op, err := s.core.RheaSweepExecute(pass, form.TokenID, form.DestAssetID, form.Amount, form.MinAtomsOut, form.MaxFee)
-	if err != nil {
-		s.writeAPIError(w, fmt.Errorf("sweep error: %w", err))
-		return
-	}
-	writeJSON(w, struct {
-		OK bool         `json:"ok"`
-		Op *core.RheaOp `json:"op"`
-	}{
-		OK: true,
-		Op: op,
-	})
+	s.rheaExecute(w, r, "sweep", s.core.RheaSweepExecute)
 }

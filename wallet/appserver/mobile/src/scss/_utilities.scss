@@ -103,6 +103,10 @@ $spaces: 4, 8, 10, 12, 16, 20, 24;
   margin-left: 4px;
 }
 
+.me4 {
+  margin-right: 4px;
+}
+
 $font-sizes: 12, 13, 14, 15, 16, 17;
 
 @each $s in $font-sizes {

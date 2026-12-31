@@ -94,6 +94,89 @@ describe('SlideToConfirm', () => {
     expect(onCommit).toHaveBeenCalledTimes(1)
   })
 
+  it('follows the finger that started the drag', async () => {
+    const { thumb, onCommit } = renderSlider()
+    fireEvent.pointerDown(thumb, { clientX: 0, pointerId: 1 })
+    fireEvent.pointerMove(thumb, { clientX: 130, pointerId: 1 })
+    // A second finger lands on the thumb; the first moves on; the second
+    // lifts while the first is still down.
+    fireEvent.pointerDown(thumb, { clientX: 130, pointerId: 2 })
+    fireEvent.pointerMove(thumb, { clientX: 284, pointerId: 1 })
+    fireEvent.pointerUp(thumb, { clientX: 130, pointerId: 2 })
+    expect(onCommit).not.toHaveBeenCalled()
+    // The second finger's moves don't move the thumb either.
+    fireEvent.pointerMove(thumb, { clientX: 0, pointerId: 2 })
+    expect(pos(thumb)).toBe(95)
+    // The first finger's lift past the threshold commits.
+    fireEvent.pointerUp(thumb, { clientX: 284, pointerId: 1 })
+    expect(onCommit).toHaveBeenCalledTimes(1)
+    await settle()
+  })
+
+  it('decides by the position of the lift, not of the last move', () => {
+    const { thumb, onCommit } = renderSlider()
+    fireEvent.pointerDown(thumb, { clientX: 0, pointerId: 1 })
+    fireEvent.pointerMove(thumb, { clientX: 270, pointerId: 1 })
+    fireEvent.pointerUp(thumb, { clientX: 75, pointerId: 1 })
+    expect(onCommit).not.toHaveBeenCalled()
+    expect(pos(thumb)).toBe(0)
+  })
+
+  it('ends a drag without committing when the capture is lost', () => {
+    const { thumb, onCommit } = renderSlider()
+    fireEvent.pointerDown(thumb, { clientX: 0, pointerId: 1 })
+    fireEvent.pointerMove(thumb, { clientX: 0.9 * TRAVEL, pointerId: 1 })
+    fireEvent.lostPointerCapture(thumb, { pointerId: 1 })
+    expect(pos(thumb)).toBe(0)
+    fireEvent.pointerUp(thumb, { clientX: 0.9 * TRAVEL, pointerId: 1 })
+    expect(onCommit).not.toHaveBeenCalled()
+  })
+
+  it("keeps a drag when another finger's pointer is cancelled, and ends it on its own", async () => {
+    const { thumb, onCommit } = renderSlider()
+    fireEvent.pointerDown(thumb, { clientX: 0, pointerId: 1 })
+    fireEvent.pointerMove(thumb, { clientX: 0.5 * TRAVEL, pointerId: 1 })
+    fireEvent.pointerCancel(thumb, { pointerId: 2 })
+    fireEvent.pointerMove(thumb, { clientX: 0.9 * TRAVEL, pointerId: 1 })
+    fireEvent.pointerUp(thumb, { clientX: 0.9 * TRAVEL, pointerId: 1 })
+    expect(onCommit).toHaveBeenCalledTimes(1)
+    await settle()
+    fireEvent.pointerDown(thumb, { clientX: 0, pointerId: 3 })
+    fireEvent.pointerMove(thumb, { clientX: 0.9 * TRAVEL, pointerId: 3 })
+    fireEvent.pointerCancel(thumb, { pointerId: 3 })
+    expect(pos(thumb)).toBe(0)
+  })
+
+  it('drops a drag held while the key is off, though the figures come back the same', () => {
+    const onCommit = vi.fn()
+    const view = (key: string) => <SlideToConfirm label='Slide to send' busyLabel='Sending...' onCommit={onCommit} disabled={key === 'off'} resetKey={key} />
+    const { rerender } = render(view('a'))
+    const thumb = screen.getByRole('slider')
+    fireEvent.pointerDown(thumb, { clientX: 0, pointerId: 1 })
+    fireEvent.pointerMove(thumb, { clientX: 0.9 * TRAVEL, pointerId: 1 })
+    rerender(view('off'))
+    rerender(view('a'))
+    fireEvent.pointerUp(thumb, { clientX: 0.9 * TRAVEL, pointerId: 1 })
+    expect(onCommit).not.toHaveBeenCalled()
+    expect(pos(thumb)).toBe(0)
+  })
+
+  it('reports a drag dropped by a change of key, and only then', () => {
+    const onDrop = vi.fn()
+    const view = (key: string) => <SlideToConfirm label='Slide to send' busyLabel='Sending...' onCommit={vi.fn()} resetKey={key} onDrop={onDrop} />
+    const { rerender } = render(view('a'))
+    const thumb = screen.getByRole('slider')
+    // No drag held: a change of key says nothing.
+    rerender(view('b'))
+    expect(onDrop).not.toHaveBeenCalled()
+    fireEvent.pointerDown(thumb, { clientX: 0, pointerId: 1 })
+    fireEvent.pointerMove(thumb, { clientX: 0.5 * TRAVEL, pointerId: 1 })
+    rerender(view('b'))
+    expect(onDrop).not.toHaveBeenCalled()
+    rerender(view('c'))
+    expect(onDrop).toHaveBeenCalledTimes(1)
+  })
+
   it('springs back without committing below the threshold', () => {
     const { thumb, onCommit } = renderSlider()
     drag(thumb, 0.8 * TRAVEL)

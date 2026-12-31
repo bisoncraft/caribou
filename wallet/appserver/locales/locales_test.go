@@ -573,6 +573,12 @@ var distinctTwins = []twinSet{
 	{[]string{"To", "to"}, "the lowercase form is a preposition before an address; the capital is a field label"},
 	{[]string{"Price", "price"}, "the lowercase form is a caption after a figure"},
 	{[]string{"Network", "Network:"}, "the colon form is an inline label"},
+	{[]string{"Failed", "failed"}, "the lowercase form is the Cash row's status before its detail"},
+	{[]string{"Interest on your idle cash", "Interest on your idle cash."}, "the period form is the Earn page's sentence under its heading; the other is a row caption"},
+	{[]string{"Privacy Policy", "Privacy policy"}, "the capitalized form is the title of Caribou's own document; the other links RHEA Finance's"},
+	{[]string{"Reference {{ ref }}.", "reference {{ ref }}"}, "the lowercase form is a fragment joined into a detail line; the other is a sentence"},
+	{[]string{"Started {{ time }}.", "started {{ time }}"}, "the lowercase form is a fragment joined into a detail line; the other is a sentence"},
+	{[]string{"{{ amount }} came back to your lending account", "{{ amount }} came back to your lending account."}, "the form without a period is a title; the other is a sentence"},
 }
 
 // twinErrors groups the effective texts of non-gold English entries by twin

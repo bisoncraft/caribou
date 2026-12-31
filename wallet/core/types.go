@@ -118,6 +118,11 @@ type User struct {
 	TickerRates map[string]float64          `json:"tickerRates"`
 	Net         util.Network                `json:"net"`
 	Actions     []*asset.ActionRequiredNote `json:"actions,omitempty"`
+	// Lending is the wallet balances paired with the lending summary, read
+	// from local records (see Core.RheaPortfolio). It is nil for a wallet
+	// that has never used lending, and set with LendingError when the
+	// lending records could not be read.
+	Lending *RheaPortfolio `json:"lending,omitempty"`
 }
 
 // SupportedAsset is data about an asset and possibly the wallet associated

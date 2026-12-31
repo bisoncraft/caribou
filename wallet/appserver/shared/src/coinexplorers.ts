@@ -82,6 +82,10 @@ const explorers: Record<number, Record<number, txURL>> = {
     [Testnet]: (cid) => `https://testexplorer.firo.org/tx/${hash(cid)}`,
     [Simnet]: (cid) => `https://explorer.firo.org/tx/${hash(cid)}`
   },
+  397: { // near
+    [Mainnet]: (cid) => `https://nearblocks.io/txns/${hash(cid)}`,
+    [Testnet]: (cid) => `https://testnet.nearblocks.io/txns/${hash(cid)}`
+  },
   145: { // bch
     [Mainnet]: (cid) => `https://bch.loping.net/tx/${hash(cid)}`,
     [Testnet]: (cid) => `https://tbch4.loping.net/tx/${hash(cid)}`,

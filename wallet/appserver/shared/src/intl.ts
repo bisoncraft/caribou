@@ -23,6 +23,32 @@ export function tvar (slug: string, args: Record<string, string>): string {
   return stringTemplateParser(t(slug), args)
 }
 
+// LinkPart is a piece of a translated sentence split by linkParts: plain
+// text, or the text of a link, named by its tag.
+export interface LinkPart {
+  text: string
+  tag?: string
+}
+
+// linkParts splits translated text whose links are marked inline, as in
+// "Read the <terms>terms</terms> first", into its pieces in order. The marks
+// stay in the dictionary entry, so a translation moves the links with the
+// words around them and the sentence is translated whole. A mark that isn't
+// closed is left as text. It takes the text t() returned, so the key stays a
+// literal at the call site.
+export function linkParts (s: string): LinkPart[] {
+  const parts: LinkPart[] = []
+  const re = /<([a-z]+)>(.*?)<\/\1>/g
+  let last = 0
+  for (let m = re.exec(s); m !== null; m = re.exec(s)) {
+    if (m.index > last) parts.push({ text: s.slice(last, m.index) })
+    parts.push({ text: m[2], tag: m[1] })
+    last = m.index + m[0].length
+  }
+  if (last < s.length) parts.push({ text: s.slice(last) })
+  return parts
+}
+
 /*
  * tplural translates a string whose wording depends on a count: slug_one or
  * slug_other, chosen by English plural rules in every language. The server

@@ -134,7 +134,7 @@ var Tokens = map[uint32]*Token{
 		EVMFactor: new(int64),
 		Token: &util.Token{
 			NetworkID:  EthBipID,
-			Name:       "Tether",
+			Name:       "USDT",
 			AssetClass: util.AssetClassCash,
 			UnitInfo: util.UnitInfo{
 				AtomicUnit: "microUSD",

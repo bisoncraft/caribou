@@ -311,6 +311,9 @@ function GoldActivity ({ unit }: { unit: WeightUnit }) {
   const [detail, setDetail] = useState<{ assetID: number, tx: WalletTransaction } | null>(null)
   if (rows.length === 0) return null
   const open = (r: GoldFeedRow) => {
+    // A lending operation's detail is part of the Earn screen, which comes
+    // later.
+    if (r.entry.op) return
     if (r.entry.tx) setDetail({ assetID: r.entry.tx.variant.assetID, tx: r.entry.tx.tx })
     else nav.push({ kind: 'swapProgress', depositAddress: (r.entry.swap as IntentsSwap).depositAddress })
   }

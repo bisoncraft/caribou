@@ -1,6 +1,8 @@
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { cleanup, render, screen } from '@testing-library/react'
 import { englishStrings, loadTestLocale } from '@caribou/shared/testUtils'
+import { PortfolioTotals as PortfolioTotalsData } from '@caribou/shared/registry'
+import { totalRule } from '@caribou/shared/totals'
 import PortfolioTotals from './PortfolioTotals'
 
 // The wording assertions read the shipped English dictionary.
@@ -12,7 +14,18 @@ afterEach(() => {
   cleanup()
 })
 
-const totals = (numWallets: number) => ({ total: 100, available: 100, locked: 0, immature: 0, numWallets, ratesComplete: true })
+const totals = (numWallets: number): PortfolioTotalsData => ({
+  total: 100,
+  available: 100,
+  locked: 0,
+  immature: 0,
+  earning: 0,
+  numWallets,
+  ratesComplete: true,
+  lendingState: 'none',
+  hasLending: false,
+  rule: totalRule({ applies: false, withheld: null, last: null, lookup: false, unpriced: [], balancesMissing: false, known: 100 })
+})
 
 describe('PortfolioTotals', () => {
   it('counts the assets held', () => {

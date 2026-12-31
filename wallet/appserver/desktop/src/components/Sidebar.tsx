@@ -2,13 +2,17 @@ import { ReactElement, useLayoutEffect, useRef, useState } from 'react'
 import t from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import GoldGlyph from '@caribou/shared/components/GoldGlyph'
+import CashGlyph from '@caribou/shared/components/CashGlyph'
+import EarnGlyph from '@caribou/shared/components/EarnGlyph'
 import { applySidebarCollapsed, setSidebarCollapsed, storedSidebarCollapsed } from '../layout'
 
 // navButtons are the page buttons. Each label is a thunk called at render, so
 // a language switch changes it.
 const navButtons: { page: string, icon: string, label: () => string, glyph?: ReactElement }[] = [
   { page: 'portfolio', icon: 'ico-portfolio', label: () => t('Portfolio') },
+  { page: 'cash', icon: 'd-inline-flex', label: () => t('Cash'), glyph: <CashGlyph className="d-block" /> },
   { page: 'gold', icon: 'd-inline-flex', label: () => t('Gold'), glyph: <GoldGlyph className="d-block" /> },
+  { page: 'earn', icon: 'd-inline-flex', label: () => t('Earn'), glyph: <EarnGlyph className="d-block" /> },
   { page: 'activity', icon: 'ico-bell', label: () => t('Activity') },
   { page: 'networks', icon: 'ico-network', label: () => t('Networks') }
 ]

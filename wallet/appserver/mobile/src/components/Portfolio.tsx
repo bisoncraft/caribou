@@ -3,11 +3,15 @@ import t, { tvar } from '@caribou/shared/intl'
 import app from '@caribou/shared/application'
 import Doc from '@caribou/shared/doc'
 import { useForceUpdate, useCoreSubscriptions } from '@caribou/shared/hooks'
-import { TickerAsset, compareByFiatValue, isVariantActive } from '@caribou/shared/assets'
+import { TickerAsset, coinTotalNote, compareByFiatValue, isVariantActive } from '@caribou/shared/assets'
 import CoinLogo from '@caribou/shared/components/CoinLogo'
 import GoldGlyph from '@caribou/shared/components/GoldGlyph'
+import CashGlyph from '@caribou/shared/components/CashGlyph'
 import { useGoldUnit } from '@caribou/shared/goldTrade'
 import { goldCard } from '@caribou/shared/goldView'
+import { cashCard } from '@caribou/shared/cashView'
+import { earnCard, totalView } from '@caribou/shared/earnView'
+import { unpricedValue } from '@caribou/shared/totals'
 import { useNav } from '../nav'
 import { Icon, Spinner } from './ui'
 import AddAssetsSheet from './AddAssetsSheet'
@@ -45,6 +49,11 @@ function AssetListRow ({ ta }: { ta: TickerAsset }) {
   const rate = ta.xcRate ?? 0
   const sync = syncProgress(ta)
   const nets = ta.variants.filter(isVariantActive).length
+  // While the coin's total isn't complete, the row shows the figure the rule
+  // gives, or none, with a note in place of the price line: there is no room
+  // for it under the figure.
+  const shown = ta.shownTotal
+  const note = coinTotalNote(ta)
   const sub = [rate > 0 ? Doc.formatUSD(rate) : '']
   if (nets > 1) sub.push(tvar('{{ n }} networks', { n: String(nets) }))
   return (
@@ -57,12 +66,90 @@ function AssetListRow ({ ta }: { ta: TickerAsset }) {
         </div>
         {sync !== null
           ? <div className='t2 gold demi fs12'>{tvar('syncing_pct', { pct: String(Math.round(sync * 100)) })}</div>
-          : <div className='t2'>{sub.filter(Boolean).join(' · ') || ta.ticker}</div>}
+          : <div className='t2'>{note || sub.filter(Boolean).join(' · ') || ta.ticker}</div>}
       </div>
-      <div className='num'>
-        <div className='t1'>{rate > 0 ? Doc.formatUSD(ta.total * rate) : '—'}</div>
-        <div className='t2 mono'>{Doc.formatConventionalValue(ta.total, ta.precision)} {ta.ticker}</div>
+      {shown !== null && (
+        <div className='num'>
+          <div className='t1'>{rate > 0 ? Doc.formatUSD(shown * rate) : unpricedValue()}</div>
+          <div className='t2 mono'>{`${Doc.formatConventionalValue(shown, ta.precision)} ${ta.ticker}`}</div>
+        </div>
+      )}
+    </button>
+  )
+}
+
+// CashCard opens the cash screen: with cash, the names of the dollar coins
+// held, their value and their share of the portfolio; with none, a plain
+// "None yet" that opens the no-cash screen. A dollar wallet that is not
+// connected, or has reported no amount, replaces the share (or "None yet")
+// with a warning, and one still syncing with nothing held yet replaces
+// "None yet" with "Syncing".
+export function CashCard () {
+  const nav = useNav()
+  const c = cashCard()
+  return (
+    <button type='button' className='row tappable' onClick={() => nav.push({ kind: 'cash' })}>
+      <span className='cash-disc' aria-hidden='true'><CashGlyph /></span>
+      <div className='grow'>
+        <div className='t1'>{t('Cash')}</div>
+        {c.missing
+          ? <div className='t2 warncolor'>{c.missing}</div>
+          : <div className='t2 ellipsis'>{c.names || (c.note ? '' : t('None yet'))}</div>}
       </div>
+      {(c.usd || c.note) && (
+        <div className='num'>
+          {c.usd && <div className='t1 mono'>{c.usd}</div>}
+          {c.note
+            ? <div className={c.warn ? 't2 warncolor' : 't2'}>{c.note}</div>
+            : c.share && <div className='t2 mono'>{c.share}</div>}
+        </div>
+      )}
+      <Icon name='chevron-left' className='chev' />
+    </button>
+  )
+}
+
+// EarnCard opens the Earn screen. With lending in use it shows the lent
+// money: the amount, the rate when this session has read it, and the
+// interest so far. Before that it shows only what Earn is, with no figure:
+// the Portfolio fetches no rates. It is listed with Cash and Gold whenever
+// the portfolio lists anything: an empty portfolio has nothing to lend.
+export function EarnCard () {
+  const nav = useNav()
+  const c = earnCard()
+  if (!c) {
+    return (
+      <button type='button' className='row tappable' onClick={() => nav.push({ kind: 'earn' })}>
+        <span className='earn-disc' aria-hidden='true'><Icon name='arrow-up-right' /></span>
+        <div className='grow'>
+          <div className='t1'>{t('Earn')}</div>
+          <div className='t2 ellipsis'>{t('Interest on your idle cash')}</div>
+        </div>
+        <Icon name='chevron-left' className='chev' />
+      </button>
+    )
+  }
+  return (
+    <button type='button' className='row tappable' onClick={() => nav.push({ kind: 'earn' })}>
+      <span className='earn-disc' aria-hidden='true'><Icon name='arrow-up-right' /></span>
+      <div className='grow'>
+        <div className='t1'>{t('Earn')}</div>
+        <div className={c.note ? 't2 warncolor ellipsis' : 't2 ellipsis'}>
+          {c.note || [c.amount, c.rate].filter(Boolean).join(' ')}
+        </div>
+        {!c.note && c.unlent && <div className='t2 ellipsis'>{c.unlent}</div>}
+        {c.age && <div className='t2 ellipsis'>{c.age}</div>}
+      </div>
+      {c.interest && (
+        <div className='num'>
+          <div className='t1 mono pos'>{c.interest}</div>
+          <div className='t2'>{c.interestLabel}</div>
+        </div>
+      )}
+      {!c.interest && c.note && c.amount && (
+        <div className='num'><div className='t1 mono'>{c.amount}</div></div>
+      )}
+      <Icon name='chevron-left' className='chev' />
     </button>
   )
 }
@@ -93,7 +180,7 @@ export function GoldCard () {
 }
 
 // Portfolio is the home tab: total value, the Receive / Send / Swap actions,
-// the Gold card, and the list of held assets sorted by fiat value.
+// the Cash and Gold cards, and the list of held assets sorted by fiat value.
 export default function Portfolio () {
   const redraw = useForceUpdate()
   const [adding, setAdding] = useState(false)
@@ -113,8 +200,11 @@ export default function Portfolio () {
   }, [redraw])
 
   const totals = app.portfolioTotals()
-  const walletAssets = (app.tickerList ?? []).filter(ta => ta.hasWallets).sort(compareByFiatValue)
-  const lockedPct = totals.available + totals.locked > 0
+  // A group with money lent but no wallet still has a row.
+  const walletAssets = (app.tickerList ?? []).filter(ta => ta.hasWallets || ta.hasLending).sort(compareByFiatValue)
+  const view = totalView(totals)
+  // No share is given of a total that isn't complete.
+  const lockedPct = totals.rule.shares && totals.available + totals.locked > 0
     ? Math.round(totals.locked / (totals.available + totals.locked) * 100)
     : 0
 
@@ -124,7 +214,7 @@ export default function Portfolio () {
         <span className='mark' role='img' aria-label='Caribou' />
       </header>
 
-      {totals.numWallets === 0
+      {totals.numWallets === 0 && !totals.hasLending
         ? (
           <section className='hero'>
             <div className='hero-empty'>{t('No assets yet')}</div>
@@ -138,15 +228,21 @@ export default function Portfolio () {
           <>
             <section className='hero' aria-label={t('Total value')}>
               <span className='lbl'>{t('Total value')}</span>
-              <div className='hero-val'>{Doc.formatUSD(totals.total)}</div>
+              {view.usd !== null
+                ? <div className='hero-val'>{Doc.formatUSD(view.usd)}</div>
+                : <div className='hero-note'>{view.note}</div>}
+              {view.usd !== null && view.note && <div className='hero-sub'>{view.note}</div>}
               <div className='hero-sub'>
                 {tvar('{{ amt }} available', { amt: Doc.formatUSD(totals.available) })}
                 {lockedPct > 0 && <> · {tvar('{{ pct }}% locked', { pct: String(lockedPct) })}</>}
               </div>
+              {view.transit && <div className='hero-sub'>{view.transit}</div>}
             </section>
             <AssetActions />
-            <section aria-label={t('Gold')} className='pt24'>
+            <section aria-label={t('Cash and gold')} className='pt24'>
               <div className='list gutter'>
+                <CashCard />
+                <EarnCard />
                 <GoldCard />
               </div>
             </section>

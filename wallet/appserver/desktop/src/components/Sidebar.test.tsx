@@ -37,22 +37,22 @@ describe('Sidebar', () => {
   })
 
   it('labels the page buttons, as a title only while collapsed, reading the labels at render', async () => {
-    const pages = ['Portfolio', 'Gold', 'Activity', 'Networks']
+    const pages = ['Portfolio', 'Cash', 'Gold', 'Earn', 'Activity', 'Networks']
     const buttons = () => Array.from(document.querySelectorAll('.sidebar-btn')).slice(0, pages.length)
     const spans = () => buttons().map(b => b.querySelector('.sidebar-label')!.textContent)
     const titles = () => buttons().map(b => b.getAttribute('title'))
 
     const { rerender } = render(<Sidebar />)
     expect(spans()).toEqual(pages)
-    expect(titles()).toEqual([null, null, null, null])
+    expect(titles()).toEqual(pages.map(() => null))
 
     fireEvent.click(screen.getByRole('button', { name: /collapse/i }))
     expect(titles()).toEqual(pages)
 
-    await loadTestLocale({ Portfolio: 'Portfel', Gold: 'Złoto', Activity: 'Aktywność', Networks: 'Sieci' }, 'pl-PL')
+    await loadTestLocale({ Portfolio: 'Portfel', Cash: 'Gotówka', Gold: 'Złoto', Earn: 'Zarabiaj', Activity: 'Aktywność', Networks: 'Sieci' }, 'pl-PL')
     try {
       rerender(<Sidebar />)
-      const polish = ['Portfel', 'Złoto', 'Aktywność', 'Sieci']
+      const polish = ['Portfel', 'Gotówka', 'Złoto', 'Zarabiaj', 'Aktywność', 'Sieci']
       expect(spans()).toEqual(polish)
       expect(titles()).toEqual(polish)
     } finally {

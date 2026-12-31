@@ -406,23 +406,26 @@ func DeadlineFrom(blockTime time.Time) time.Time {
 const feeRatioDenominator = 50
 
 // RelayerFee is the relayer fee in token units for a business that makes
-// storageDeposits NEP-145 deposits, mirroring the RHEA frontend: the
-// relayer config's GAS_FEE for the token plus the token value of
-// 0.00125 NEAR per storage deposit, from the account manager's
-// get_near_value (token base units per NEAR). The NEAR component rounds up.
-func RelayerFee(gasFee, nearValue *big.Int, storageDeposits int) (*big.Int, error) {
+// storageDeposits NEP-145 deposits: the relayer config's GAS_FEE for the
+// token plus the token value of 0.00125 NEAR per storage deposit at
+// tokenPerNEAR (token base units per NEAR). The NEAR component rounds up.
+// RHEA's frontend and SDK (searchMatchAssetId) price that NEAR at the
+// market NEAR price over the token's price; the caller derives
+// tokenPerNEAR the same way. The account manager's get_near_value is a
+// fixed configured price and is not used here.
+func RelayerFee(gasFee, tokenPerNEAR *big.Int, storageDeposits int) (*big.Int, error) {
 	if gasFee == nil || gasFee.Sign() < 0 {
 		return nil, errors.New("missing or negative GAS_FEE")
 	}
-	if nearValue == nil || nearValue.Sign() <= 0 {
-		return nil, errors.New("missing or non-positive near value")
+	if tokenPerNEAR == nil || tokenPerNEAR.Sign() <= 0 {
+		return nil, errors.New("missing or non-positive token value of NEAR")
 	}
 	if storageDeposits < 0 {
 		return nil, errors.New("negative storage deposit count")
 	}
 	deposit, _ := new(big.Int).SetString(StorageDeposit, 10)
 	num := new(big.Int).Mul(deposit, big.NewInt(int64(storageDeposits)))
-	num.Mul(num, nearValue)
+	num.Mul(num, tokenPerNEAR)
 	near := ceilDiv(num, yoctoPerNEAR)
 	return near.Add(near, gasFee), nil
 }

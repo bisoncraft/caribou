@@ -779,3 +779,10 @@ func (w *xcWallet) OpenWithPW(ctx context.Context, crypter encrypt.Crypter) erro
 
 	return opener.OpenWithPW(ctx, pw)
 }
+
+// synced reports whether the wallet last reported that it is synced.
+func (w *xcWallet) synced() bool {
+	w.mtx.RLock()
+	defer w.mtx.RUnlock()
+	return w.syncStatus != nil && w.syncStatus.Synced
+}

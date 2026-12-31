@@ -67,6 +67,15 @@ type RheaWithdrawPreview struct {
 	// net amount withdrawable now.
 	Amount    string `json:"amount"`
 	MaxAmount string `json:"maxAmount"`
+	// Gross is what leaves the lent balance, Amount plus Fee, and MaxGross
+	// its largest value now. IncludesFee is set when the request gave the
+	// gross amount (see RheaWithdrawGross).
+	Gross       string `json:"gross"`
+	MaxGross    string `json:"maxGross"`
+	IncludesFee bool   `json:"includesFee,omitempty"`
+	// Remaining is the lent balance the preview's reading leaves after
+	// Gross.
+	Remaining string `json:"remaining"`
 	// Fee is the relayer fee, paid out of the supplied balance first;
 	// FeeCap the most Caribou signs, 2 USD at the price FeeCapSource names
 	// (RheaFeeCapFiatRate or RheaFeeCapCatalog), and FeeUSD the fee at
@@ -80,26 +89,47 @@ type RheaWithdrawPreview struct {
 	RegisterMCA        bool    `json:"registerMCA"`
 	// AtomsOut is the quoted delivery to the wallet; MinAtomsOut the least
 	// a solver may deliver, the floor execute is bound to.
-	AtomsOut     uint64    `json:"atomsOut"`
-	MinAtomsOut  uint64    `json:"minAtomsOut"`
-	AmountOutUSD string    `json:"amountOutUSD"`
-	TimeEstimate int64     `json:"timeEstimate"`
-	Block        RheaBlock `json:"block"`
+	// AmountInUSD and AmountOutUSD are the quote's own dollar values of
+	// what goes into the swap and what comes out. A cost is figured from
+	// one price source: these two, or coins on both sides.
+	AtomsOut     uint64 `json:"atomsOut"`
+	MinAtomsOut  uint64 `json:"minAtomsOut"`
+	AmountInUSD  string `json:"amountInUSD"`
+	AmountOutUSD string `json:"amountOutUSD"`
+	// CaribouFee is Caribou's part of the swap, in token base units; nil
+	// when the quote has no entry for Caribou's recipient.
+	CaribouFee   *RheaAppFee `json:"caribouFee,omitempty"`
+	TimeEstimate int64       `json:"timeEstimate"`
+	Block        RheaBlock   `json:"block"`
+	// Lowered is set when the amount asked was more than can be
+	// withdrawn now, and Gross was lowered to it. LoweredBy says what
+	// limited it: RheaLoweredByBalance or RheaLoweredByPool.
+	Lowered   bool   `json:"lowered,omitempty"`
+	LoweredBy string `json:"loweredBy,omitempty"`
+	// PreviewID is the approval execute takes (see rhea-approval.go): the
+	// Gross amount, at most Fee, and at least MinAtomsOut. RheaRecentOps
+	// are the operations under way or just ended.
+	PreviewID string `json:"previewID"`
+	RheaRecentOps
 }
 
 // rheaWithdrawPlan is a withdrawal resolved against chain state, the relayer
 // configuration, the catalog, and a quote.
 type rheaWithdrawPlan struct {
-	eng          *rheaEngine
-	ieng         *intentsEngine
-	market       *rhea.Market
-	block        *nearrpc.BlockHeader
-	identity     rheaIdentity
-	mca          string
-	nonce        uint64
-	asset        *rhea.Asset
-	decimals     uint8
-	registerMCA  bool
+	eng         *rheaEngine
+	ieng        *intentsEngine
+	market      *rhea.Market
+	block       *nearrpc.BlockHeader
+	identity    rheaIdentity
+	mca         string
+	nonce       uint64
+	asset       *rhea.Asset
+	decimals    uint8
+	registerMCA bool
+	// lowered is set on a dry plan whose gross amount was lowered to what
+	// can be withdrawn now.
+	lowered      bool
+	loweredBy    string
 	nearAvail    *big.Int // the MCA's unlocked NEAR, yoctoNEAR
 	fee          *big.Int
 	feeCap       *big.Int
@@ -162,6 +192,60 @@ func catalogPrice(cat *intents.Catalog, tok *intents.Token, symbol string) (floa
 	return tok.Price, nil
 }
 
+// withdrawFeePrices returns the USD prices of one whole market token and of
+// one NEAR from one source: Caribou's fiat rates when both are current,
+// otherwise the fresh 1Click catalog for both. For the wNEAR market the two
+// are the same price.
+func (e *rheaEngine) withdrawFeePrices(m *rhea.Market, cat *intents.Catalog, mtok *intents.Token) (token, near float64, source string, err error) {
+	isNEAR := m.TokenID == e.dep.WrappedNEAR
+	tr, tok := e.tickerRate(m.FiatTicker)
+	nr, nok := e.tickerRate(rheaGasFiatTicker)
+	if isNEAR {
+		nr, nok = tr, tok
+	}
+	if tok && nok {
+		return tr, nr, RheaFeeCapFiatRate, nil
+	}
+	missing := m.Symbol + " and NEAR"
+	if isNEAR {
+		missing = m.Symbol
+	}
+	if token, err = catalogPrice(cat, mtok, m.Symbol); err != nil {
+		return 0, 0, "", fmt.Errorf("no current USD rate for %s, and %v; the relayer fee cannot be priced", missing, err)
+	}
+	near = token
+	if !isNEAR {
+		if near, err = catalogPrice(cat, cat.ByAssetID("nep141:"+e.dep.WrappedNEAR), "wNEAR"); err != nil {
+			return 0, 0, "", fmt.Errorf("no current USD rate for %s, and %v; the relayer fee cannot be priced", missing, err)
+		}
+	}
+	return token, near, RheaFeeCapCatalog, nil
+}
+
+// rheaTokenPerNEAR is the value of one NEAR in base units of a token with
+// decimals, at USD prices per whole NEAR and per whole token, rounded up.
+// For wNEAR it is exactly one NEAR.
+func rheaTokenPerNEAR(isNEAR bool, nearPrice, tokenPrice float64, decimals uint8) (*big.Int, error) {
+	if isNEAR {
+		return pow10Big(int(decimals)), nil
+	}
+	if _, ok := rheaPrice(nearPrice); !ok {
+		return nil, fmt.Errorf("no usable NEAR price (%v)", nearPrice)
+	}
+	if _, ok := rheaPrice(tokenPrice); !ok {
+		return nil, fmt.Errorf("no usable token price (%v)", tokenPrice)
+	}
+	// The prices are taken at their shortest decimal form, so that 2.168
+	// is 2.168 and not the binary float just above it, which would round
+	// the result up by a unit.
+	nr, _ := new(big.Rat).SetString(strconv.FormatFloat(nearPrice, 'g', -1, 64))
+	tr, _ := new(big.Rat).SetString(strconv.FormatFloat(tokenPrice, 'g', -1, 64))
+	// nearPrice × 10^decimals / tokenPrice
+	v := new(big.Rat).Quo(nr, tr)
+	v.Mul(v, new(big.Rat).SetInt(pow10Big(int(decimals))))
+	return ceilDivBig(v.Num(), v.Denom()), nil
+}
+
 // rheaFeeCap converts the 2 USD cap to token base units at price (USD per
 // whole token), rounding down so the cap is never worth more than 2 USD at
 // the price.
@@ -173,11 +257,20 @@ func rheaFeeCap(price float64, decimals uint8) (*big.Int, error) {
 	return rheaUSDToUnits(rheaFeeCapMicroUSD, int(decimals), rate, false), nil
 }
 
+// RheaWithdrawGross marks a withdrawal amount as the most that may leave the
+// lent balance, the relayer fee included, rather than the net amount sent.
+// The net amount is then the gross less the fee, reduced to the largest
+// withdrawable now when the gross exceeds what can leave.
+const RheaWithdrawGross = true
+
 // planWithdraw resolves a withdrawal of amount (token base units; empty for
 // the most available) from a market's plain supplied balance to the
-// destination wallet. The admission gate must be open. The fee is reserved
-// first and capped; the business is built only for a committed quote.
-func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uint32, amount string, dry bool) (*rheaWithdrawPlan, error) {
+// destination wallet. amount is net of the relayer fee unless gross is set
+// (RheaWithdrawGross). maxFee is the fee the preview showed, for an
+// execute; nil for a preview. The admission gate must be open. The fee is
+// reserved first and capped; the business is built only for a committed
+// quote.
+func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uint32, amount string, gross bool, maxFee *big.Int, dry bool) (*rheaWithdrawPlan, error) {
 	eng, err := c.rheaEngine()
 	if err != nil {
 		return nil, err
@@ -220,22 +313,24 @@ func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uin
 	if p.nonce, _, err = eng.reader.Nonce(ctx, p.mca, B); err != nil {
 		return nil, err
 	}
-	adm := rheaAdmission(&rheaAdmissionInput{
-		discovery: disc.Status, mca: p.mca, account: acct, nonce: p.nonce,
-		blockTime: p.block.Timestamp, now: eng.now(), activeOps: active,
-	})
+	admIn, err := eng.admissionInput(disc.Status, p.mca, acct, p.nonce, p.block.Timestamp, active)
+	if err != nil {
+		return nil, err
+	}
+	adm := rheaAdmission(admIn)
 	if !adm.Open {
 		if adm.RecoveryUnresolved {
 			eng.poke()
 		}
-		return nil, fmt.Errorf("withdrawals are not admitted now: %s", strings.Join(adm.Reasons, "; "))
+		eng.log.Infof("Withdrawal not admitted now: %s", strings.Join(adm.Reasons, "; "))
+		return nil, rheaNotAdmitted(adm)
 	}
 
 	if p.asset, _, err = eng.reader.Asset(ctx, tokenID, B); err != nil {
 		return nil, err
 	}
 	if !p.asset.Config.CanWithdraw {
-		return nil, fmt.Errorf("the %s market is not allowing withdrawals", p.market.Symbol)
+		return nil, rheaUnavailable(RheaPoolClosed, "the %s market is not allowing withdrawals", p.market.Symbol)
 	}
 	md, _, err := eng.reader.FTMetadata(ctx, tokenID, B)
 	if err != nil {
@@ -250,6 +345,9 @@ func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uin
 	if pos != nil {
 		p.supplied = pos.SuppliedBalance(tokenID)
 	}
+	// A settled reading at the plan's block is the one the withdrawal's
+	// split rests on (splitAtSigning).
+	eng.takeReadings(ctx, acct, rheaBlock(p.block), p.nonce, tokenID)
 	p.available = p.asset.AvailableLiquidity()
 	sb, _, err := eng.reader.StorageBalanceOf(ctx, tokenID, p.mca, B)
 	if err != nil {
@@ -268,16 +366,9 @@ func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uin
 	if gasFee == nil {
 		return nil, fmt.Errorf("the relayer publishes no fee for %s", p.market.Symbol)
 	}
-	nearValue, _, err := eng.reader.NearValue(ctx, tokenID, B)
-	if err != nil {
-		return nil, err
-	}
 	storage := 1
 	if p.registerMCA {
 		storage = 2
-	}
-	if p.fee, err = rhea.RelayerFee(gasFee, nearValue, storage); err != nil {
-		return nil, err
 	}
 	// The business's storage deposits (0.00125 NEAR each) and its three
 	// one-yocto deposits (simple_withdraw, execute, ft_transfer) are paid
@@ -285,11 +376,17 @@ func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uin
 	// not counted: the signature does not bind it.
 	deposits, _ := new(big.Int).SetString(rhea.AttachDeposit(storage), 10)
 	deposits.Add(deposits, big.NewInt(3))
-	if p.nearAvail, err = eng.readUnlockedNEAR(ctx, p.mca, B); err != nil {
-		return nil, err
-	}
-	if p.nearAvail.Cmp(deposits) < 0 {
-		return nil, rheaFundNEAR(p.mca, p.nearAvail, deposits)
+	// The account's NEAR is checked last in a preview, so that an amount
+	// that can't be moved is never answered with a request for NEAR, and
+	// before the binding quote in an execute.
+	checkNEAR := func() error {
+		if p.nearAvail, err = eng.readUnlockedNEAR(ctx, p.mca, B); err != nil {
+			return err
+		}
+		if p.nearAvail.Cmp(deposits) < 0 {
+			return rheaFundNEAR(p.mca, p.nearAvail, deposits)
+		}
+		return nil
 	}
 
 	cat, err := ieng.freshCatalog(ctx)
@@ -298,16 +395,36 @@ func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uin
 	}
 	mtok := cat.ByAssetID(p.market.OneClickAssetID)
 	if mtok == nil {
-		return nil, fmt.Errorf("the %s market token is not in the swap catalog", p.market.Symbol)
+		return nil, rheaUnavailable(RheaNoRoute, "the %s market token is not in the swap catalog", p.market.Symbol)
 	}
 	if err := verifyMarketAsset(cat, mtok.AssetID, p.market); err != nil {
 		return nil, err
 	}
-	price, source, err := eng.feeCapPrice(p.market.FiatTicker, p.market.Symbol, func() (float64, error) {
-		return catalogPrice(cat, mtok, p.market.Symbol)
-	})
+	// The relayer fee's NEAR part is priced as RHEA's frontend and SDK
+	// price it, from the USD prices of NEAR and the token, both from one
+	// source; the same token price sets the 2 USD cap.
+	price, nearPrice, source, err := eng.withdrawFeePrices(p.market, cat, mtok)
 	if err != nil {
 		return nil, err
+	}
+	perNEAR, err := rheaTokenPerNEAR(p.market.TokenID == eng.dep.WrappedNEAR, nearPrice, price, p.decimals)
+	if err != nil {
+		return nil, err
+	}
+	if p.fee, err = rhea.RelayerFee(gasFee, perNEAR, storage); err != nil {
+		return nil, err
+	}
+	// The NEAR part moves with the prices between the preview and the
+	// execute. A fee up to 5% of that part above the previewed one is
+	// signed at the previewed amount, so a small move doesn't refuse the
+	// withdrawal and the fee signed is never more than the one shown.
+	if maxFee != nil && p.fee.Cmp(maxFee) > 0 {
+		nearPart := new(big.Int).Sub(p.fee, gasFee)
+		slack := ceilDivBig(nearPart, big.NewInt(20))
+		if new(big.Int).Sub(p.fee, maxFee).Cmp(slack) > 0 {
+			return nil, newError(rheaPreviewAgainErr, "the relayer fee rose to %s since the preview; preview again", p.fee)
+		}
+		p.fee = new(big.Int).Set(maxFee)
 	}
 	if p.feeCap, err = rheaFeeCap(price, p.decimals); err != nil {
 		return nil, err
@@ -316,7 +433,7 @@ func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uin
 	feeFloat, _ := new(big.Rat).SetFrac(p.fee, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(p.decimals)), nil)).Float64()
 	p.feeUSD = feeFloat * price
 	if p.fee.Cmp(p.feeCap) > 0 {
-		return nil, fmt.Errorf("the relayer fee of %s exceeds the 2 USD cap (%s)", p.fee, p.feeCap)
+		return nil, rheaUnavailable(RheaFeeAboveCap, "the relayer fee of %s exceeds the 2 USD cap (%s)", p.fee, p.feeCap)
 	}
 
 	// Fee first: the fee comes out of the plain supplied balance before the
@@ -324,37 +441,72 @@ func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uin
 	// and the market's liquidity. Collateral is never touched.
 	x := p.asset.Config.ExtraDecimals
 	feeInternal := rhea.ToInternal(p.fee, x)
-	limit := p.supplied
+	limit, limitedBy := p.supplied, RheaLeastAboveBalance
 	if p.available.Cmp(limit) < 0 {
-		limit = p.available
-	}
-	p.netMax = new(big.Int).Sub(limit, feeInternal)
-	if p.netMax.Sign() <= 0 {
-		return nil, fmt.Errorf("nothing is withdrawable from %s after the relayer fee of %s", p.market.Symbol, p.fee)
+		limit, limitedBy = p.available, RheaLeastAbovePool
 	}
 	// One token unit of slack: a Burrow withdrawal of the whole supplied
 	// balance can deliver one unit less than requested (share rounding,
 	// observed on mainnet), and the exact transfer that follows would then
 	// draw on the MCA's plain balance or fail. The RHEA frontend leaves the
 	// same unit.
-	p.netMax = rhea.FromInternal(p.netMax, x)
-	p.netMax.Sub(p.netMax, big.NewInt(1))
-	if p.netMax.Sign() <= 0 {
-		return nil, fmt.Errorf("nothing is withdrawable from %s after the relayer fee of %s", p.market.Symbol, p.fee)
+	p.netMax = new(big.Int)
+	if room := new(big.Int).Sub(limit, feeInternal); room.Sign() > 0 {
+		p.netMax = rhea.FromInternal(room, x)
+		p.netMax.Sub(p.netMax, big.NewInt(1))
+		if p.netMax.Sign() < 0 {
+			p.netMax.SetInt64(0)
+		}
 	}
-	if amount == "" {
-		p.net = new(big.Int).Set(p.netMax)
-	} else if p.net, err = parseTokenAmount(amount); err != nil {
+	// Amounts are compared gross, as they leave the lent balance. Nothing
+	// can leave when the fee takes all of it.
+	maxGross := new(big.Int)
+	if p.netMax.Sign() > 0 {
+		maxGross.Add(p.netMax, p.fee)
+	}
+	least, leastBy := rheaLeastAmount(p.fee, true, nil)
+	if err := rheaCheckLeast(nil, least, leastBy, maxGross, limitedBy); err != nil {
+		eng.log.Infof("Withdrawal from %s refused: %v (relayer fee %s)", p.market.Symbol, err, p.fee)
 		return nil, err
 	}
-	if p.net.Sign() <= 0 {
-		return nil, errors.New("nothing to withdraw")
+	switch {
+	case amount == "":
+		p.net = new(big.Int).Set(p.netMax)
+	case gross:
+		g, err := parseTokenAmount(amount)
+		if err != nil {
+			return nil, err
+		}
+		if err := rheaCheckLeast(g, least, leastBy, maxGross, limitedBy); err != nil {
+			return nil, err
+		}
+		p.net = g.Sub(g, p.fee)
+		if p.net.Cmp(p.netMax) > 0 {
+			// A preview lowers the amount and says so (Lowered); an
+			// execute never sends less than the amount shown.
+			if !dry {
+				return nil, newError(rheaPreviewAgainErr, "at most %s can be withdrawn now; preview again", p.netMax)
+			}
+			p.net.Set(p.netMax)
+			p.lowered = true
+			p.loweredBy = RheaLoweredByBalance
+			if limitedBy == RheaLeastAbovePool {
+				p.loweredBy = RheaLoweredByPool
+			}
+		}
+	default:
+		if p.net, err = parseTokenAmount(amount); err != nil {
+			return nil, err
+		}
+		if err := rheaCheckLeast(new(big.Int).Add(p.net, p.fee), least, leastBy, maxGross, limitedBy); err != nil {
+			return nil, err
+		}
 	}
 	if p.net.Cmp(p.netMax) > 0 {
+		if !dry {
+			return nil, newError(rheaPreviewAgainErr, "at most %s can be withdrawn now; preview again", p.netMax)
+		}
 		return nil, fmt.Errorf("at most %s can be withdrawn now", p.netMax)
-	}
-	if new(big.Int).Mul(p.fee, big.NewInt(50)).Cmp(p.net) > 0 {
-		return nil, fmt.Errorf("the relayer fee of %s exceeds 2%% of %s; withdraw more", p.fee, p.net)
 	}
 
 	var found bool
@@ -362,7 +514,7 @@ func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uin
 		return nil, newError(missingWalletErr, "no wallet found for %s", unbip(destAssetID))
 	}
 	if p.dest = resolveIntentsAsset(cat, destAssetID); p.dest == nil {
-		return nil, fmt.Errorf("%s is not supported for cross-chain swaps", unbip(destAssetID))
+		return nil, rheaUnavailable(RheaNoRoute, "%s is not supported for cross-chain swaps", unbip(destAssetID))
 	}
 	recipient, err := intentsWalletAddress(p.wallet, false)
 	if err != nil {
@@ -385,7 +537,18 @@ func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uin
 		Deadline:          time.Now().Add(intentsDeadline(rheaNEARChainID)).UTC().Format("2006-01-02T15:04:05.000Z"),
 		NoAppFee:          true,
 	}
+	if !dry {
+		if err := checkNEAR(); err != nil {
+			return nil, err
+		}
+	}
 	if p.resp, err = ieng.client.Quote(ctx, p.req); err != nil {
+		if min := rheaSwapMinimum(err); min != nil {
+			least, by := rheaLeastAmount(p.fee, true, min)
+			if err := rheaCheckLeast(new(big.Int).Add(p.net, p.fee), least, by, maxGross, limitedBy); err != nil {
+				return nil, err
+			}
+		}
 		return nil, err
 	}
 	if err := verifyMarketAsset(cat, p.resp.Request.OriginAsset, p.market); err != nil {
@@ -406,7 +569,13 @@ func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uin
 	if p.minAtomsOut, err = fromIntentsAmount(q.MinAmountOut, units, p.dest.Decimals); err != nil {
 		return nil, err
 	}
+	if err := rheaCheckPayout(p.atomsOut, p.minAtomsOut); err != nil {
+		return nil, err
+	}
 	if dry {
+		if err := checkNEAR(); err != nil {
+			return nil, err
+		}
 		return p, nil
 	}
 	if q.DepositAddress == "" {
@@ -437,28 +606,71 @@ func (c *Core) planWithdraw(ctx context.Context, tokenID string, destAssetID uin
 // RheaWithdrawPreview previews a withdrawal of amount (token base units, or
 // empty for the most available) from a market to a wallet.
 func (c *Core) RheaWithdrawPreview(ctx context.Context, tokenID string, destAssetID uint32, amount string) (*RheaWithdrawPreview, error) {
-	p, err := c.planWithdraw(ctx, tokenID, destAssetID, amount, true)
+	return c.rheaWithdrawPreview(ctx, tokenID, destAssetID, amount, false)
+}
+
+// RheaWithdrawGrossPreview previews a withdrawal in which amount is the
+// most that may leave the lent balance, the relayer fee included (see
+// RheaWithdrawGross).
+func (c *Core) RheaWithdrawGrossPreview(ctx context.Context, tokenID string, destAssetID uint32, amount string) (*RheaWithdrawPreview, error) {
+	return c.rheaWithdrawPreview(ctx, tokenID, destAssetID, amount, RheaWithdrawGross)
+}
+
+func (c *Core) rheaWithdrawPreview(ctx context.Context, tokenID string, destAssetID uint32, amount string, gross bool) (*RheaWithdrawPreview, error) {
+	p, err := c.planWithdraw(ctx, tokenID, destAssetID, amount, gross, nil, true)
 	if err != nil {
 		return nil, err
 	}
 	x := p.asset.Config.ExtraDecimals
+	supplied := rhea.FromInternal(p.supplied, x)
+	out := new(big.Int).Add(p.net, p.fee)
+	remaining := new(big.Int).Sub(supplied, out)
+	if remaining.Sign() < 0 {
+		remaining.SetInt64(0)
+	}
+	if p.atomsOut > maxSafeJSInt {
+		return nil, errors.New("amount too large")
+	}
+	id, recent, err := c.approve(p.eng, db.RheaOpWithdraw, db.RheaToWallet, func(ap *rheaApproval) {
+		ap.withdraw = &rheaWithdrawArgs{
+			tokenID:     tokenID,
+			destAssetID: destAssetID,
+			amount:      out.String(),
+			gross:       true,
+			minAtomsOut: p.minAtomsOut,
+			maxFee:      p.fee.String(),
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
 	return &RheaWithdrawPreview{
+		Lowered:            p.lowered,
+		LoweredBy:          p.loweredBy,
+		PreviewID:          id,
+		RheaRecentOps:      *recent,
 		TokenID:            tokenID,
 		Symbol:             p.market.Symbol,
 		Decimals:           p.decimals,
 		DestAssetID:        destAssetID,
 		Amount:             p.net.String(),
 		MaxAmount:          p.netMax.String(),
+		Gross:              out.String(),
+		MaxGross:           new(big.Int).Add(p.netMax, p.fee).String(),
+		IncludesFee:        gross,
+		Remaining:          remaining.String(),
 		Fee:                p.fee.String(),
 		FeeUSD:             p.feeUSD,
 		FeeCap:             p.feeCap.String(),
 		FeeCapSource:       p.feeCapSource,
-		Supplied:           rhea.FromInternal(p.supplied, x).String(),
+		Supplied:           supplied.String(),
 		AvailableLiquidity: rhea.FromInternal(p.available, x).String(),
 		RegisterMCA:        p.registerMCA,
 		AtomsOut:           p.atomsOut,
 		MinAtomsOut:        p.minAtomsOut,
+		AmountInUSD:        p.resp.Quote.AmountInUsd,
 		AmountOutUSD:       p.resp.Quote.AmountOutUsd,
+		CaribouFee:         caribouAppFee(p.resp.Request.AppFees, p.net, p.resp.Quote.AmountInUsd),
 		TimeEstimate:       p.resp.Quote.TimeEstimate,
 		Block:              rheaBlock(p.block),
 	}, nil
@@ -508,21 +720,40 @@ func (e *rheaEngine) checkPendingBusiness(mca string, nonce uint64) error {
 			continue
 		}
 		if op.Dismissal == nil && db.RheaPendingBusinessStates[op.State] {
-			return fmt.Errorf("operation %s may still be admitted (%s)", op.ID, op.State)
+			return newError(rheaBusyErr, "operation %s may still be admitted (%s)", op.ID, op.State)
 		}
 		if op.State != db.RheaStateNotExecuted && op.Relayer.Nonce >= nonce {
-			return fmt.Errorf("operation %s already used nonce %d; preview again", op.ID, op.Relayer.Nonce)
+			return newError(rheaPreviewAgainErr, "operation %s already used nonce %d; preview again", op.ID, op.Relayer.Nonce)
 		}
 	}
 	return nil
 }
 
-// RheaWithdrawExecute signs and submits a withdrawal. It is bound to the
-// preview the caller displayed: the committed quote must guarantee at least
-// minAtomsOut, and the relayer fee may not exceed maxFee. Signing uses the
-// lending identity, so the app password is always required. The signed
-// request is persisted before it is submitted.
-func (c *Core) RheaWithdrawExecute(pw []byte, tokenID string, destAssetID uint32, amount string, minAtomsOut uint64, maxFee string) (*RheaOp, error) {
+// RheaWithdrawExecute executes the withdrawal the preview previewID
+// approved (see rhea-approval.go for the answers it gives). Signing uses
+// the lending identity, so the app password is always required.
+func (c *Core) RheaWithdrawExecute(previewID string, password RheaPassword) (*RheaOp, error) {
+	return c.rheaExecute(previewID, db.RheaOpWithdraw, password, func(_ *rheaEngine, ap *rheaApproval, pw []byte) (*RheaOp, error) {
+		return c.rheaWithdrawExecute(pw, ap, ap.withdraw)
+	})
+}
+
+// rheaWithdrawExecute signs and submits a withdrawal, bound to the approved
+// preview: the amount (gross, from a preview) must leave the lent balance
+// exactly, the committed quote must guarantee at least minAtomsOut, and
+// the relayer fee may not exceed maxFee. The signed request is persisted
+// before it is submitted.
+//
+// An error means no operation was stored and nothing was given to the
+// relay; a request signed and then refused before it is stored is dropped
+// unsent. A refusal for bounds the fresh quote or fee moved past carries
+// the code rheaPreviewAgainErr, and one for an amount that doesn't cover
+// the relayer fee rheaAmountTooSmallErr.
+func (c *Core) rheaWithdrawExecute(pw []byte, ap *rheaApproval, a *rheaWithdrawArgs) (*RheaOp, error) {
+	tokenID, destAssetID, amount, gross, minAtomsOut, maxFee := a.tokenID, a.destAssetID, a.amount, a.gross, a.minAtomsOut, a.maxFee
+	if amount == "" {
+		return nil, errors.New("no amount to withdraw")
+	}
 	if minAtomsOut == 0 {
 		return nil, errors.New("no previewed minimum output supplied")
 	}
@@ -540,19 +771,22 @@ func (c *Core) RheaWithdrawExecute(pw []byte, tokenID string, destAssetID uint32
 	defer crypter.Close()
 
 	ctx := c.ctx
-	p, err := c.planWithdraw(ctx, tokenID, destAssetID, amount, false)
+	p, err := c.planWithdraw(ctx, tokenID, destAssetID, amount, gross, feeBound, false)
 	if err != nil {
 		return nil, err
 	}
-	if p.fee.Cmp(feeBound) > 0 {
-		return nil, fmt.Errorf("the relayer fee rose to %s since the preview; preview again", p.fee)
-	}
 	if p.minAtomsOut < minAtomsOut {
 		units := &p.wallet.Info().UnitInfo
-		return nil, fmt.Errorf("the rate moved: the committed quote guarantees only %s, below the previewed minimum of %s; preview again",
+		return nil, newError(rheaPreviewAgainErr, "the rate moved: the committed quote guarantees only %s, below the previewed minimum of %s; preview again",
 			units.FormatAtoms(p.minAtomsOut), units.FormatAtoms(minAtomsOut))
 	}
 	eng := p.eng
+	// The split is taken before anything is signed: a stored record that
+	// can't be read fails the withdrawal, which can be tried again.
+	split, err := eng.splitAtSigning(p.identity, p.mca, tokenID)
+	if err != nil {
+		return nil, err
+	}
 	opID := hex.EncodeToString(encode.RandomBytes(16))
 	eng.log.Infof("Fee cap for %s %s in the %s market: relayer fee %s, cap %s, priced by %s at %v USD per %s",
 		db.RheaOpWithdraw, opID, p.market.Symbol, p.fee, p.feeCap, p.feeCapSource, p.feeCapPrice, p.market.Symbol)
@@ -579,6 +813,7 @@ func (c *Core) RheaWithdrawExecute(pw []byte, tokenID string, destAssetID uint32
 	}
 	op := &RheaOp{
 		ID:                opID,
+		PreviewID:         ap.id,
 		Kind:              db.RheaOpWithdraw,
 		State:             db.RheaStateSigned,
 		AccountManager:    eng.dep.AccountManager,
@@ -590,6 +825,9 @@ func (c *Core) RheaWithdrawExecute(pw []byte, tokenID string, destAssetID uint32
 		Amount:            p.net.String(),
 		Fee:               p.fee.String(),
 		GrossInternal:     rhea.ToInternal(new(big.Int).Add(p.net, p.fee), p.asset.Config.ExtraDecimals).String(),
+		ExtraDecimals:     &p.asset.Config.ExtraDecimals,
+		ServiceDecimals:   decimalsOf(p.dest.Decimals),
+		TokenDecimals:     &p.decimals,
 		Leg: &db.RheaLeg{
 			DepositAddress: q.DepositAddress,
 			OriginAsset:    p.req.OriginAsset,
@@ -610,11 +848,20 @@ func (c *Core) RheaWithdrawExecute(pw []byte, tokenID string, destAssetID uint32
 		},
 		USDOut:    parseUSD(q.AmountOutUsd),
 		CreatedAt: time.Now(),
+		// The split rests on the last settled reading before signing,
+		// normally the one this withdrawal's plan took.
+		Split: split,
 	}
 	// One business per MCA in flight: recheck under opMtx, which every
 	// operation write holds, so two concurrent withdrawals cannot both be
-	// persisted and submitted.
+	// persisted and submitted. The approval is claimed first: a previewID
+	// stored meanwhile is answered with that operation, before the pending
+	// business it made would refuse this one.
 	eng.opMtx.Lock()
+	if err := eng.claimApproval(ap); err != nil {
+		eng.opMtx.Unlock()
+		return nil, err
+	}
 	if err := eng.checkPendingBusiness(p.mca, p.nonce); err != nil {
 		eng.opMtx.Unlock()
 		return nil, err
@@ -623,7 +870,7 @@ func (c *Core) RheaWithdrawExecute(pw []byte, tokenID string, destAssetID uint32
 	// to the poller, which would otherwise resubmit it during the first
 	// submission.
 	eng.claimSubmit(op.ID, true)
-	if err := eng.db.StoreRheaOp(op); err != nil {
+	if err := eng.storeNewOp(op); err != nil {
 		eng.opMtx.Unlock()
 		eng.abandonSubmit(op.ID)
 		return nil, fmt.Errorf("error persisting lending operation: %w", err)
@@ -665,10 +912,13 @@ func (e *rheaEngine) submit(ctx context.Context, op *RheaOp, req *rhea.SignedReq
 	if uerr != nil {
 		e.log.Errorf("Error recording the submission of %s: %v", op.ID, uerr)
 	}
+	// The relay's status code and message are in err: an HTTP status and
+	// body from the relay client, or a rhea.RelayerError with the relay's
+	// own code. The same text is kept on the operation (RelayerError).
 	if err != nil {
-		e.log.Warnf("Submission of withdrawal %s has an unknown outcome: %v", op.ID, err)
+		e.log.Warnf("Submission of %s %s to the relay has an unknown outcome: %v", op.Kind, op.ID, err)
 	} else {
-		e.log.Infof("Withdrawal %s submitted: batch %s", op.ID, batch)
+		e.log.Infof("%s %s submitted to the relay: batch %s", op.Kind, op.ID, batch)
 	}
 	if updated != nil {
 		return updated
@@ -953,7 +1203,7 @@ func (e *rheaEngine) resolveSubmission(ctx context.Context, op *RheaOp) error {
 				batchDone = true
 				if r.Result != nil && r.Result.TxHash == "" && (r.Result.TxErrMsg != "" || r.Result.OtherErrMsg != "") {
 					msg := strings.TrimSpace(r.Result.TxErrMsg + " " + r.Result.OtherErrMsg)
-					_, _ = e.updateOp(op.ID, func(o *RheaOp) bool {
+					updated, _ := e.updateOp(op.ID, func(o *RheaOp) bool {
 						if o.State != db.RheaStateSubmitted {
 							return false
 						}
@@ -961,6 +1211,10 @@ func (e *rheaEngine) resolveSubmission(ctx context.Context, op *RheaOp) error {
 						o.Relayer.RelayerError = rhea.ErrorText(msg)
 						return true
 					})
+					if updated != nil {
+						e.log.Warnf("Relay batch %s reports %s %s not broadcast: tx error %q, other error %q",
+							op.Relayer.BatchID, op.Kind, op.ID, rhea.ErrorText(r.Result.TxErrMsg), rhea.ErrorText(r.Result.OtherErrMsg))
+					}
 				}
 			}
 		}
@@ -1295,6 +1549,12 @@ func (e *rheaEngine) attributeExec(ctx context.Context, op *RheaOp, x *rheaOurEx
 	if err != nil {
 		return fmt.Errorf("exec %s: %w", x.txHash, err)
 	}
+	// The exec is the withdrawal's only phase in the pool: its releases,
+	// the relayer fee's included, are its pool flows.
+	flows, err := e.poolFlows(ctx, x.tree, sub, op.TokenID, op.MCA)
+	if err != nil {
+		return fmt.Errorf("exec %s: %w", x.txHash, err)
+	}
 	evs, err := x.tree.BurrowEvents(e.dep.Burrow)
 	if err != nil {
 		return err
@@ -1361,10 +1621,11 @@ func (e *rheaEngine) attributeExec(ctx context.Context, op *RheaOp, x *rheaOurEx
 		if !resolvingSubmission(o) {
 			return false
 		}
-		if _, err := e.storeLedger(o, ledger); err != nil {
+		if err := e.storePhase(o, ledger, flows, true); err != nil {
 			ledgerErr = err
 			return false
 		}
+		e.recordSplit(o)
 		if drawn != nil {
 			// A summary: the ledger applies the exec's transfers.
 			o.DrawnFromAccount = drawn.String()
@@ -1485,7 +1746,9 @@ func (e *rheaEngine) pollWithdrawLeg(ctx context.Context, op *RheaOp) error {
 				return false
 			}
 			hashes := status.SwapDetails.NearTxHashes
-			if l.State == status.Status && !l.Inferred && sameStrings(hashes, o.Leg.NearTxHashes) {
+			destTxs := txHashes(status.SwapDetails.DestinationChainTxs)
+			if l.State == status.Status && !l.Inferred && sameStrings(hashes, o.Leg.NearTxHashes) &&
+				sameStrings(destTxs, o.Leg.DestTxIDs) {
 				return false
 			}
 			l.adopt(status.Status)
@@ -1494,6 +1757,10 @@ func (e *rheaEngine) pollWithdrawLeg(ctx context.Context, op *RheaOp) error {
 			}
 			setWithdrawLeg(o, l)
 			o.Leg.NearTxHashes = hashes
+			if status.Status == intents.StatusSuccess {
+				o.Leg.DestTxIDs = destTxs
+				o.Leg.Delivered = status.SwapDetails.AmountOut
+			}
 			return true
 		})
 		if err != nil {
@@ -1505,6 +1772,7 @@ func (e *rheaEngine) pollWithdrawLeg(ctx context.Context, op *RheaOp) error {
 			case db.RheaStateWithdrawn, db.RheaStateWithdrawnFromAccount:
 				if e.c != nil {
 					e.c.updateAssetBalance(updated.WalletAssetID)
+					e.recordLegPayout(updated)
 				}
 				return nil
 			case intents.StatusRefunded:
@@ -1746,8 +2014,12 @@ func (e *rheaEngine) notifyWithdraw(op *RheaOp) {
 		subject, severity = kind+" not executed", db.WarningLevel
 	case db.RheaStateExecFailed, db.RheaStateNonceConsumedUnattributed, intents.StatusFailed:
 		subject, severity = kind+" needs attention", db.ErrorLevel
-	case db.RheaStateStranded, intents.StatusRefunded:
+	case db.RheaStateStranded:
 		subject, severity = kind+" refunded to the account", db.WarningLevel
+	case intents.StatusRefunded:
+		// The swap service's report of a refund is not proof that it
+		// reached the account: only an attributed refund (STRANDED) is.
+		subject, severity = kind+" refund reported, being checked", db.WarningLevel
 	}
 	e.notify(newRheaOpNote(op, subject, fmt.Sprintf("%s %s: %s", kind, op.ID,
 		strings.ToLower(strings.ReplaceAll(op.State, "_", " "))), severity))

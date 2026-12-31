@@ -117,7 +117,7 @@ func TestRheaUnattributedNonceOverride(t *testing.T) {
 	// waits.
 	r = newWithdrawRig(t)
 	r.chain.allErr = errors.New("quorum unavailable")
-	wop, err := r.rig.core.RheaWithdrawExecute(tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
+	wop, err := testWithdrawExecute(r.rig.core, tPW, usdcTokenForTest, 0, "1000000", 4950000, "4750")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,6 +463,89 @@ func TestRheaNeedsAttention(t *testing.T) {
 	} {
 		if got := needsAttention(tc.op); got != tc.want {
 			t.Errorf("%s: %t", tc.name, got)
+		}
+	}
+}
+
+// TestRheaCanDismiss marks the operations a dismissal can be tried on: the
+// unresolved states once their evidence is final, a creation supply only
+// with a proof or an account to check the binding of, and nothing that is
+// dismissed, ended or NONCE_CONSUMED_UNATTRIBUTED.
+func TestRheaCanDismiss(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   *RheaOp
+		want bool
+	}{
+		{"unresolved supply, evidence open", &RheaOp{Kind: db.RheaOpSupply, State: db.RheaStateDeliveryUnresolved}, false},
+		{"unresolved supply, evidence final", &RheaOp{Kind: db.RheaOpSupply, State: db.RheaStateDeliveryUnresolved,
+			EvidenceFinal: true}, true},
+		{"unresolved first supply, no account named", &RheaOp{Kind: db.RheaOpSupply, State: db.RheaStateDeliveryUnresolved,
+			EvidenceFinal: true, Creation: true}, false},
+		{"unresolved first supply, account named", &RheaOp{Kind: db.RheaOpSupply, State: db.RheaStateDeliveryUnresolved,
+			EvidenceFinal: true, Creation: true, MCA: "rhea000001.multica.near"}, true},
+		{"unresolved first supply, no-account proof", &RheaOp{Kind: db.RheaOpSupply, State: db.RheaStateDeliveryUnresolved,
+			EvidenceFinal: true, Creation: true, NoAccountProof: &db.RheaNoAccountProof{}}, true},
+		{"executed sweep, evidence open", &RheaOp{Kind: db.RheaOpSweep, State: db.RheaStateExecuted}, false},
+		{"executed sweep, evidence final", &RheaOp{Kind: db.RheaOpSweep, State: db.RheaStateExecuted, EvidenceFinal: true}, true},
+		{"refund being attributed", &RheaOp{Kind: db.RheaOpWithdraw, State: intents.StatusRefunded}, false},
+		{"refund on final evidence", &RheaOp{Kind: db.RheaOpWithdraw, State: intents.StatusRefunded, EvidenceFinal: true}, true},
+		{"paying sweep refund on final evidence", &RheaOp{Kind: db.RheaOpSweep, State: intents.StatusRefunded, EvidenceFinal: true}, true},
+		{"refunded supply", &RheaOp{Kind: db.RheaOpSupply, State: intents.StatusRefunded, EvidenceFinal: true}, false},
+		{"unattributed nonce", &RheaOp{Kind: db.RheaOpWithdraw, State: db.RheaStateNonceConsumedUnattributed,
+			EvidenceFinal: true}, false},
+		{"supplied", &RheaOp{Kind: db.RheaOpSupply, State: db.RheaStateSupplied, EvidenceFinal: true}, false},
+		{"dismissed", &RheaOp{Kind: db.RheaOpSupply, State: db.RheaStateDeliveryUnresolved, EvidenceFinal: true,
+			Dismissal: &db.RheaDismissal{}}, false},
+	} {
+		stampAttention([]*RheaOp{tc.op})
+		if tc.op.CanDismiss != tc.want {
+			t.Errorf("%s: %t", tc.name, tc.op.CanDismiss)
+		}
+	}
+}
+
+// TestRheaReturnedTo checks the display field that reports a supply's
+// recorded return to the account manager or the verifier: only on final
+// evidence, never for the supply's own MCA, and kept once dismissed.
+func TestRheaReturnedTo(t *testing.T) {
+	const am, mca = "multica.near", "rhea000001.multica.near"
+	refund := func(account string) []db.RheaRefund { return []db.RheaRefund{{Account: account, Amount: "99095812"}} }
+	supply := func(final bool, refunds []db.RheaRefund) *RheaOp {
+		return &RheaOp{Kind: db.RheaOpSupply, State: db.RheaStateDeliveryUnresolved, AccountManager: am, MCA: mca,
+			EvidenceFinal: final, Refunds: refunds}
+	}
+	dismissed := supply(true, refund(am))
+	dismissed.Dismissal = &db.RheaDismissal{}
+	refunded := supply(true, refund(rheaVerifier))
+	refunded.State = intents.StatusRefunded
+	withdraw := supply(true, refund(am))
+	withdraw.Kind = db.RheaOpWithdraw
+	for _, tc := range []struct {
+		name  string
+		op    *RheaOp
+		party string
+	}{
+		{"final, account manager", supply(true, refund(am)), db.RheaPartyAccountManager},
+		{"final, verifier", supply(true, refund(rheaVerifier)), db.RheaPartyVerifier},
+		{"not final, account manager entry", supply(false, refund(am)), ""},
+		{"not final, verifier entry", supply(false, refund(rheaVerifier)), ""},
+		{"final, own MCA", supply(true, refund(mca)), ""},
+		{"final, another account", supply(true, refund("someone.near")), ""},
+		{"final, no refunds", supply(true, nil), ""},
+		{"dismissed on final evidence", dismissed, db.RheaPartyAccountManager},
+		{"refunded by 1Click after the verifier return", refunded, ""},
+		{"not a supply", withdraw, ""},
+	} {
+		stampAttention([]*RheaOp{tc.op})
+		got := tc.op.ReturnedTo
+		switch {
+		case tc.party == "" && got != nil:
+			t.Errorf("%s: unexpected %+v", tc.name, got)
+		case tc.party != "" && got == nil:
+			t.Errorf("%s: none", tc.name)
+		case tc.party != "" && (got.Party != tc.party || got.Amount != "99095812" || got.Account != tc.op.Refunds[0].Account):
+			t.Errorf("%s: %+v", tc.name, got)
 		}
 	}
 }

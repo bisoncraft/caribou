@@ -50,6 +50,9 @@ type Deployment struct {
 	Relayer string
 	// RelayerAPI is the base URL of the relayer HTTP API.
 	RelayerAPI string
+	// HistoryAPI is the base URL of RHEA's data service, a display-only
+	// source of daily pool history (PoolHistoryClient).
+	HistoryAPI string
 	// MCASuffix is the account suffix of every MCA the AccountManager
 	// creates.
 	MCASuffix string
@@ -67,6 +70,7 @@ var Mainnet = &Deployment{
 	Burrow:         "contract.main.burrow.near",
 	Relayer:        "mca-relayer.rhealab.near",
 	RelayerAPI:     "https://api.rhea.finance",
+	HistoryAPI:     "https://apidata.rhea.finance/burrow",
 	MCASuffix:      ".multica.near",
 	WrappedNEAR:    "wrap.near",
 	Markets: []*Market{
@@ -101,13 +105,14 @@ var Mainnet = &Deployment{
 
 // Simnet is the deployment the simnet mock (util/testing/one-click)
 // simulates. Its contracts and tokens exist only inside the mock, so their
-// names cannot collide with the NEAR sandbox or with mainnet. RelayerAPI is
-// the mock's default address.
+// names cannot collide with the NEAR sandbox or with mainnet. RelayerAPI and
+// HistoryAPI are the mock's default address.
 var Simnet = &Deployment{
 	AccountManager: "multica.test.near",
 	Burrow:         "burrow.test.near",
 	Relayer:        "relayer.test.near",
 	RelayerAPI:     "http://127.0.0.1:17781/rhea/relayer",
+	HistoryAPI:     "http://127.0.0.1:17781/rhea/data",
 	MCASuffix:      ".multica.test.near",
 	WrappedNEAR:    "wrap.near",
 	Markets: []*Market{
