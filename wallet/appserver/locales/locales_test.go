@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -54,35 +55,49 @@ func TestUnknownLanguage(t *testing.T) {
 	}
 }
 
-// TestFiles decodes every embedded file strictly and checks it is in
-// canonical form. With -update it instead rewrites each file on disk in
-// canonical form; see canonicalize.
+// TestFiles decodes every embedded dictionary file, and every source file on
+// disk, strictly and checks it is in canonical form. With -update it instead
+// rewrites each of those files on disk in canonical form; see canonicalize.
 func TestFiles(t *testing.T) {
 	for _, lang := range wantLanguages {
-		if *update {
-			changed, err := canonicalize(fileName(lang))
+		names := []string{fileName(lang)}
+		if _, err := os.Stat(sourceFileName(lang)); err == nil {
+			names = append(names, sourceFileName(lang))
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, name := range names {
+			if *update {
+				changed, err := canonicalize(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if changed {
+					t.Logf("rewrote %s in canonical form", name)
+				}
+				continue
+			}
+			var b []byte
+			var err error
+			if name == fileName(lang) {
+				b, err = files.ReadFile(name)
+			} else {
+				b, err = os.ReadFile(name)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if changed {
-				t.Logf("rewrote %s in canonical form", fileName(lang))
+			m, err := decode(b)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
 			}
-			continue
-		}
-		b, err := files.ReadFile(fileName(lang))
-		if err != nil {
-			t.Fatal(err)
-		}
-		m, err := decode(b)
-		if err != nil {
-			t.Fatalf("%s: %v", fileName(lang), err)
-		}
-		canon, err := encode(m)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(b, canon) {
-			t.Errorf("%s is not in canonical form; run go test ./wallet/appserver/locales -update", fileName(lang))
+			canon, err := encode(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(b, canon) {
+				t.Errorf("%s is not in canonical form; run go test ./wallet/appserver/locales -update", name)
+			}
 		}
 	}
 }
@@ -222,12 +237,16 @@ var renamed = map[string]string{
 	"Copied!": "Copied",
 }
 
-// baselinePairs are the other languages' entries as converted from the Go
-// maps the dictionary files replaced. Apart from the renames above, every pair must stay exactly as it
-// is and no other pair may appear: a subset check alone would pass if a key
-// were deleted from both English and a translation. Adding or changing a
-// translation therefore fails this test until the literal and the pair count
-// in TestOtherLanguages are updated with it, as part of that change.
+// baselinePairs are the entries of the languages that still hold only what
+// was converted from the Go maps the dictionary files replaced. Apart from
+// the renames above, every pair must stay exactly as it is and no other pair
+// may appear: a subset check alone would pass if a key were deleted from both
+// English and a translation. Adding or changing a translation in one of these
+// languages therefore fails TestOtherLanguages until the literal and the pair
+// count there are updated with it, as part of that change. A language not
+// listed here may lack any entry: the key then shows English, and the
+// translations report lists it until it is translated, which the release
+// checklist requires before a release.
 var baselinePairs = map[string]map[string]string{
 	"ar": {
 		"Cancel":   "إلغاء",
@@ -276,15 +295,6 @@ var baselinePairs = map[string]map[string]string{
 		"Yes":      "Tak",
 		"price":    "cena",
 		"to":       "do",
-	},
-	"pt-BR": {
-		"Password": "Senha",
-		"Security": "Segurança",
-		"Submit":   "Enviar",
-		"Swap":     "Troca",
-		"Unlock":   "Destrancar",
-		"price":    "preço",
-		"to":       "para",
 	},
 	"zh-CN": {
 		"Cancel":   "取消",
@@ -368,32 +378,38 @@ func TestEnglishEntryKinds(t *testing.T) {
 	}
 }
 
-// translatedShortKeys holds, for each short key that some language
-// translates, the English text the translations were made from. A sentence
-// key needs no entry: editing its text changes the key, so its translations
-// stop applying on their own. A short key keeps its name when its text
-// changes without a change of meaning, and its translations then stay in
-// place. TestOtherLanguages fails when the English text no longer matches
-// this literal, so an edit is either given a new key name or recorded here
-// once the translations have been checked against the new text.
-var translatedShortKeys = map[string]string{}
+// sourceFileName is the file that records, for each short key lang
+// translates, the English text the translation was made from. A sentence key
+// needs no record: editing its text changes the key, so its translations stop
+// applying on their own. A short key keeps its name when its text changes
+// without a change of meaning, and its translation then stays in place, so
+// the record is what shows the translation was made from older text. Only
+// the tests read these files; they are not embedded.
+func sourceFileName(lang string) string {
+	return lang + ".source.json"
+}
+
+// readSources decodes lang's source file from disk. A language without one
+// has recorded nothing.
+func readSources(lang string) (map[string]string, error) {
+	b, err := os.ReadFile(sourceFileName(lang))
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[string]string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	m, err := decode(b)
+	if err != nil {
+		return nil, fmt.Errorf("decoding %s: %w", sourceFileName(lang), err)
+	}
+	return m, nil
+}
 
 func TestOtherLanguages(t *testing.T) {
 	english, err := Entries(English)
 	if err != nil {
 		t.Fatal(err)
-	}
-	others := make(map[string]map[string]string)
-	for _, lang := range wantLanguages {
-		if lang == English {
-			continue
-		}
-		if others[lang], err = Entries(lang); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, e := range shortKeyTextErrors(english, others, translatedShortKeys) {
-		t.Error(e)
 	}
 	var n int
 	for _, lang := range wantLanguages {
@@ -404,16 +420,25 @@ func TestOtherLanguages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := make(map[string]string, len(baselinePairs[lang]))
-		for k, v := range baselinePairs[lang] {
-			if nk, ok := renamed[k]; ok {
-				k = nk
-			}
-			want[k] = v
+		sources, err := readSources(lang)
+		if err != nil {
+			t.Fatal(err)
 		}
-		n += len(want)
-		if !maps.Equal(got, want) {
-			t.Errorf("%s entries = %v, want the baseline %v", lang, got, want)
+		for _, e := range sourceErrors(lang, english, got, sources) {
+			t.Error(e)
+		}
+		if baseline, ok := baselinePairs[lang]; ok {
+			want := make(map[string]string, len(baseline))
+			for k, v := range baseline {
+				if nk, ok := renamed[k]; ok {
+					k = nk
+				}
+				want[k] = v
+			}
+			n += len(want)
+			if !maps.Equal(got, want) {
+				t.Errorf("%s entries = %v, want the baseline %v", lang, got, want)
+			}
 		}
 		for k, v := range got {
 			en, ok := english[k]
@@ -432,26 +457,27 @@ func TestOtherLanguages(t *testing.T) {
 			}
 		}
 	}
-	if n != 63 {
-		t.Fatalf("%d baseline pairs, want 63", n)
+	if n != 56 {
+		t.Fatalf("%d baseline pairs, want 56", n)
 	}
 }
 
-func TestShortKeyTextErrors(t *testing.T) {
-	english := map[string]string{"Send": "", "swap_refunded": "Refunded to {{ address }}"}
-	others := map[string]map[string]string{"de-DE": {"Send": "Senden", "swap_refunded": "Erstattet an {{ address }}"}}
+func TestSourceErrors(t *testing.T) {
+	english := map[string]string{"Send": "", "swap_refunded": "Refunded to {{ address }}", "swap_pending": "Waiting for {{ coin }}"}
+	entries := map[string]string{"Send": "Senden", "swap_refunded": "Erstattet an {{ address }}"}
 	for _, tc := range []struct {
-		name     string
-		recorded map[string]string
-		want     string
+		name    string
+		sources map[string]string
+		want    string
 	}{
 		{"recorded", map[string]string{"swap_refunded": "Refunded to {{ address }}"}, ""},
 		{"not recorded", map[string]string{}, "is not recorded"},
 		{"text changed", map[string]string{"swap_refunded": "Refund sent to {{ address }}"}, "changed from"},
-		{"stale record", map[string]string{"swap_refunded": "Refunded to {{ address }}", "swap_gone": "Gone"}, `"swap_gone", which is not`},
-		{"sentence key recorded", map[string]string{"swap_refunded": "Refunded to {{ address }}", "Send": ""}, `"Send", which is not`},
+		{"removed key recorded", map[string]string{"swap_refunded": "Refunded to {{ address }}", "swap_gone": "Gone"}, `"swap_gone", which is not an English key`},
+		{"untranslated key recorded", map[string]string{"swap_refunded": "Refunded to {{ address }}", "swap_pending": "Waiting for {{ coin }}"}, `"swap_pending", which de-DE does not translate`},
+		{"sentence key recorded", map[string]string{"swap_refunded": "Refunded to {{ address }}", "Send": ""}, `"Send", which is not a short key`},
 	} {
-		errs := shortKeyTextErrors(english, others, tc.recorded)
+		errs := sourceErrors("de-DE", english, entries, tc.sources)
 		switch {
 		case tc.want == "" && len(errs) > 0:
 			t.Errorf("%s: errors %q, want none", tc.name, errs)
@@ -461,32 +487,36 @@ func TestShortKeyTextErrors(t *testing.T) {
 	}
 }
 
-// shortKeyTextErrors checks the short keys that the other languages translate
-// against the English text recorded for them: every such key must be recorded
-// with its current English text, and every recorded key must still be a
-// translated short key.
-func shortKeyTextErrors(english map[string]string, others map[string]map[string]string, recorded map[string]string) []string {
+// sourceErrors checks the short keys lang translates against the English
+// texts its source file records: every such key must be recorded with its
+// current English text, and every recorded key must be a short key that lang
+// translates.
+func sourceErrors(lang string, english, entries, sources map[string]string) []string {
 	var errs []string
-	translated := make(map[string]bool)
-	for _, entries := range others {
-		for k := range entries {
-			if english[k] != "" {
-				translated[k] = true
-			}
+	file := sourceFileName(lang)
+	for _, k := range slices.Sorted(maps.Keys(entries)) {
+		en := english[k]
+		if en == "" {
+			continue
 		}
-	}
-	for _, k := range slices.Sorted(maps.Keys(translated)) {
-		was, ok := recorded[k]
+		was, ok := sources[k]
 		switch {
 		case !ok:
-			errs = append(errs, fmt.Sprintf("short key %q is translated but its English text is not recorded in translatedShortKeys", k))
-		case was != english[k]:
-			errs = append(errs, fmt.Sprintf("the English text of short key %q changed from %q to %q since it was translated: give the key a new name if the meaning changed, or record the new text in translatedShortKeys once the translations are checked against it", k, was, english[k]))
+			errs = append(errs, fmt.Sprintf("%s: short key %q is translated but the English it was translated from is not recorded in %s", lang, k, file))
+		case was != en:
+			errs = append(errs, fmt.Sprintf("%s: the English text of short key %q changed from %q to %q since it was translated: give the key a new name if the meaning changed, record the new text in %s once the translation is checked against it, or remove the key from %s and %s so it shows English until it is translated again", lang, k, was, en, file, fileName(lang), file))
 		}
 	}
-	for _, k := range slices.Sorted(maps.Keys(recorded)) {
-		if !translated[k] {
-			errs = append(errs, fmt.Sprintf("translatedShortKeys records %q, which is not a translated short key", k))
+	for _, k := range slices.Sorted(maps.Keys(sources)) {
+		en, isEnglish := english[k]
+		_, translated := entries[k]
+		switch {
+		case !isEnglish:
+			errs = append(errs, fmt.Sprintf("%s records %q, which is not an English key", file, k))
+		case en == "":
+			errs = append(errs, fmt.Sprintf("%s records %q, which is not a short key", file, k))
+		case !translated:
+			errs = append(errs, fmt.Sprintf("%s records %q, which %s does not translate", file, k, lang))
 		}
 	}
 	return errs

@@ -176,7 +176,8 @@ func TestFormatReportRejectsBadRows(t *testing.T) {
 		{"id": "NoContext", "english": "x", "translation": "y"},
 		{"id": "Odd", "context": "core", "english": "x", "translation": "y"},
 		{"id": "Blank", "context": "js", "english": "Blank", "translation": ""},
-		{"id": 7, "context": "js", "english": "x", "translation": "y"}
+		{"id": 7, "context": "js", "english": "x", "translation": "y"},
+		{"id": "NoEnglish", "context": "js", "translation": "y"}
 	]`
 	var out bytes.Buffer
 	err := formatReport(writeReport(t, rows), &out)
@@ -191,6 +192,7 @@ func TestFormatReportRejectsBadRows(t *testing.T) {
 		`row 6 (id "Odd"): unknown context "core"`,
 		`row 7 (id "Blank"): empty translation`,
 		"row 8: json: cannot unmarshal number",
+		`row 9 (id "NoEnglish"): empty english`,
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error does not list %q:\n%v", want, err)
@@ -214,7 +216,7 @@ func TestFormatReportRejectsBadRows(t *testing.T) {
 // context only: the UI and notification dictionaries are separate.
 func TestReadWorksheetIDsByContext(t *testing.T) {
 	_, problems := readWorksheet([]byte(`[
-		{"id": "A subject", "context": "js", "translation": "x"},
+		{"id": "A subject", "context": "js", "english": "A subject", "translation": "x"},
 		{"id": "A subject", "context": "notifications", "translation": "y"}
 	]`))
 	if len(problems) != 0 {
@@ -234,9 +236,9 @@ func TestReadWorksheetIDsByContext(t *testing.T) {
 func TestReadWorksheetEncoding(t *testing.T) {
 	bad := map[string]string{
 		"invalid UTF-8":     "[{\"id\": \"Send\", \"context\": \"js\", \"translation\": \"Envi\xe1r\"}]",
-		"lone surrogate id": `[{"id": "\udc00", "context": "js", "translation": "x"}]`,
-		"lone surrogate":    `[{"id": "Send", "context": "js", "translation": "Enviar \ud800"}]`,
-		"literal U+FFFD":    `[{"id": "Send", "context": "js", "translation": "Enviar \ufffd"}]`,
+		"lone surrogate id": `[{"id": "\udc00", "context": "js", "english": "\udc00", "translation": "x"}]`,
+		"lone surrogate":    `[{"id": "Send", "context": "js", "english": "Send", "translation": "Enviar \ud800"}]`,
+		"literal U+FFFD":    `[{"id": "Send", "context": "js", "english": "Send", "translation": "Enviar \ufffd"}]`,
 	}
 	for name, rows := range bad {
 		var out bytes.Buffer
@@ -248,7 +250,7 @@ func TestReadWorksheetEncoding(t *testing.T) {
 			t.Errorf("%s: printed output for a rejected worksheet:\n%s", name, out.String())
 		}
 	}
-	entries, problems := readWorksheet([]byte(`[{"id": "Smile", "context": "js", "translation": "\ud83d\ude00"}]`))
+	entries, problems := readWorksheet([]byte(`[{"id": "Smile", "context": "js", "english": "Smile", "translation": "\ud83d\ude00"}]`))
 	if len(problems) != 0 || entries[0].Translation != "\U0001F600" {
 		t.Fatalf("valid surrogate pair: %v, %v", entries, problems)
 	}
@@ -298,11 +300,59 @@ func TestFormatReportPrintsJSONMembers(t *testing.T) {
 // pasted into an empty dictionary file.
 func jsBlockObject(t *testing.T, text string) string {
 	t.Helper()
-	_, block, ok := strings.Cut(text, "/pt-BR.json\n------------\n")
+	return blockObject(t, text, "/pt-BR.json\n------------\n")
+}
+
+// blockObject returns the block printed under the heading that ends with
+// marker, up to the next heading, wrapped in braces.
+func blockObject(t *testing.T, text, marker string) string {
+	t.Helper()
+	_, block, ok := strings.Cut(text, marker)
 	if !ok {
-		t.Fatalf("no UI block in:\n%s", text)
+		t.Fatalf("no block under %q in:\n%s", marker, text)
+	}
+	block, _, _ = strings.Cut(block, "\n\n")
+	if block != "" && !strings.HasSuffix(block, "\n") {
+		block += "\n"
 	}
 	return "{\n" + block + "}"
+}
+
+// TestFormatReportPrintsSources checks that the short-key rows, and only
+// those, are printed again with their English text for the source file.
+func TestFormatReportPrintsSources(t *testing.T) {
+	rows := `[{"id": "Send", "context": "js", "english": "Send", "translation": "Enviar"},
+		{"id": "swap_refunded", "context": "js", "english": "Refunded to <b>{{ address }}</b>", "translation": "Reembolsado para <b>{{ address }}</b>"},
+		{"id": "fee_note", "context": "js", "english": "Paid \"once\"", "translation": "Pago \"uma vez\""}]`
+	var out bytes.Buffer
+	if err := formatReport(writeReport(t, rows), &out); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	var got map[string]string
+	obj := blockObject(t, text, "/pt-BR.source.json\n------------\n")
+	if err := json.Unmarshal([]byte(obj), &got); err != nil {
+		t.Fatalf("source block in braces is not JSON: %v\n%s", err, text)
+	}
+	want := map[string]string{"swap_refunded": "Refunded to <b>{{ address }}</b>", "fee_note": `Paid "once"`}
+	if !maps.Equal(got, want) {
+		t.Fatalf("source block = %v, want %v", got, want)
+	}
+	if strings.Contains(obj, `\u003c`) {
+		t.Fatalf("HTML characters escaped:\n%s", obj)
+	}
+	var ui map[string]string
+	if err := json.Unmarshal([]byte(jsBlockObject(t, text)), &ui); err != nil || len(ui) != 3 {
+		t.Fatalf("UI block = %v, %v, want three members\n%s", ui, err, text)
+	}
+
+	out.Reset()
+	if err := formatReport(writeReport(t, `[{"id": "Send", "context": "js", "english": "Send", "translation": "Enviar"}]`), &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "source.json") {
+		t.Fatalf("source block printed with no short-key row:\n%s", out.String())
+	}
 }
 
 // TestFormatReportMemberSeparators checks that the block is a JSON object
@@ -314,9 +364,9 @@ func TestFormatReportMemberSeparators(t *testing.T) {
 		want string
 	}{
 		{`[]`, "{\n}"},
-		{`[{"id": "Send", "context": "js", "translation": "Enviar"}]`, "{\n  \"Send\": \"Enviar\"\n}"},
-		{`[{"id": "Send", "context": "js", "translation": "Enviar"},
-		   {"id": "Swap", "context": "js", "translation": "Troca"}]`, "{\n  \"Send\": \"Enviar\",\n  \"Swap\": \"Troca\"\n}"},
+		{`[{"id": "Send", "context": "js", "english": "Send", "translation": "Enviar"}]`, "{\n  \"Send\": \"Enviar\"\n}"},
+		{`[{"id": "Send", "context": "js", "english": "Send", "translation": "Enviar"},
+		   {"id": "Swap", "context": "js", "english": "Swap", "translation": "Troca"}]`, "{\n  \"Send\": \"Enviar\",\n  \"Swap\": \"Troca\"\n}"},
 	} {
 		var out bytes.Buffer
 		if err := formatReport(writeReport(t, tc.rows), &out); err != nil {

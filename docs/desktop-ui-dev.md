@@ -214,11 +214,13 @@ left behind by a removed call fails it too.
    - When a short key's English text changes, the key keeps its name if the
      meaning is the same and takes a new name if the meaning changes, so a
      stale translation falls back to English instead of showing the old
-     meaning. For a short key that another language translates,
-     `translatedShortKeys` in `wallet/appserver/locales/locales_test.go`
-     records the English text the translations were made from, and the
-     tests fail until a changed text is either given a new key name or
-     recorded there once the translations have been checked against it.
+     meaning. For each short key a language translates,
+     `wallet/appserver/locales/<lang>.source.json` records the English text
+     that language's translation was made from, and the tests fail for that
+     language until a changed text is given a new key name, recorded there
+     once its translation has been checked against it, or removed with its
+     translation from both of that language's files, so the string shows
+     English until it is translated again.
 2. **Call the helper with a literal key.** Import `t`, `tvar` or `tplural`
    from `@caribou/shared/intl` in desktop and mobile, and from `./intl` inside
    `shared/src`, where the alias does not resolve. The key is a string
@@ -249,14 +251,17 @@ left behind by a removed call fails it too.
      own, so a language translates exactly those two forms, chosen by English
      rules. Where a language cannot be right with them (Polish uses one form
      for 2 to 4 and another for 5 to 21; Arabic has its own forms for 0, 2, 3
-     to 10 and 11 to 99; Portuguese takes the singular at 0 and for fractions
-     below 2), its plural rows are deferred: they stay untranslated and those
-     strings show English until per-language plural forms are supported (see
-     below for the worksheet). Texts shown only for counts above one, such as
-     `activate_available_networks` and `{{ n }} networks`, are right in
-     English but need wording that suits every count above one in a
-     language with several forms there (Arabic at 2, 3 to 10, 11 to 99 and
-     100), or the same deferral. The coverage test
+     to 10 and 11 to 99), its plural rows are deferred: they stay
+     untranslated and those strings show English until per-language plural
+     forms are supported (see below for the worksheet). Portuguese is not
+     deferred: it takes the singular at 0 and for fractions below 2, where
+     English rules give the plural. The plural at 0 is common Brazilian
+     usage, and the plural for fractions below 2 ("1.5 onças-troy" where
+     careful writing has "1.5 onça-troy") is accepted. Texts shown only for
+     counts above one, such as `activate_available_networks` and `{{ n }}
+     networks`, are right in English but need wording that suits every
+     count above one in a language with several forms there (Arabic at 2, 3
+     to 10, 11 to 99 and 100), or the same deferral. The coverage test
      counts a call as asking for `slug_one` and `slug_other`, each a short key
      with text. The names passed must equal the union of the placeholders
      across the forms, and a form may use fewer:
@@ -266,11 +271,14 @@ left behind by a removed call fails it too.
    kept in canonical form (keys sorted, two-space indent);
    `go test ./wallet/appserver/locales -update` rewrites it in that form.
    Another language's file holds only the keys it translates, each with a
-   non-empty value using the same placeholder names as the English text. A new
-   or changed translation also fails `TestOtherLanguages` in
-   `wallet/appserver/locales/locales_test.go` until the `baselinePairs`
-   literal and the pair count in that test are updated with it, so a
-   translation dropped by mistake cannot pass unnoticed.
+   non-empty value using the same placeholder names as the English text.
+   A language may lack a key: the string then shows English, and the
+   translations report lists the key until it is translated, which
+   `docs/release-checklist.md` requires before a release. The languages that
+   still hold only the entries converted from the old Go maps are listed in
+   `baselinePairs` in `wallet/appserver/locales/locales_test.go`, and a new
+   or changed translation in one of them fails `TestOtherLanguages` until
+   that literal and the pair count are updated with it.
 4. **Run the tests.** `npx vitest run shared/src/intlCoverage.test.ts` (from
    `wallet/appserver`) checks the keys against the calls and the
    placeholders against the arguments.
