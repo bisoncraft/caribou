@@ -301,7 +301,10 @@ func (w *xrpWallet) processObservedTransaction(tr *txResult, meta txMeta, ledger
 		}
 
 		if existing != nil {
-			if existing.BlockNumber == ledgerIndex && existing.Confirmed && existing.Rejected == wtx.Rejected {
+			// A record the tx lookup already confirmed may still lack its
+			// close time; this event carries it.
+			if existing.BlockNumber == ledgerIndex && existing.Confirmed && existing.Rejected == wtx.Rejected &&
+				(existing.Timestamp > 0 || tr.closeTime() == 0) {
 				return
 			}
 

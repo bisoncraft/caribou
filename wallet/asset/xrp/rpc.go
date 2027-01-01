@@ -259,8 +259,17 @@ type txResult struct {
 	LedgerIndex     uint64      `json:"ledger_index"`
 	Validated       bool        `json:"validated"`
 	Meta            txMeta      `json:"meta"`
-	CloseTimeISO    string      `json:"close_time_iso,omitempty"` // present in account_tx entries
+	// CloseTimeISO is the ledger close time under API version 2, which
+	// places it beside tx_json (copied in by the websocket handler).
+	CloseTimeISO string `json:"close_time_iso,omitempty"`
+	// Date is the ledger close time in seconds since the Ripple epoch, as
+	// API version 1 reports it in tx and account_tx answers. Version 2
+	// moves it into tx_json.
+	Date uint64 `json:"date,omitempty"`
 }
+
+// rippleEpochOffset is the Unix time of the Ripple epoch, 2000-01-01T00:00:00Z.
+const rippleEpochOffset = 946684800
 
 // amountDrops returns the XRP amount in drops. Returns 0 for IOU amounts.
 // Checks Amount first (API v1), then DeliverMax (API v2 rename).
@@ -278,17 +287,19 @@ func (r *txResult) amountDrops() uint64 {
 	return 0
 }
 
-// closeTime parses CloseTimeISO and returns the Unix timestamp, or 0 if
-// absent or unparseable.
+// closeTime returns the ledger close time as a Unix timestamp, from
+// CloseTimeISO when present and otherwise from Date, or 0 when neither is
+// usable.
 func (r *txResult) closeTime() uint64 {
-	if r.CloseTimeISO == "" {
-		return 0
+	if r.CloseTimeISO != "" {
+		if t, err := time.Parse(time.RFC3339, r.CloseTimeISO); err == nil {
+			return uint64(t.Unix())
+		}
 	}
-	t, err := time.Parse(time.RFC3339, r.CloseTimeISO)
-	if err != nil {
-		return 0
+	if r.Date > 0 {
+		return r.Date + rippleEpochOffset
 	}
-	return uint64(t.Unix())
+	return 0
 }
 
 func (c *rpcClient) tx(ctx context.Context, txHash string) (*txResult, error) {

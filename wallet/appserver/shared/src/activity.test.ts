@@ -3,7 +3,7 @@ import app from './application'
 import { postJSON } from './http'
 import { makeAsset, makeUnitInfo, makeUser, makeWallet, makeWalletDefinition, resetApp } from './testUtils'
 import { WalletTransaction } from './registry'
-import { TxType } from './tx'
+import { TxType, txStatus } from './tx'
 import { IntentsSwap, StateDepositFailed, StateExpired, StateProcessing, StateRefunded, StateSuccess } from './intents'
 import { ActivityFilter, FeedEntry, TxSource, classFeed, fetchSources, loadClassFeed, mergeFeed, mergeSwaps, upsertSwap } from './activity'
 
@@ -188,6 +188,16 @@ describe('mergeFeed', () => {
     expect(ids(mergeFeed(src, [], 'all', ''))).toEqual(['btc-mempool', 'eth-old'])
   })
 
+  // A confirmed transaction whose time the wallet never learned is old
+  // activity, not new: it sorts below every dated row and, like any row below
+  // the watermark, waits until no source has older history left to load.
+  it('sorts a confirmed transaction with no time oldest', () => {
+    const notime = { ...tx('eth-notime', ethID, TxType.ApproveToken, 0), confirmed: true }
+    const feed = (ethMore: boolean) => ids(mergeFeed(sources(['BTC', btcTxs(), false], ['ETH', [...ethTxs(), notime], ethMore]), [], 'all', ''))
+    expect(feed(false)).toEqual(['btc-mempool', 'btc-send', 'eth-recv', 'eth-approve', 'eth-swap', 'btc-redeem', 'eth-notime'])
+    expect(feed(true)).toEqual(['btc-mempool', 'btc-send', 'eth-recv', 'eth-approve', 'eth-swap'])
+  })
+
   it('drops a transaction whose asset is not in the ticker group', () => {
     const src = sources(['BTC', [tx('stray', ethID, TxType.Send, 100)], false])
     expect(mergeFeed(src, [], 'all', '')).toEqual([])
@@ -307,5 +317,12 @@ describe('loadClassFeed', () => {
   it('stops when superseded', async () => {
     await loadClassFeed(isGoldTicker, isGold, swaps, 5, 2, () => false)
     expect(post).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('txStatus', () => {
+  it('calls a transaction with no time pending only while unconfirmed', () => {
+    expect(txStatus(tx('mempool', btcID, TxType.Send, 0))).toBe('pending')
+    expect(txStatus({ ...tx('notime', btcID, TxType.Send, 0), confirmed: true })).toBe('Confirmed')
   })
 })

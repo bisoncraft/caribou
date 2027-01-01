@@ -134,7 +134,7 @@ export default function TxDetail ({ assetID, tx }: TxDetailParams) {
             <span className="fs13 text-left tx-memo">{memo}</span>
           </Row>
         )}
-        <Row label={t('Date')}>{dateStr}</Row>
+        {(tx.timestamp > 0 || !tx.confirmed) && <Row label={t('Date')}>{dateStr}</Row>}
         {swapRelation && (
           <Row label={t('Cross-chain swap')}>
             <span className="d-inline-flex align-items-center">
