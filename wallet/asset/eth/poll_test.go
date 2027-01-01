@@ -171,7 +171,7 @@ func TestAlertCalls(t *testing.T) {
 		{"Send", func(w asset.Wallet) { w.Send("", 1, 0) }},
 		{"TakeAction", func(w asset.Wallet) { w.(asset.ActionTaker).TakeAction("", nil) }},
 		{"ApproveBridgeContract", func(w asset.Wallet) {
-			w.(asset.Bridger).ApproveBridgeContract(ctx, "", nil)
+			w.(asset.Bridger).ApproveBridgeContract(ctx, "", 1, nil)
 		}},
 		{"UnapproveBridgeContract", func(w asset.Wallet) {
 			w.(asset.Bridger).UnapproveBridgeContract(ctx, "", nil)

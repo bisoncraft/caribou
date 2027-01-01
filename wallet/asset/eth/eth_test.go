@@ -26,6 +26,7 @@ import (
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
+	ethmath "github.com/ethereum/go-ethereum/common/math"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
@@ -1331,7 +1332,6 @@ func tassetWallet(assetID uint32) (asset.Wallet, *assetWallet, *tMempoolNode, co
 		atomize:           WeiToGwei,
 		pendingTxCheckBal: new(big.Int),
 		pendingApprovals:  make(map[common.Address]*pendingApproval),
-		approvalCache:     make(map[common.Address]bool),
 		// move up after review
 		wi:   WalletInfo,
 		emit: asset.NewWalletEmitter(emitChan, BipID, tLogger),
@@ -1358,7 +1358,6 @@ func tassetWallet(assetID uint32) (asset.Wallet, *assetWallet, *tMempoolNode, co
 			atomize:           WeiToGwei,
 			pendingTxCheckBal: new(big.Int),
 			pendingApprovals:  make(map[common.Address]*pendingApproval),
-			approvalCache:     make(map[common.Address]bool),
 			emit:              asset.NewWalletEmitter(emitChan, BipID, tLogger),
 		}
 		w = &TokenWallet{
@@ -1631,8 +1630,8 @@ func TestBalanceNoMempool(t *testing.T) {
 			_, eth, node, shutdown := tassetWallet(tt.assetID)
 			defer shutdown()
 			eth.node = node.testNode // no mempool
-			node.bal = unlimitedAllowance
-			node.tokenContractor.bal = unlimitedAllowance
+			node.bal = ethmath.MaxBig256
+			node.tokenContractor.bal = ethmath.MaxBig256
 			eth.connected.Store(true)
 
 			eth.pendingTxs = tt.unconfirmedTxs
@@ -2613,7 +2612,7 @@ func TestApprovalGasLimit(t *testing.T) {
 		t.Parallel()
 		_, eth, _, shutdown := tassetWallet(BipID)
 		defer shutdown()
-		if _, err := eth.approvalGasLimit(eth.ctx, spender, unlimitedAllowance); err == nil {
+		if _, err := eth.approvalGasLimit(eth.ctx, spender, big.NewInt(1e6)); err == nil {
 			t.Fatal("expected error for base-chain wallet")
 		}
 	})
@@ -2648,7 +2647,7 @@ func TestApprovalGasLimit(t *testing.T) {
 			defer shutdown()
 			backend := &estimatingContractBackend{estimate: test.estimate, err: test.estErr}
 			node.simBackend = backend
-			got, err := eth.approvalGasLimit(eth.ctx, spender, unlimitedAllowance)
+			got, err := eth.approvalGasLimit(eth.ctx, spender, big.NewInt(1e6))
 			if test.wantErr {
 				if err == nil {
 					t.Fatal("expected error")

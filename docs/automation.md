@@ -115,6 +115,20 @@ asset's smallest unit (satoshis for BTC).
 
 These are a subset; any endpoint behind the authenticated API accepts the token.
 
+`/api/approvebridgecontract` takes an `amount`, in atomic units, and allows the
+bridge contract to spend that much of the token and no more. Each bridge spends
+its amount from the approval. Approve the amount of one bridge to leave nothing
+for the contract to spend later, or a larger amount to cover several bridges
+with one approval. `/api/bridgeapprovalstatus` takes the `amount` of the next
+bridge. An approval that is too small for it has to be removed with
+`/api/unapprovebridgecontract` before a new one is made.
+
+Earlier versions approved bridge contracts for an unlimited amount. Such an
+approval stays in place after an upgrade and lets the contract spend the whole
+balance of the token at any time. If you approved a bridge with an earlier
+version, revoke it with `/api/unapprovebridgecontract`. The wallet logs a
+warning at startup for each one it finds.
+
 ## Errors
 
 - **Authentication failures return `401`** with the body
